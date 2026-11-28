@@ -525,6 +525,19 @@ class KioskTests(unittest.TestCase):
         runtime['expire_vendor'](1)
         self.assertEqual(db.session.execute(text("SELECT book_status FROM vendor_1_dashboard WHERE book_id=6")).scalar(), 'upcoming')
 
+    def test_explicit_extension_joins_even_deep_in_overtime(self):
+        # Staff extended a player who is 2h30m over: the extension starts at the booked end.
+        old = self.start - timedelta(hours=3)
+        db.session.execute(text("UPDATE vendor_1_dashboard SET date=:d,start_time=:s,end_time=:e WHERE book_id=5"),
+                           {'d': old.date(), 's': old.time(), 'e': (old + timedelta(minutes=30)).time()})
+        db.session.commit()
+        self._follow_on(6, start=old + timedelta(minutes=30), minutes=240)
+        db.session.execute(text('''UPDATE bookings SET squad_details='{"extends_booking_id": 5}' WHERE id=6'''))
+        db.session.commit()
+        runtime['expire_vendor'](1)
+        self.assertEqual(db.session.execute(text("SELECT book_status FROM vendor_1_dashboard WHERE book_id=6")).scalar(), 'current')
+        self.assertEqual(runtime['booking_window'](1, 5, 10)['booking_ids'], [5, 6])
+
     def test_follow_on_stretches_enrolled_pc_session(self):
         from types import SimpleNamespace
         end = self._follow_on(6)
