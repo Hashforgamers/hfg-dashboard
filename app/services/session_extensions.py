@@ -381,10 +381,14 @@ def console_offers(vendor_id,console_id):
         result.append(SimpleNamespace(**v))
     return result
 
-def meter_overrun(row,now):
-    """Record actual play beyond a reservation without granting a conflicting slot."""
+def meter_overrun(row,now,count_offline=False):
+    """Record actual play beyond a reservation without granting a conflicting slot.
+
+    count_offline: staff confirmed the gamer kept playing while the kiosk was
+    not reporting, so overtime runs to ``now`` instead of stopping
+    OFFLINE_GRACE after the last heartbeat."""
     if row.ended_at or row.stop_at or now<=row.reserved_until:return
-    if row.last_seen_at:now=min(now,row.last_seen_at+OFFLINE_GRACE)
+    if row.last_seen_at and not count_offline:now=min(now,row.last_seen_at+OFFLINE_GRACE)
     parts=segments(row)
     previous=next((p for p in reversed(parts) if p.is_overrun and not p.closed),None)
     start=previous.starts_at if previous else max([row.reserved_until]+[p.ends_at for p in parts])
@@ -396,6 +400,24 @@ def meter_overrun(row,now):
         db.session.add(ExtensionSegment(id=uid(),runtime_id=row.id,starts_at=start,ends_at=now,amount=amount,
             funding=0,captured=0,charged=0,credit_due=0,credit_paid=0,closed=False,is_overrun=True))
     db.session.flush()
+
+def offline_overtime(row,now=None):
+    """Play past the reservation the kiosk did not meter because it stopped
+    reporting (heartbeat older than OFFLINE_GRACE). Read-only preview of what
+    ending with count_offline_play would add; None when nothing is unmetered."""
+    now=now or datetime.utcnow()
+    if row.ended_at or row.stop_at or now<=row.reserved_until or not row.last_seen_at:return None
+    metered_until=min(now,row.last_seen_at+OFFLINE_GRACE)
+    if metered_until>=now:return None
+    parts=segments(row)
+    previous=next((p for p in reversed(parts) if p.is_overrun and not p.closed),None)
+    start=previous.starts_at if previous else max([row.reserved_until]+[p.ends_at for p in parts])
+    if now<=start:return None
+    metered=overtime_amount(row,start,max(start,metered_until)) if metered_until>start else 0
+    full=overtime_amount(row,start,now)
+    return {'last_seen_at':stamp(row.last_seen_at),'metered_until':stamp(max(start,metered_until)),
+            'unmetered_seconds':int((now-max(start,metered_until)).total_seconds()),
+            'extra_paise':max(0,full-metered),'until':stamp(now)}
 
 def reprice_ended(row):
     """Finish pricing a session that ended while overtime pricing was unavailable."""
@@ -410,11 +432,11 @@ def reprice_ended(row):
     row.status='ended_unsettled' if snapshot(row)['billing']['amount_due_paise']>0 else 'settled'
     changed(row)
 
-def finish(row,at=None):
+def finish(row,at=None,count_offline=False):
     if row.ended_at: return row
     stop_time=min(at or datetime.utcnow(),row.stop_at or datetime.max)
     billing_unavailable=False
-    try:meter_overrun(row,stop_time)
+    try:meter_overrun(row,stop_time,count_offline=count_offline)
     except CafeError:
         billing_unavailable=True;row.reason='billing_unavailable'
         notice(row,'billing_unavailable',stopped_at=stamp(stop_time))
@@ -681,7 +703,7 @@ def stop(row,body):
     if mode not in ('now','at_authorized_end'): raise CafeError('Choose now or at_authorized_end')
     if mode=='at_authorized_end' and not row.ended_at and body.get('revision')!=row.revision: raise CafeError('Stale session revision',409)
     db.session.add(RuntimeMutation(runtime_id=row.id,idempotency_key=idem,fingerprint=fp))
-    if mode=='now': finish(row)
+    if mode=='now': finish(row,count_offline=bool(body.get('count_offline_play')))
     elif not row.ended_at:
         row.rolling=False;row.stop_at=row.reserved_until
         for pending in ExtensionQuote.query.filter(ExtensionQuote.runtime_id==row.id,ExtensionQuote.status.in_(['approval_pending','conflict_pending','consent_required','credit_limit'])).all(): pending.status='cancelled'

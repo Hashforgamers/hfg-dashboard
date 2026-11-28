@@ -792,3 +792,37 @@ def test_rate_card_copy_matches_hfg_booking():
     for profile, rates in (('pc', [60, 50, 40]), ('ps55', [100, 150]), ('racing', [200, 300])):
         legacy = booking.legacy_definition(profile, rates)
         assert copy.legacy_definition(profile, rates)['rules'] == legacy['rules']
+
+
+def test_offline_kiosk_overtime_is_previewed_and_billed_when_staff_confirms(env):
+    e = env
+    with e.app.app_context():
+        c = engine()
+        row, qr = drained(e); booked_hour(e, row)
+        end = row.reserved_until + timedelta(minutes=37)
+        # Kiosk stopped reporting 10 minutes before the booked end: nothing metered after it.
+        row.last_seen_at = row.reserved_until - timedelta(minutes=10); e.db.session.commit()
+        preview = c.offline_overtime(row, end)
+        assert preview and preview['unmetered_seconds'] == 37 * 60 and preview['extra_paise'] > 0
+        c.finish(row, end, count_offline=True); e.db.session.commit()
+        assert c.snapshot(row)['billing']['total_paise'] == preview['extra_paise']
+
+
+def test_offline_kiosk_overtime_is_not_billed_without_confirmation(env):
+    e = env
+    with e.app.app_context():
+        c = engine()
+        row, qr = drained(e); booked_hour(e, row)
+        row.last_seen_at = row.reserved_until - timedelta(minutes=10); e.db.session.commit()
+        c.finish(row, row.reserved_until + timedelta(minutes=37)); e.db.session.commit()
+        assert c.snapshot(row)['billing']['total_paise'] == 0
+
+
+def test_reporting_kiosk_has_no_offline_preview(env):
+    e = env
+    with e.app.app_context():
+        c = engine()
+        row, qr = drained(e); booked_hour(e, row)
+        end = row.reserved_until + timedelta(minutes=20)
+        row.last_seen_at = end; e.db.session.commit()
+        assert c.offline_overtime(row, end) is None

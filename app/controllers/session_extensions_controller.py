@@ -231,4 +231,11 @@ def staff_snapshot(vendor_id,runtime_id):
         result['billing']['requires_reconciliation']=True;result['billing']['is_final']=False
         result['billing']['pricing_error']=exc.message
         return jsonify(result)
+    if not row.ended_at:
+        # Additive: play the kiosk could not meter (stopped reporting) so the desk can charge it.
+        try:offline=service.offline_overtime(row)
+        except CafeError:offline=None
+        if offline:
+            result=service.snapshot(row);result['offline_overtime']=offline;db.session.commit();service.dispatch()
+            return jsonify(result)
     return answer(row)
