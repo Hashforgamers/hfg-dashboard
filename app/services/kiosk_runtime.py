@@ -460,11 +460,10 @@ def adopt_follow_on_bookings(vendor_id, console_id=None):
         except KioskError:
             continue
         key = (int(row['user_id']), int(row['game_id']), cid)
-        chain = chains.setdefault(key, {'end': finish, 'anchor': int(row['book_id'])})
+        chain = chains.setdefault(key, {'end': finish, 'anchor': int(row['book_id']), 'members': set()})
+        chain['members'].add(int(row['book_id']))
         if finish > chain['end']:
             chain.update(end=finish, anchor=int(row['book_id']))
-    # A session long past its end is stale, not live; never stretch it.
-    chains = {k: v for k, v in chains.items() if v['end'] >= now - timedelta(minutes=30)}
     if not chains:
         return {}
     today = datetime.now(IST).date()
@@ -478,6 +477,15 @@ def adopt_follow_on_bookings(vendor_id, console_id=None):
     ''').bindparams(__import__('sqlalchemy').bindparam('statuses', expanding=True)),
         {'uids': sorted({k[0] for k in chains}), 'd0': today - timedelta(days=1),
          'd1': today + timedelta(days=1), 'statuses': list(ADOPTABLE_BOOKING_STATUSES)}).mappings().all()
+    # A session long past its end is stale, not live; never stretch it -- unless staff
+    # explicitly extended it (squad_details.extends_booking_id): a player deep in
+    # overtime who buys more time keeps playing on the same PC.
+    explicit = {int(r['squad_details']['extends_booking_id']) for r in upcoming
+                if isinstance(r.get('squad_details'), dict) and str(r['squad_details'].get('extends_booking_id') or '').isdigit()}
+    chains = {k: v for k, v in chains.items()
+              if v['end'] >= now - timedelta(minutes=30) or v['members'] & explicit}
+    if not chains:
+        return {}
     from app.routes import _share_chain_access_code
     adopted = {}
     for (uid, gid, cid), chain in chains.items():
@@ -533,6 +541,8 @@ def _stretch_runtime(vendor_id, console_id, user_id, old_end, new_end, booking_i
     the kiosk keeps playing (it plays until reserved_until)."""
     if db.engine.dialect.name != 'postgresql' or not db.session.execute(text("SELECT to_regclass('kiosk_runtime_sessions')")).scalar():
         return
+    import importlib
+    session_extensions = importlib.import_module('app.services.session_extensions')
     from app.services.session_extensions import RuntimeSession, changed
     row = RuntimeSession.query.filter_by(vendor_id=vendor_id, console_id=console_id, ended_at=None,
                                          source_kind='booking', user_id=user_id).populate_existing().with_for_update().first()
@@ -545,6 +555,9 @@ def _stretch_runtime(vendor_id, console_id, user_id, old_end, new_end, booking_i
     if row.reserved_until > old + timedelta(seconds=1) or row.stop_at is not None:
         current_app.logger.warning('Runtime %s already extended past %s; not stretching to %s', row.id, old, new)
         return
+    absorb = getattr(session_extensions, 'absorb_overrun', None)
+    if absorb:
+        absorb(row, old, new)
     row.paid_until = max(row.paid_until or new, new)
     row.reserved_until = new
     row.booking_ids = list(dict.fromkeys([*(row.booking_ids or []), *booking_ids]))

@@ -401,6 +401,24 @@ def meter_overrun(row,now,count_offline=False):
             funding=0,captured=0,charged=0,credit_due=0,credit_paid=0,closed=False,is_overrun=True))
     db.session.flush()
 
+def absorb_overrun(row,old,new):
+    """The joined booking starts at the old end, so it already pays for overtime
+    metered since then: drop the open, uncharged overrun inside [old, new] so End
+    session does not bill those minutes twice. Anything after ``new`` is metered
+    again from the new boundary."""
+    for part in segments(row):
+        if not part.is_overrun or part.closed or part.starts_at < old - timedelta(seconds=1):
+            continue
+        if (part.charged or 0) or (part.captured or 0) or (part.funding or 0):
+            continue  # money already moved: leave it for staff, never rewrite it silently
+        if part.ends_at <= new:
+            db.session.delete(part)
+        else:
+            part.starts_at = new  # play beyond the extension stays metered
+            part.amount = overtime_amount(row, new, part.ends_at)
+    db.session.flush()
+
+
 def offline_overtime(row,now=None):
     """Play past the reservation the kiosk did not meter because it stopped
     reporting (heartbeat older than OFFLINE_GRACE). Read-only preview of what
