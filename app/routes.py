@@ -840,7 +840,18 @@ def get_consoles(vendor_id):
                     END
                 ), 0.0) AS pending_due
                 FROM transactions t
-                WHERE t.booking_id = cur.book_id
+                WHERE (
+                    t.booking_id = cur.book_id
+                    -- A back-to-back visit (2:00-3:00 + 3:00-4:00) is one session
+                    -- on this station: what is due covers every booking in it.
+                    OR t.booking_id IN (
+                        SELECT vis.book_id FROM {booking_table} vis
+                        WHERE vis.book_status = 'current'
+                          AND vis.console_id = c.id
+                          AND vis.user_id = cur.user_id
+                          AND vis.game_id = cur.game_id
+                    )
+                  )
                   AND t.vendor_id = :vendor_id
                   AND t.settlement_status = 'pending'
             ) due ON TRUE
@@ -1644,6 +1655,15 @@ def update_console_status(gameid, console_id, booking_id, vendor_id):
             booking_detail.squad_details = updated_squad_details
 
         db.session.flush()
+        # Back-to-back next slots of this gamer run on in this same session
+        # (one check-in for 2:00-3:00 + 3:00-4:00), not a second check-in at 3:00.
+        joined_booking_ids = []
+        if not is_pc_squad:
+            from app.services.kiosk_runtime import join_after_start
+            joined_booking_ids = join_after_start(int(vendor_id), [int(console_id)])
+            if joined_booking_ids:
+                db.session.flush()
+                _publish_joined_after_commit(int(vendor_id), {int(console_id): joined_booking_ids})
         current_app.logger.debug("DB commit successful")
         _invalidate_vendor_caches(int(vendor_id))
 
@@ -1771,12 +1791,29 @@ def update_console_status(gameid, console_id, booking_id, vendor_id):
             "member_console_map": member_console_map,
             "required_console_count": required_console_count,
             "is_pc_squad": is_pc_squad,
+            "joined_booking_ids": joined_booking_ids,
         }), 200
 
     except Exception as e:
         db.session.rollback()
         current_app.logger.error("Failed update_console_status | error=%s", str(e))
         return jsonify({"error": str(e)}), 500
+
+def _publish_joined_after_commit(vendor_id, joined):
+    """The start handlers commit in their decorator: signal dashboards only
+    after that, so a refresh cannot read the pre-commit state."""
+    from flask import after_this_request
+
+    @after_this_request
+    def _publish(response):
+        if response.status_code < 400:
+            try:
+                from app.services.kiosk_runtime import publish_joined
+                publish_joined(vendor_id, joined)
+            except Exception:
+                current_app.logger.warning("Could not publish joined bookings vendor=%s", vendor_id, exc_info=True)
+        return response
+
 
 _ACCESS_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
@@ -2070,6 +2107,14 @@ def _assign_console_to_multiple_bookings_core(console_id, additional_console_ids
         booking_model.squad_details = updated_squad
 
     db.session.flush()
+    joined_booking_ids = []
+    if not is_pc_squad:
+        # A further back-to-back slot (bought later) joins the same session too.
+        from app.services.kiosk_runtime import join_after_start
+        joined_booking_ids = join_after_start(int(vendor_id), [int(console_id)])
+        if joined_booking_ids:
+            db.session.flush()
+            _publish_joined_after_commit(int(vendor_id), {int(console_id): joined_booking_ids})
     _invalidate_vendor_caches(int(vendor_id))
 
     return {
@@ -2078,6 +2123,7 @@ def _assign_console_to_multiple_bookings_core(console_id, additional_console_ids
         "assigned_console_labels": assigned_console_labels,
         "required_console_count": required_console_count,
         "is_pc_squad": is_pc_squad,
+        "joined_booking_ids": joined_booking_ids,
     }, 200
 
 
