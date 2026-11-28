@@ -293,7 +293,7 @@ def test_http_auth_policy_shift_and_food_separation(env):
     assert client.post('/api/cafe/checkout',headers=gh,json=dict(body,payment_method='hash_wallet')).status_code==400
     order=client.post('/api/cafe/food/orders',headers=gh,json={'qr':qr,'items':[{'id':1,'quantity':2}],'idempotency_key':'food-order-1'})
     assert order.status_code==201,order.json
-    assert order.json['collector']=='vendor'
+    assert order.json['collector']=='cafe'
     with e.app.app_context():
         assert e.db.session.get(e.m.CafeWallet,(1,1)).balance==25000
         assert e.m.CafeLedger.query.filter_by(kind='food_collection').count()==0
@@ -481,6 +481,9 @@ def test_price_change_does_not_reserve_or_debit(env):
 
 def test_food_store_collection_is_not_allowed_at_cafe(env):
     e=env;client=e.app.test_client();staff=staff_token(e)
+    with e.app.app_context():
+        policy=e.db.session.get(e.m.CafePaymentPolicy,1)
+        policy.settings=dict(policy.settings,food_collection='vendor');e.db.session.commit()
     qr=client.post('/api/cafe/agent/qr',headers=auth('agent-secret')).json['token']
     created=client.post('/api/cafe/food/orders',headers=auth(gamer(e)),json={'qr':qr,'items':[{'id':1,'quantity':1}],'idempotency_key':'store-food-01'})
     assert created.status_code==201
