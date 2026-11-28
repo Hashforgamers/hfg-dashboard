@@ -826,3 +826,36 @@ def test_reporting_kiosk_has_no_offline_preview(env):
         end = row.reserved_until + timedelta(minutes=20)
         row.last_seen_at = end; e.db.session.commit()
         assert c.offline_overtime(row, end) is None
+
+
+def test_extension_joined_in_overtime_absorbs_metered_overrun_once(env):
+    """Staff extend a player who is 20 minutes over: the extension booking starts at the
+    old end and pays for those minutes, so the kiosk's open overrun must not bill them again."""
+    e = env
+    with e.app.app_context():
+        c = engine()
+        row, qr = drained(e); booked_hour(e, row)
+        old = row.reserved_until
+        now = old + timedelta(minutes=20)
+        row.last_seen_at = now; c.meter_overrun(row, now); e.db.session.commit()
+        assert [p.is_overrun for p in c.segments(row)] == [True]
+        new = old + timedelta(minutes=30)
+        c.absorb_overrun(row, old, new)
+        row.reserved_until = new; row.paid_until = new; e.db.session.commit()
+        assert not any(p.is_overrun for p in c.segments(row))
+        # Ending inside the extension: nothing extra on the bill.
+        row.last_seen_at = old + timedelta(minutes=25)
+        c.finish(row, old + timedelta(minutes=25)); e.db.session.commit()
+        assert c.snapshot(row)['billing']['total_paise'] == 0
+
+
+def test_absorb_keeps_overrun_past_the_extension_and_charged_parts(env):
+    e = env
+    with e.app.app_context():
+        c = engine()
+        row, qr = drained(e); booked_hour(e, row)
+        old = row.reserved_until
+        row.last_seen_at = old + timedelta(minutes=50); c.meter_overrun(row, old + timedelta(minutes=50)); e.db.session.commit()
+        c.absorb_overrun(row, old, old + timedelta(minutes=30)); e.db.session.commit()
+        (part,) = [p for p in c.segments(row) if p.is_overrun]
+        assert part.starts_at == old + timedelta(minutes=30) and part.amount == c.overtime_amount(row, part.starts_at, part.ends_at)
