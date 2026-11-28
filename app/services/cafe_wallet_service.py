@@ -14,7 +14,7 @@ from app.models.cafe_wallet import (
 DEFAULT_POLICY = {
     'gaming_methods': ['cafe_wallet'], 'topup_channels': ['desk'],
     'desk_methods': ['cash', 'cafe_upi'], 'hash_online_collection': False,
-    'self_service': False, 'food_ordering': True, 'food_collection': 'vendor',
+    'self_service': False, 'food_ordering': True, 'food_collection': 'cafe',
     'durations': [{'minutes': 60}],
 }
 
