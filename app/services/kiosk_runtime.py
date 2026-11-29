@@ -567,6 +567,55 @@ def _stretch_runtime(vendor_id, console_id, user_id, old_end, new_end, booking_i
     changed(row)
 
 
+def publish_joined(vendor_id, joined):
+    """After commit: tell dashboards that follow-on bookings joined a running
+    session. A refresh signal only (existing event name and fields); the
+    dashboard reloads Live/Upcoming from the snapshot."""
+    if not joined:
+        return
+    from app.routes import _invalidate_vendor_caches
+    from app.services.websocket_service import socketio
+    _invalidate_vendor_caches(vendor_id)
+    for cid, ids in joined.items():
+        socketio.emit('booking_queue_updated', {'vendorId': vendor_id, 'console_id': cid, 'booking_ids': ids,
+                                                'reason': 'joined_session'}, room=f'vendor_{vendor_id}')
+
+
+def join_after_start(vendor_id, console_ids):
+    """A desk start (updateDeviceStatus / assignConsoleToMultipleBookings) of a
+    gamer's first slot also takes their back-to-back next slots onto the same
+    PC right away, so the session runs straight through instead of waiting for
+    the expiry sweep (or a second check-in at the boundary). Same rules as the
+    sweep: same gamer, same game, contiguous, accepted, free or same console;
+    squads keep explicit starts. Caller holds vendor_lock and commits.
+    Returns the joined booking ids."""
+    if db.engine.dialect.name != 'postgresql':
+        return []
+    joined = []
+    for cid in sorted({int(c) for c in console_ids or [] if c}):
+        for ids in adopt_follow_on_bookings(vendor_id, console_id=cid).values():
+            joined.extend(ids)
+    return joined
+
+
+def join_follow_ons(vendor_id):
+    """A booking just arrived or was accepted (booking service event): if it
+    starts exactly when a running session of the same gamer and game ends,
+    join it to that PC now rather than on the next sweep. Owns its transaction."""
+    vendor_id = positive_id(vendor_id)
+    if db.engine.dialect.name != 'postgresql':
+        return {}
+    try:
+        vendor_lock(vendor_id)
+        joined = adopt_follow_on_bookings(vendor_id)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+    publish_joined(vendor_id, joined)
+    return joined
+
+
 def expire_vendor(vendor_id):
     """Finalize elapsed/cancelled rows even with no connected kiosk."""
     vendor_id = positive_id(vendor_id)
@@ -600,14 +649,7 @@ def expire_vendor(vendor_id):
     joined = adopt_follow_on_bookings(vendor_id)
     healed = set(heal_console_availability(vendor_id)) - candidates
     db.session.commit()
-    if joined:
-        from app.routes import _invalidate_vendor_caches
-        from app.services.websocket_service import socketio
-        _invalidate_vendor_caches(vendor_id)
-        for cid, ids in joined.items():
-            # A refresh signal only: the dashboard reloads Live/Upcoming from the snapshot.
-            socketio.emit('booking_queue_updated', {'vendorId': vendor_id, 'console_id': cid, 'booking_ids': ids,
-                                                    'reason': 'joined_session'}, room=f'vendor_{vendor_id}')
+    publish_joined(vendor_id, joined)
     if expired or healed:
         from app.routes import _invalidate_vendor_caches
         from app.services.websocket_service import socketio, _emit_to_kiosk

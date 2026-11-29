@@ -122,6 +122,41 @@ class BridgeTests(unittest.TestCase):
         scope['_unlock_started_booking'](7, 9, 3)
         self.assertEqual(len(work), 1)
 
+    def test_confirmed_or_started_booking_joins_running_back_to_back_session(self):
+        work = []
+        seen = set()
+        def seen_recently(key):
+            if key in seen:
+                return True
+            seen.add(key)
+            return False
+        scope = load('_join_follow_ons_for', _seen_recently=seen_recently,
+                     _run_in_app=lambda fn: work.append(fn), _log_err=Mock())
+        scope['_join_follow_ons_for'](None, 9, 'confirmed')
+        scope['_join_follow_ons_for'](7, 9, 'pending_acceptance')  # cafe has not accepted yet
+        scope['_join_follow_ons_for'](7, 9, 'cancelled')
+        self.assertEqual(work, [])
+        scope['_join_follow_ons_for'](7, 9, 'confirmed')
+        scope['_join_follow_ons_for'](7, 9, 'confirmed')  # duplicate relay
+        scope['_join_follow_ons_for'](7, 10)  # current_slot carries no status
+        self.assertEqual(len(work), 2)
+
+    def test_upstream_booking_accept_and_start_trigger_the_join(self):
+        from typing import Dict, Any
+        join = Mock()
+        common = dict(_mark_pong=Mock(), _seen_recently=lambda key: False, _emit_downstream_to_vendor=Mock(),
+                      _log_info=Mock(), _log_warn=Mock(), _log_err=Mock(), _join_follow_ons_for=join,
+                      _unlock_started_booking=Mock(), Dict=Dict, Any=Any)
+        scope = load('_handle_upstream_booking', '_handle_upstream_current_slot', '_handle_upstream_pay_at_cafe_event',
+                     format_upcoming_booking_from_upstream=lambda data: {'bookingId': data['bookingId']}
+                     if data.get('status') == 'confirmed' else None, **common)
+        scope['_handle_upstream_booking']({'vendorId': 7, 'bookingId': 1323, 'status': 'confirmed', 'booking_status': 'upcoming'})
+        scope['_handle_upstream_booking']({'vendorId': 7, 'bookingId': 1324, 'status': 'pending_acceptance'})
+        scope['_handle_upstream_pay_at_cafe_event']('pay_at_cafe_accepted', {'vendorId': 7, 'bookingId': 1325})
+        scope['_handle_upstream_pay_at_cafe_event']('pay_at_cafe_rejected', {'vendorId': 7, 'bookingId': 1326})
+        scope['_handle_upstream_current_slot']({'vendorId': 7, 'bookId': 1327, 'console_id': 3})
+        self.assertEqual([c.args[:2] for c in join.call_args_list], [(7, 1323), (7, 1325), (7, 1327)])
+
     def test_bridge_listens_for_every_vendor_event_booking_emits(self):
         socket = Mock()
         names = [n.name for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name.startswith('_handle_upstream')]

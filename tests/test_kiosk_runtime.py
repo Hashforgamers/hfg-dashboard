@@ -538,6 +538,57 @@ class KioskTests(unittest.TestCase):
         self.assertEqual(db.session.execute(text("SELECT book_status FROM vendor_1_dashboard WHERE book_id=6")).scalar(), 'current')
         self.assertEqual(runtime['booking_window'](1, 5, 10)['booking_ids'], [5, 6])
 
+    def test_desk_start_takes_the_next_back_to_back_slot_in_one_check_in(self):
+        # 2:00-3:00 and 3:00-4:00 by one gamer, both accepted and unassigned:
+        # starting the first on PC 10 also runs the second there (no 3:00 check-in).
+        db.session.execute(text("UPDATE vendor_1_dashboard SET book_status='upcoming', console_id=-1 WHERE book_id=5"))
+        db.session.commit()
+        end = self._follow_on(6)
+        db.session.execute(text("UPDATE vendor_1_dashboard SET book_status='current', console_id=10 WHERE book_id=5"))
+        self.assertEqual(runtime['join_after_start'](1, [10]), [6])
+        db.session.commit()
+        row = db.session.execute(text("SELECT d.book_status, d.console_id, b.status FROM vendor_1_dashboard d JOIN bookings b ON b.id=d.book_id WHERE d.book_id=6")).one()
+        self.assertEqual(tuple(row), ('current', 10, 'checked_in'))
+        window = runtime['booking_window'](1, 5, 10)
+        self.assertEqual(window['booking_ids'], [5, 6])
+        _, expected_end = runtime['utc_window'](end.date(), self.end.time(), end.time())
+        self.assertEqual(window['end_time'], expected_end.isoformat())
+        # Starting again (or the sweep) changes nothing.
+        self.assertEqual(runtime['join_after_start'](1, [10]), [])
+
+    def test_desk_start_leaves_other_gamers_gaps_and_unaccepted_slots(self):
+        db.session.execute(text("INSERT INTO users VALUES(78,'Other')"))
+        db.session.commit()
+        self._follow_on(6, status='pending_acceptance')
+        self._follow_on(8, user=78)
+        self._follow_on(9, start=self.end + timedelta(minutes=5))
+        self.assertEqual(runtime['join_after_start'](1, [10]), [])
+
+    def test_booking_bought_while_playing_joins_now_and_tells_the_dashboard(self):
+        self._follow_on(6)
+        joined = runtime['join_follow_ons'](1)
+        self.assertEqual(joined, {10: [6]})
+        self.assertEqual(db.session.execute(text("SELECT book_status FROM vendor_1_dashboard WHERE book_id=6")).scalar(), 'current')
+        self.ws.socketio.emit.assert_any_call('booking_queue_updated', {'vendorId': 1, 'console_id': 10, 'booking_ids': [6],
+                                                                         'reason': 'joined_session'}, room='vendor_1')
+
+    def test_slot_boundary_does_not_end_or_free_a_joined_visit(self):
+        # The first slot ended a minute ago; the gamer's next one runs on.
+        boundary = self.start
+        first = boundary - timedelta(minutes=60)
+        db.session.execute(text("UPDATE vendor_1_dashboard SET date=:d, start_time=:s, end_time=:e WHERE book_id=5"),
+                           {'d': first.date(), 's': first.time(), 'e': boundary.time()})
+        db.session.commit()
+        self._follow_on(6, start=boundary, minutes=60)
+        self.assertEqual(runtime['join_follow_ons'](1), {10: [6]})
+        self.ws._emit_to_kiosk.reset_mock()
+        self.assertEqual(runtime['expire_vendor'](1), 0)
+        self.assertEqual(dict(db.session.execute(text("SELECT book_id, book_status FROM vendor_1_dashboard")).all()), {5: 'current', 6: 'current'})
+        self.assertFalse(db.session.execute(text('SELECT is_available FROM vendor_1_console_availability WHERE console_id=10')).scalar_one())
+        self.ws._emit_to_kiosk.assert_not_called()
+        window = runtime['booking_window'](1, 5, 10)
+        self.assertEqual((window['status'], window['booking_ids'], window['overtime_seconds']), ('active', [5, 6], 0))
+
     def test_follow_on_stretches_enrolled_pc_session(self):
         from types import SimpleNamespace
         end = self._follow_on(6)
