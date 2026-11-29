@@ -203,6 +203,31 @@ def _unlock_started_booking(vendor_id, booking_id, console_id=None):
         _log_err("Kiosk unlock for upstream booking failed vendor=%s booking=%s", vendor_id, booking_id)
 
 
+def _join_follow_ons_for(vendor_id, booking_id, status=None):
+    """A booking confirmed/accepted/started by the booking service that is a
+    running gamer's next back-to-back slot joins that session now, instead of
+    waiting up to one expiry sweep (30s) and showing as a separate check-in."""
+    try:
+        vendor_id = int(vendor_id or 0)
+    except (TypeError, ValueError):
+        return
+    if vendor_id <= 0:
+        return
+    if status is not None and str(status).lower() not in ("confirmed", "checked_in", "current", "booked"):
+        return
+    if _seen_recently(("join", vendor_id, str(booking_id), str(status))):
+        return
+
+    def work():
+        from app.services.kiosk_runtime import join_follow_ons
+        join_follow_ons(vendor_id)
+
+    try:
+        _run_in_app(work)
+    except Exception:
+        _log_err("Joining follow-on bookings failed vendor=%s booking=%s", vendor_id, booking_id)
+
+
 # -----------------------------------------------------------------------------
 # Downstream emit (to dashboard clients)
 # -----------------------------------------------------------------------------
@@ -363,6 +388,7 @@ def _handle_upstream_booking(data: Dict[str, Any]):
         if upcoming_payload:
             _emit_downstream_to_vendor(vendor_id, "upcoming_booking", upcoming_payload)
             _log_info("Emitted dashboard_upcoming_booking (confirmed) vendor=%s bookingId=%s", vendor_id, booking_id)
+            _join_follow_ons_for(vendor_id, booking_id, data.get("status"))
     except Exception:
         _log_err("Error handling upstream booking payload")
 
@@ -393,6 +419,7 @@ def _handle_upstream_current_slot(data: Dict[str, Any]):
             data.get("bookingId") or data.get("booking_id") or data.get("bookId") or data.get("book_id"),
             data.get("console_id") or data.get("consoleId"),
         )
+        _join_follow_ons_for(vendor_id, data.get("bookingId") or data.get("booking_id") or data.get("bookId") or data.get("book_id"))
     except Exception:
         _log_err("Error handling upstream current_slot payload")
 
@@ -428,6 +455,8 @@ def _handle_upstream_pay_at_cafe_event(event: str, data: Dict[str, Any]):
             )
         except Exception:
             _log_warn("Failed emitting booking_queue_updated vendor=%s event=%s", vendor_id, event)
+        if event == "pay_at_cafe_accepted":
+            _join_follow_ons_for(vendor_id, data.get("bookingId") or data.get("booking_id"), "confirmed")
         _log_info("Relayed %s vendor=%s bookingId=%s", event, vendor_id, data.get("bookingId"))
     except Exception:
         _log_err("Error handling upstream %s payload", event)
