@@ -42,6 +42,25 @@ def _calculate_controller_total(base_price, tiers, quantity):
     return float(controller_total(base_price, tiers, quantity))
 
 
+CHARGE_MODES = ("per_session", "per_hour")
+
+
+def _charge_mode_ready():
+    """The additive charge_mode column (sql/20261129_controller_charge_mode.sql) exists."""
+    from sqlalchemy import text
+    return bool(db.session.execute(text("""SELECT 1 FROM information_schema.columns
+        WHERE table_name='controller_pricing_rules' AND column_name='charge_mode'
+          AND table_schema=ANY(current_schemas(false))""")).first())
+
+
+def _rule_charge_mode(rule_id):
+    from sqlalchemy import text
+    if not rule_id or not _charge_mode_ready():
+        return "per_session"
+    value = db.session.execute(text("SELECT charge_mode FROM controller_pricing_rules WHERE id=:id"), {"id": rule_id}).scalar()
+    return value if value in CHARGE_MODES else "per_session"
+
+
 def _serialize_controller_rule(rule, console_type, available_game_id):
     active_tiers = [tier.to_dict() for tier in rule.tiers if tier.is_active]
     active_tiers.sort(key=lambda t: t["quantity"])
@@ -51,6 +70,8 @@ def _serialize_controller_rule(rule, console_type, available_game_id):
         "base_price": float(rule.base_price),
         "tiers": active_tiers,
         "is_active": rule.is_active,
+        # Additive: per_session (default, one charge per session) or per_hour (30-minute blocks).
+        "charge_mode": _rule_charge_mode(getattr(rule, "id", None)),
     }
 
 
@@ -521,6 +542,7 @@ def get_controller_pricing(vendor_id):
                     "tiers": [],
                     "is_active": False,
                     "configured": False,
+                    "charge_mode": "per_session",
                 }
                 continue
 
@@ -555,6 +577,7 @@ def upsert_controller_pricing(vendor_id):
                     "console_type": console_type,
                     "base_price": rule_data.get("base_price", 0),
                     "tiers": rule_data.get("tiers", []),
+                    "charge_mode": rule_data.get("charge_mode"),
                 })
         elif isinstance(data.get("rules"), list):
             payload_rules = data["rules"]
@@ -630,6 +653,11 @@ def upsert_controller_pricing(vendor_id):
                 errors.append(tier_error)
                 continue
 
+            charge_mode = entry.get("charge_mode")
+            if charge_mode is not None and charge_mode not in CHARGE_MODES:
+                errors.append(f'charge_mode must be per_session or per_hour for "{console_type}"')
+                continue
+
             rule = ControllerPricingRule.query.filter_by(
                 vendor_id=vendor_id,
                 available_game_id=game.id
@@ -662,6 +690,12 @@ def upsert_controller_pricing(vendor_id):
                 )
 
             db.session.flush()
+            if charge_mode is not None:
+                if not _charge_mode_ready():
+                    errors.append("Per-hour controller charging needs the controller charge_mode migration first.")
+                    continue
+                from sqlalchemy import text
+                db.session.execute(text("UPDATE controller_pricing_rules SET charge_mode=:m WHERE id=:id"), {"m": charge_mode, "id": rule.id})
             db.session.refresh(rule)
             updated.append(_serialize_controller_rule(rule, console_type, game.id))
 
@@ -724,11 +758,18 @@ def calculate_controller_pricing(vendor_id):
 
         tiers = [tier.to_dict() for tier in rule.tiers if tier.is_active]
         total_price = _calculate_controller_total(float(rule.base_price), tiers, quantity)
+        mode = _rule_charge_mode(rule.id)
+        minutes = request.args.get("minutes", type=int)
+        if mode == "per_hour":
+            # Same rule as the booking service: per hour, 30-minute blocks, unknown length = 1 hour.
+            blocks = math.ceil(max(1, minutes if minutes is not None else 60) / 30)
+            total_price = round(total_price * blocks / 2, 2)
 
         return jsonify({
             'success': True,
             'console_type': console_type,
             'quantity': quantity,
+            'charge_mode': mode,
             'total_price': total_price,
             'base_price': float(rule.base_price),
             'tiers': tiers,
