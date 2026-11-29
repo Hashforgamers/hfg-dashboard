@@ -208,3 +208,25 @@ def test_dated_session_slots_cover_midnight_without_repeating_previous_day():
     assert math.session_amount(50,slots,[],datetime.combine(day,time(23,45)),30) == 5000
     with pytest.raises(ValueError,match='cover'):
         math.session_amount(50,slots[:1],[],datetime.combine(day,time(23,45)),30)
+
+
+def test_controller_charge_mode_defaults_and_per_hour(pricing_api):
+    e=pricing_api;c=e.app.test_client();headers=auth(staff_token(e,'owner'));url='/api/vendor/1/controller-pricing'
+    body={'pricing':{'playstation':{'base_price':80,'tiers':[]}}}
+    assert c.put(url,json=body,headers=headers).status_code==200
+    # Before the migration: per_session everywhere, and per_hour is refused with a clear message.
+    assert c.get(url).json['pricing']['playstation']['charge_mode']=='per_session'
+    refused=c.put(url,json={'pricing':{'playstation':dict(body['pricing']['playstation'],charge_mode='per_hour')}},headers=headers)
+    assert refused.status_code==400 and 'migration' in str(refused.json)
+    with e.app.app_context():
+        e.db.session.execute(text((ROOT/'sql/20261129_controller_charge_mode.sql').read_text()));e.db.session.commit()
+    assert c.get(url).json['pricing']['playstation']['charge_mode']=='per_session'   # existing rows keep today's behaviour
+    assert c.put(url,json={'pricing':{'playstation':dict(body['pricing']['playstation'],charge_mode='hourly')}},headers=headers).status_code==400
+    assert c.put(url,json={'pricing':{'playstation':dict(body['pricing']['playstation'],charge_mode='per_hour')}},headers=headers).status_code==200
+    assert c.get(url).json['pricing']['playstation']['charge_mode']=='per_hour'
+    two_hours=c.get(url+'/calculate?console_type=playstation&quantity=2&minutes=120').json
+    assert two_hours['total_price']==320 and two_hours['charge_mode']=='per_hour'
+    assert c.get(url+'/calculate?console_type=playstation&quantity=1&minutes=30').json['total_price']==40
+    # Saving without charge_mode (older dashboards) leaves the setting alone.
+    assert c.put(url,json=body,headers=headers).status_code==200
+    assert c.get(url).json['pricing']['playstation']['charge_mode']=='per_hour'
