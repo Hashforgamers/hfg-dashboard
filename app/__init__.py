@@ -177,6 +177,8 @@ def create_app():
     register_commands(app)
     from app.controllers.cafe_wallet_controller import bp_cafe, register_cafe_runtime
     app.register_blueprint(bp_cafe)
+    from app.controllers.cafe_managed_accounts_controller import bp_managed
+    app.register_blueprint(bp_managed)
     register_cafe_runtime(app, socketio)
     from app.services.cafe_audit_hooks import install_cafe_audit_hooks
     install_cafe_audit_hooks(app)
