@@ -96,6 +96,15 @@ def resolve_qr(token):
     return link
 
 
+def gamer_qr(token):
+    """resolve_qr for gamer-authenticated calls; managed tokens stay on their PC."""
+    link = resolve_qr(token)
+    bound = g.get('cafe_token_link_id')
+    if bound is not None and bound != link.id:
+        raise CafeError('This sign-in only works on the PC where it was made.', 403)
+    return link
+
+
 def gamer_required(fn):
     @wraps(fn)
     def wrapped(*args, **kwargs):
@@ -106,6 +115,8 @@ def gamer_required(fn):
             if claims.get('scope') != 'cafe_gamer':
                 raise ValueError()
             g.cafe_user_id = int(claims['sub'])
+            # Cafe-managed (kiosk password) tokens only work on the PC that signed in.
+            g.cafe_token_link_id = claims.get('link_id') if claims.get('managed') else None
         except (jwt.InvalidTokenError, ValueError, TypeError):
             raise CafeError('Sign in to Hash to continue', 401)
         return fn(*args, **kwargs)
@@ -521,7 +532,7 @@ def public_session(row):
 @bp_cafe.get('/checkout')
 @gamer_required
 def checkout_info():
-    link = resolve_qr(request.args.get('qr'))
+    link = gamer_qr(request.args.get('qr'))
     return jsonify(checkout_details(link, g.cafe_user_id, include_bookings=True))
 
 
@@ -531,7 +542,7 @@ def checkout():
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict) or body.get('meals'):
         raise CafeError('Food orders have a separate checkout.')
-    link = resolve_qr(body.get('qr'))
+    link = gamer_qr(body.get('qr'))
     if body.get('booking_id') is not None:
         if body.get('payment_method') not in (None, 'existing_booking'):
             raise CafeError('Existing bookings do not require a second payment.')
@@ -795,7 +806,7 @@ def food_context(data):
         if not row or row.state not in ('reserved', 'active'):
             raise CafeError('An active session is required', 403)
         return db.session.get(ConsoleLinkSession, row.link_id)
-    return resolve_qr(data.get('qr'))
+    return gamer_qr(data.get('qr'))
 
 
 @bp_cafe.get('/<int:vendor_id>/sessions/live')
@@ -952,7 +963,7 @@ def agent_continuation_quote():
 @bp_cafe.get('/checkout/affordable')
 @gamer_required
 def wallet_affordable_checkout():
-    link=resolve_qr(request.args.get('qr'))
+    link=gamer_qr(request.args.get('qr'))
     from app.services.cafe_session_pricing import affordable_duration, console_durations
     row=CafeWallet.query.filter_by(vendor_id=link.vendor_id,user_id=g.cafe_user_id).first()
     balance=row.balance-row.reserved if row else 0
