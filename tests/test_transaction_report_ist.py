@@ -1,5 +1,6 @@
 """Transactions page: IST day boundaries and desk money from the cafe wallet ledger."""
 import ast
+import importlib.util
 import os
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -9,14 +10,17 @@ from zoneinfo import ZoneInfo
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS'}
+NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS', '_settlement_fields'}
+_spec = importlib.util.spec_from_file_location('settlement_math', ROOT / 'app/services/settlement_math.py')
+settlement_math = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(settlement_math)
 
 
 def helpers(**scope):
     tree = ast.parse((ROOT / 'app/routes.py').read_text())
     body = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in NAMES)
             or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in NAMES for t in n.targets))]
-    scope.update(datetime=datetime, timedelta=timedelta, dt_timezone=timezone, IST=ZoneInfo('Asia/Kolkata'))
+    scope.update(settlement_math=settlement_math, datetime=datetime, timedelta=timedelta, dt_timezone=timezone, IST=ZoneInfo('Asia/Kolkata'))
     exec(compile(ast.Module(body=body, type_ignores=[]), 'routes', 'exec'), scope)
     return scope
 
@@ -25,6 +29,15 @@ def test_early_morning_utc_payment_lands_on_ist_day():
     h = helpers()
     txn = SimpleNamespace(booking_date=date(2026, 11, 21), booking_time=time(22, 58), source_channel='dashboard')
     assert h['_transaction_local_stamp'](txn) == datetime(2026, 11, 22, 4, 28)
+
+
+def test_report_rows_say_who_collected_the_money():
+    h = helpers()
+    online = h['_settlement_fields'](500, 10, 'payment_gateway', 'payment_gateway', 'completed', 'app')
+    assert online == {'channel': 'app', 'paymentMethod': 'online', 'paymentMethodLabel': 'Online (paid in Hash app)',
+                      'collectedBy': 'hash', 'hashOwesCafe': 490}
+    cash = h['_settlement_fields'](15, 0, 'cash', 'cash', 'completed', 'dashboard')
+    assert cash['collectedBy'] == 'cafe' and cash['hashOwesCafe'] == 0
 
 
 def test_excel_history_rows_are_already_local():
@@ -77,6 +90,7 @@ def test_wallet_desk_money_is_listed_once_in_ist_range():
             h = helpers(db=db, User=User, text=text)
             rows = h['_cafe_wallet_report_rows'](7, date(2026, 11, 22), date(2026, 11, 22))
             assert sorted((r['bookingType'], r['amount']) for r in rows) == [('extra_time_collection', 25.0), ('wallet_topup', 500.0)]
+            assert {r['collectedBy'] for r in rows} == {'cafe'} and {r['hashOwesCafe'] for r in rows} == {0}
             assert {r['slotDate'] for r in rows} == {'2026-11-22'} and rows[0]['slotTime'] == '04:28 AM'
             assert h['_cafe_wallet_report_rows'](7, date(2026, 11, 21), date(2026, 11, 21)) == []
     finally:

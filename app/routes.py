@@ -49,6 +49,7 @@ from sqlalchemy import and_
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.services.payload_formatters import format_current_slot_item
+from app.services import settlement_math
  
 from collections import Counter
 
@@ -336,7 +337,7 @@ def _group_checkout_transactions(rows):
     money_fields = (
         "amount", "originalAmount", "discountedAmount", "baseAmount", "mealsAmount",
         "controllerAmount", "waiveOffAmount", "appFeeAmount", "netAmount", "taxableAmount",
-        "cgstAmount", "sgstAmount", "igstAmount", "totalWithTax",
+        "cgstAmount", "sgstAmount", "igstAmount", "totalWithTax", "hashOwesCafe",
     )
     group_fields = (
         "userId", "slotDate", "playDate", "bookingType", "modeOfPayment", "paymentUseCase",
@@ -361,6 +362,16 @@ def _group_checkout_transactions(rows):
             summary[field] = round(fsum(float(charge[field] or 0) for charge in charges), 2)
         result.append(summary)
     return result
+
+
+def _settlement_fields(amount, app_fee, use_case, mode, status, source):
+    """Who collected the money and what Hash owes for it (see settlement_math)."""
+    settled = settlement_math.settle_row(amount, app_fee, use_case, mode, status, source)
+    return {
+        "channel": settled["channel"], "paymentMethod": settled["method"],
+        "paymentMethodLabel": settled["methodLabel"], "collectedBy": settled["collectedBy"],
+        "hashOwesCafe": settled["hashOwesCafe"],
+    }
 
 
 def _transaction_local_stamp(txn):
@@ -420,6 +431,8 @@ def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
             "appFeeAmount": 0.0, "netAmount": amount, "taxableAmount": amount, "gstRate": 0.0,
             "cgstAmount": 0.0, "sgstAmount": 0.0, "igstAmount": 0.0, "totalWithTax": amount,
             "reason": entry.reason,
+            **_settlement_fields(amount, 0.0, entry.method or "cafe_wallet", entry.method, "completed", "cafe_wallet"),
+            "walletKind": entry.kind,
         })
     return rows
 
@@ -523,6 +536,8 @@ def get_transaction_report(to_date, from_date, vendor_id):
                 "sgstAmount": sgst_amount,
                 "igstAmount": igst_amount,
                 "totalWithTax": total_with_tax,
+                **_settlement_fields(txn.amount, app_fee_amount, txn.payment_use_case,
+                                     txn.mode_of_payment, txn.settlement_status, txn.source_channel),
             }, checkout_id, game_id))
 
         report = _group_checkout_transactions(result) + _cafe_wallet_report_rows(vendor_id, from_date, to_date)
@@ -5514,6 +5529,13 @@ def upsert_vendor_notification_preferences(vendor_id: int):
 
 @dashboard_service.route('/vendor/<int:vendor_id>/settlements/summary', methods=['GET'])
 def get_vendor_settlement_summary(vendor_id: int):
+    """Date-wise settlement in cafe-local (IST) days, same rows as the Transactions report.
+
+    Paid by Hash comes from payouts Hash actually made (payout_transactions),
+    not from the booking's settlement_status: a "completed" cash booking was
+    paid to the cafe by the gamer, never by Hash.
+    """
+    sm = settlement_math
     try:
         vendor = Vendor.query.get(vendor_id)
         if not vendor:
@@ -5527,86 +5549,65 @@ def get_vendor_settlement_summary(vendor_id: int):
                 return default_date
             return datetime.fromisoformat(raw).date()
 
-        today = datetime.utcnow().date()
-        default_from = today.replace(day=1)
-        from_date = _parse_or_default(from_date_raw, default_from)
+        today = datetime.now(IST).date()
+        from_date = _parse_or_default(from_date_raw, today.replace(day=1))
         to_date = _parse_or_default(to_date_raw, today)
         if from_date > to_date:
             return jsonify({"success": False, "message": "from date cannot be after to date"}), 400
 
+        columns = (
+            Transaction.booking_date, Transaction.booking_time, Transaction.source_channel,
+            Transaction.amount, Transaction.app_fee_amount, Transaction.payment_use_case,
+            Transaction.mode_of_payment, Transaction.settlement_status,
+        )
         tx_rows = (
-            Transaction.query
-            .filter(
-                Transaction.vendor_id == vendor_id,
-                Transaction.booking_date >= from_date,
-                Transaction.booking_date <= to_date,
-            )
-            .order_by(Transaction.booking_date.asc(), Transaction.id.asc())
+            db.session.query(*columns)
+            .filter(Transaction.vendor_id == vendor_id, Transaction.booking_date <= to_date)
             .all()
         )
 
-        done_statuses = {"done", "settled", "completed", "paid_to_vendor"}
-        pending_statuses = {"pending", "due", "unpaid"}
-
-        daily_map: Dict[str, Dict[str, Any]] = {}
+        days: Dict[str, Dict[str, Any]] = {}
+        opening_balance = 0.0
         for tx in tx_rows:
-            day_key = tx.booking_date.isoformat() if tx.booking_date else "unknown"
-            bucket = daily_map.setdefault(
-                day_key,
-                {
-                    "date": day_key,
-                    "bookings_count": 0,
-                    "gross_amount": 0.0,
-                    "app_fee_amount": 0.0,
-                    "net_amount": 0.0,
-                    "paid_by_hash_amount": 0.0,
-                    "pending_amount": 0.0,
-                    "done_count": 0,
-                    "pending_count": 0,
-                },
-            )
+            stamp = _transaction_local_stamp(tx)
+            if stamp is None or stamp.date() > to_date:
+                continue
+            settled = sm.settle_row(tx.amount, tx.app_fee_amount, tx.payment_use_case,
+                                    tx.mode_of_payment, tx.settlement_status, tx.source_channel)
+            if stamp.date() < from_date:
+                opening_balance += settled["hashOwesCafe"]
+                continue
+            day_key = stamp.date().isoformat()
+            day = days.setdefault(day_key, sm.empty_day(day_key))
+            sm.add_transaction(day, settled, tx.amount, tx.app_fee_amount)
 
-            gross_amount = float(tx.amount or 0)
-            app_fee_amount = float(tx.app_fee_amount or 0)
-            net_amount = max(gross_amount - app_fee_amount, 0.0)
-            status = str(tx.settlement_status or "").strip().lower()
+        payouts = PayoutTransaction.query.filter(PayoutTransaction.vendor_id == vendor_id).all()
+        payout_rows = []
+        for payout in payouts:
+            if str(payout.status or "").upper() not in sm.PAYOUT_DONE_STATUSES:
+                continue
+            moment = payout.payout_date or payout.created_at
+            if moment is None:
+                continue
+            if moment.tzinfo is not None:
+                moment = moment.astimezone(IST)
+            paid_on = moment.date()
+            if paid_on > to_date:
+                continue
+            amount = float(payout.amount or 0)
+            if paid_on < from_date:
+                opening_balance -= amount
+                continue
+            day_key = paid_on.isoformat()
+            days.setdefault(day_key, sm.empty_day(day_key))["paid_by_hash_amount"] += amount
+            payout_rows.append({
+                "id": payout.id, "date": day_key, "amount": round(amount, 2),
+                "transfer_mode": payout.transfer_mode, "utr_number": payout.utr_number,
+                "remarks": payout.remarks,
+            })
 
-            bucket["bookings_count"] += 1
-            bucket["gross_amount"] += gross_amount
-            bucket["app_fee_amount"] += app_fee_amount
-            bucket["net_amount"] += net_amount
-
-            if status in done_statuses:
-                bucket["done_count"] += 1
-                bucket["paid_by_hash_amount"] += net_amount
-            elif status in pending_statuses:
-                bucket["pending_count"] += 1
-                bucket["pending_amount"] += net_amount
-            else:
-                bucket["pending_amount"] += net_amount
-
-        daily_rows = [
-            {
-                **row,
-                "gross_amount": round(row["gross_amount"], 2),
-                "app_fee_amount": round(row["app_fee_amount"], 2),
-                "net_amount": round(row["net_amount"], 2),
-                "paid_by_hash_amount": round(row["paid_by_hash_amount"], 2),
-                "pending_amount": round(row["pending_amount"], 2),
-            }
-            for row in sorted(daily_map.values(), key=lambda x: x["date"], reverse=True)
-        ]
-
-        totals = {
-            "bookings_count": sum(r["bookings_count"] for r in daily_rows),
-            "gross_amount": round(sum(r["gross_amount"] for r in daily_rows), 2),
-            "app_fee_amount": round(sum(r["app_fee_amount"] for r in daily_rows), 2),
-            "net_amount": round(sum(r["net_amount"] for r in daily_rows), 2),
-            "paid_by_hash_amount": round(sum(r["paid_by_hash_amount"] for r in daily_rows), 2),
-            "pending_amount": round(sum(r["pending_amount"] for r in daily_rows), 2),
-            "done_count": sum(r["done_count"] for r in daily_rows),
-            "pending_count": sum(r["pending_count"] for r in daily_rows),
-        }
+        daily_rows = sm.finish_days(list(days.values()), opening_balance)
+        totals = sm.totals_for(daily_rows, opening_balance)
 
         return jsonify({
             "success": True,
@@ -5615,6 +5616,7 @@ def get_vendor_settlement_summary(vendor_id: int):
             "to": to_date.isoformat(),
             "totals": totals,
             "rows": daily_rows,
+            "payouts": sorted(payout_rows, key=lambda r: r["date"]),
         }), 200
     except ValueError:
         return jsonify({"success": False, "message": "Invalid date format. Use YYYY-MM-DD"}), 400
