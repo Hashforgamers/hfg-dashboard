@@ -62,7 +62,12 @@ def ledger_report(vendor_id,args):
               ||' · difference '||CAST((COALESCE(s.counted_cash,0)-COALESCE(s.expected_cash,0))/100.0 AS numeric(14,2))
               ||' · UPI '||CAST(COALESCE(s.upi_receipts,0)/100.0 AS numeric(14,2))
               ||COALESCE(' · handed to '||s.handover_to_name,'')||COALESCE(' · note: '||s.closing_note,''),
-            'shift',s.actor_name,s.id FROM cafe_staff_shifts s WHERE s.vendor_id=:vendor AND s.closed_at IS NOT NULL"""
+            'shift',s.actor_name,s.id FROM cafe_staff_shifts s WHERE s.vendor_id=:vendor AND s.closed_at IS NOT NULL
+            UNION ALL SELECT 'cash-drop:'||CAST(a.id AS text),a.created_at,'cash_to_owner',CAST(a.details->>'amount' AS bigint),'cash',a.actor_name,'—',NULL,a.details->>'shift_id',NULL,NULL,
+            'Cash handed to '||COALESCE(a.details->>'received_by','Owner')
+              ||CASE WHEN a.details->>'phase'='close' THEN ' at shift end' ELSE ' during shift' END
+              ||COALESCE(' · note: '||(a.details->>'note'),''),
+            'shift',a.details->>'staff',a.details->>'shift_id' FROM cafe_activity_audit a WHERE a.vendor_id=:vendor AND a.action='shift.cash_drop'"""
     if _has_table('kiosk_session_credit_ledger'):
         has_basis=_has_column('kiosk_session_credit_ledger','credit_basis')
         # Cafe-policy credit (kiosk auto-extend) is labelled apart from player-consented credit.

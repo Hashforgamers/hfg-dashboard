@@ -136,8 +136,9 @@ def topup(vendor_id, user_id, body, actor):
     if method not in policy(vendor_id)['desk_methods']:
         raise CafeError('This desk payment method is disabled', 403)
     shift = drawer_shift(vendor_id, actor)
-    if not shift:
-        raise CafeError('Start a shift before collecting money', 409)
+    # Cash goes into the drawer, so it needs an open shift. UPI goes to the cafe's bank account.
+    if method == 'cash' and not shift:
+        raise CafeError('No shift is open. Start a shift before taking cash.', 409)
     from app.models.user import User
     if not db.session.get(User, user_id):
         raise CafeError('Gamer not found', 404)
@@ -145,7 +146,7 @@ def topup(vendor_id, user_id, body, actor):
     from app.services.session_extensions import ready, debt
     repays=ready() and debt(vendor_id,user_id)>0
     entry=ledger(w, 'topup', amount, actor, idem, fp, method=method,
-                 shift_id=shift.id, reason='Desk top-up including credit repayment' if repays else 'Desk top-up')
+                 shift_id=shift.id if shift else None, reason='Desk top-up including credit repayment' if repays else 'Desk top-up')
     from app.services.session_extensions import repay_from_topup
     repaid=repay_from_topup(w,amount,actor,idem)
     return entry
@@ -172,7 +173,7 @@ def refund(vendor_id, entry_id, body, actor):
     if w.balance + delta < w.reserved:
         raise CafeError('Insufficient available balance for reversal', 409)
     shift = drawer_shift(vendor_id, actor)
-    if original.kind == 'topup' and not shift:
+    if original.kind == 'topup' and original.method == 'cash' and not shift:
         raise CafeError('Start a shift before returning a desk payment', 409)
     w.balance += delta
     return ledger(w, 'refund', delta, actor, idem, fingerprint([entry_id, reason]),

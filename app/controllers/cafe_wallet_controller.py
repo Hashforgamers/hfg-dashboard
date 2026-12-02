@@ -26,6 +26,9 @@ bp_cafe = Blueprint('cafe_wallet', __name__, url_prefix='/api/cafe')
 @bp_cafe.errorhandler(CafeError)
 def cafe_error(error):
     db.session.rollback()
+    if error.message.startswith('No shift is open'):
+        # The dashboard opens its Start shift screen on this code.
+        return jsonify(error=error.message, code='shift_required'), error.status
     return jsonify(error=error.message), error.status
 
 
@@ -442,6 +445,22 @@ def close_shift(vendor_id, shift_id):
     return jsonify(shifts_service.present(row))
 
 
+@bp_cafe.post('/<int:vendor_id>/shifts/<shift_id>/cash-drops')
+@jwt_required()
+def shift_cash_drop(vendor_id, shift_id):
+    """Hand cash from the open drawer to the owner mid-shift."""
+    from app.services import cafe_shift_service as shifts_service
+    actor = _shift_actor(vendor_id)
+    shifts_service.lock_cafe(vendor_id)
+    row = CafeShift.query.filter_by(id=shift_id, vendor_id=vendor_id).populate_existing().with_for_update().first()
+    if not row:
+        raise CafeError('Shift not found', 404)
+    shifts_service.cash_drop(vendor_id, row, actor, request.get_json(silent=True) or {})
+    db.session.commit()
+    _shift_changed(vendor_id)
+    return jsonify(shifts_service.present(row))
+
+
 def _shift_changed(vendor_id):
     try:
         from app.services.websocket_service import socketio
@@ -821,11 +840,11 @@ def collect_food(vendor_id, order_id):
     if method not in policy(vendor_id)['desk_methods']:
         raise CafeError('Desk payment method disabled', 403)
     shift = drawer_shift(vendor_id, actor)
-    if not shift:
-        raise CafeError('Start a shift before collecting payment', 409)
+    if method == 'cash' and not shift:
+        raise CafeError('No shift is open. Start a shift before taking cash.', 409)
     # Collection enters shift reconciliation, never the gamer's wallet balance.
     ledger(w, 'food_collection', order.amount, actor, f'food:{order.id}', fingerprint([order.id]),
-           method=method, shift_id=shift.id, reason=f'Food order {order.id}')
+           method=method, shift_id=shift.id if shift else None, reason=f'Food order {order.id}')
     order.state = 'paid'
     audit(vendor_id, actor, 'food.collected', {'order_id':order.id, 'method':method, 'amount':order.amount})
     db.session.commit()

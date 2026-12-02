@@ -13,7 +13,7 @@ from datetime import datetime
 from sqlalchemy import func, text
 
 from app.extension.extensions import db
-from app.models.cafe_wallet import CafeShift, CafeLedger
+from app.models.cafe_wallet import CafeShift, CafeLedger, CafeAudit
 from app.services.cafe_wallet_service import CafeError, audit, integer, drawer_shift
 
 CASH_MODES = {'cash', 'offline', 'cash_at_cafe', 'desk_cash', 'pay_at_cafe_cash'}
@@ -34,6 +34,14 @@ def lock_cafe(vendor_id):
 def open_shift_for(vendor_id, actor=None):
     """The cafe's open drawer shift (see cafe_wallet_service.drawer_shift)."""
     return drawer_shift(vendor_id, actor or {'id': ''})
+
+
+def left_in_drawer(row):
+    """Cash left in the drawer when a shift closed (after any hand-over to the owner)."""
+    totals = row.totals or {}
+    if totals.get('left_in_drawer') is not None:
+        return int(totals['left_in_drawer'])
+    return int(row.counted_cash or 0)
 
 
 def last_closed_shift(vendor_id):
@@ -78,6 +86,9 @@ def _booking_payments(vendor_id, start, end):
         sql += " AND booking_date BETWEEN :first_day AND :last_day"
     if has_status:
         sql += " AND lower(coalesce(settlement_status,'')) NOT IN :void"
+        # A charge still waiting to be paid (pay-later, kiosk extension, food on the tab) is not cash
+        # in the drawer yet; hfg-booking re-stamps it with the collection time when it is settled.
+        sql += " AND NOT (lower(coalesce(settlement_status,'')) IN ('pending','unpaid','due') AND amount > 0)"
     if has_source:
         sql += " AND coalesce(source_channel,'') <> 'excel_import'"
     sql += " GROUP BY 1"
@@ -113,6 +124,21 @@ def _ledger_movements(shift_id):
     return out
 
 
+CASH_DROP = 'shift.cash_drop'
+
+
+def cash_drops(row):
+    """Cash handed from this shift's drawer to the owner, as immutable audit rows."""
+    rows = (CafeAudit.query.filter(CafeAudit.vendor_id == row.vendor_id, CafeAudit.action == CASH_DROP,
+                                   CafeAudit.created_at >= row.opened_at)
+            .order_by(CafeAudit.id).all())
+    return [r for r in rows if (r.details or {}).get('shift_id') == row.id]
+
+
+def _dropped(row, phase):
+    return sum(int((r.details or {}).get('amount') or 0) for r in cash_drops(row) if (r.details or {}).get('phase') == phase)
+
+
 def _sessions_started(vendor_id, start, end):
     try:
         if db.engine.dialect.name == 'postgresql' and db.session.execute(text("SELECT to_regclass('kiosk_runtime_sessions')")).scalar():
@@ -130,13 +156,15 @@ def shift_totals(row, until=None):
     ledger = _ledger_movements(row.id)
     booking_cash, booking_digital, booking_count = _booking_payments(row.vendor_id, row.opened_at, end)
     cash_in = booking_cash + ledger['wallet_cash_in']
-    expected = row.opening_cash + cash_in - ledger['cash_returned']
+    handed_during = _dropped(row, 'during')
+    expected = row.opening_cash + cash_in - ledger['cash_returned'] - handed_during
     return {
         'opening_cash': row.opening_cash,
         'booking_cash': booking_cash,
         'wallet_cash': ledger['wallet_cash_in'],
         'cash_collected': cash_in,
         'cash_returned': ledger['cash_returned'],
+        'cash_to_owner_during': handed_during,
         'expected_cash': expected,
         'booking_upi': booking_digital,
         'wallet_upi': ledger['wallet_digital_in'],
@@ -159,6 +187,11 @@ def present(row, live=True):
         data['difference'] = row.counted_cash - row.expected_cash
     else:
         data['difference'] = None
+    data['left_in_drawer'] = left_in_drawer(row) if row.closed_at else None
+    data['cash_drops'] = [{'amount': (r.details or {}).get('amount'), 'phase': (r.details or {}).get('phase'),
+                           'received_by': (r.details or {}).get('received_by'), 'note': (r.details or {}).get('note'),
+                           'by': r.actor_name, 'at': _iso(r.created_at)} for r in cash_drops(row)]
+    data['cash_to_owner'] = sum(int(d['amount'] or 0) for d in data['cash_drops'])
     end = row.closed_at or datetime.utcnow()
     data['duration_minutes'] = max(0, int((end - row.opened_at).total_seconds() // 60))
     return data
@@ -178,6 +211,24 @@ def _amount(body, key):
     return integer(value, 0)
 
 
+def _drop(vendor_id, row, actor, amount, phase, received_by=None, note=None):
+    received = str(received_by or 'Owner').strip()[:120] or 'Owner'
+    audit(vendor_id, actor, CASH_DROP, {'shift_id': row.id, 'staff': row.actor_name, 'amount': amount,
+          'phase': phase, 'received_by': received, 'note': note})
+
+
+def cash_drop(vendor_id, row, actor, body):
+    """Hand cash from the open drawer to the owner during a shift. Lowers expected cash."""
+    if row.closed_at:
+        raise CafeError('This shift is already closed')
+    amount = integer((body or {}).get('amount'), 1)
+    available = shift_totals(row)['expected_cash']
+    if amount > available:
+        raise CafeError(f'Only {available / 100:.2f} should be in the drawer')
+    _drop(vendor_id, row, actor, amount, 'during', (body or {}).get('received_by'), _note(body))
+    return amount
+
+
 def close(vendor_id, row, actor, body, *, handover=False):
     """Count the drawer and close. ``actor`` may be the next staff member taking over."""
     if row.closed_at:
@@ -189,6 +240,11 @@ def close(vendor_id, row, actor, body, *, handover=False):
     difference = counted - totals['expected_cash']
     if difference and not note:
         raise CafeError('Cash does not match. Add a short note explaining the difference.')
+    # Optional: hand some or all of the counted cash to the owner, leaving a float (or ₹0).
+    to_owner = (body or {}).get('cash_to_owner') or 0
+    to_owner = integer(to_owner, 0) if to_owner else 0
+    if to_owner > counted:
+        raise CafeError('You cannot hand over more than the cash counted')
     row.expected_cash = totals['expected_cash']
     row.upi_receipts = totals['upi_collected']
     row.counted_cash = counted
@@ -196,11 +252,14 @@ def close(vendor_id, row, actor, body, *, handover=False):
     row.open_key = None
     row.closing_note = note
     row.closed_by_id, row.closed_by_name = actor['id'], actor['name']
-    row.totals = dict(totals, counted_cash=counted, difference=difference)
+    row.totals = dict(totals, counted_cash=counted, difference=difference,
+                      cash_to_owner=to_owner, left_in_drawer=counted - to_owner)
+    if to_owner:
+        _drop(vendor_id, row, actor, to_owner, 'close', (body or {}).get('received_by'), note)
     audit(vendor_id, actor, 'shift.closed', {
         'shift_id': row.id, 'staff': row.actor_name, 'expected_cash': row.expected_cash,
         'counted_cash': counted, 'discrepancy': difference, 'upi_receipts': row.upi_receipts,
-        'cash_collected': totals['cash_collected'], 'note': note,
+        'cash_collected': totals['cash_collected'], 'note': note, 'cash_to_owner': to_owner,
         'closed_by': actor['name'] if actor['id'] != row.actor_id else None, 'handover': handover})
     return row
 
@@ -228,7 +287,7 @@ def start(vendor_id, actor, body):
     if previous is not None:
         row.handover_from_shift_id = previous.id
         row.handover_from_name = previous.actor_name
-        row.opening_difference = opening - (previous.counted_cash or 0)
+        row.opening_difference = opening - left_in_drawer(previous)
         if not previous.handover_to_id:
             previous.handover_to_id, previous.handover_to_name = actor['id'], actor['name']
     db.session.add(row)

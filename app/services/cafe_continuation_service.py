@@ -230,9 +230,9 @@ def settle(vendor_id,session_id,body,actor):
     if amount!=row.due_amount: raise CafeError('Balance due changed. Refresh.',409)
     if method not in policy(vendor_id)['desk_methods']: raise CafeError('Desk payment method disabled',403)
     shift=drawer_shift(vendor_id, actor)
-    if not shift: raise CafeError('Start a shift before collecting payment',409)
+    if method=='cash' and not shift: raise CafeError('No shift is open. Start a shift before taking cash.',409)
     ledger(w,'session_collection',amount,actor,idem,fp,session_id=row.id,method=method,
-           shift_id=shift.id,reason='Gaming duration and overtime collected at desk')
+           shift_id=shift.id if shift else None,reason='Gaming duration and overtime collected at desk')
     row.settled_at=datetime.utcnow()
     audit(vendor_id,actor,'session.settled',{'session_id':row.id,'amount':amount,'method':method})
     return row
