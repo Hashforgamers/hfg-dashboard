@@ -66,6 +66,17 @@ class CafeShift(db.Model):
     upi_receipts = db.Column(db.BigInteger)
     opened_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     closed_at = db.Column(db.DateTime)
+    # Drawer handover (sql/20261202_shift_handover.sql)
+    opening_note = db.Column(db.String(500))
+    closing_note = db.Column(db.String(500))
+    closed_by_id = db.Column(db.String(80))
+    closed_by_name = db.Column(db.String(120))
+    handover_from_shift_id = db.Column(db.String(36))
+    handover_from_name = db.Column(db.String(120))
+    handover_to_id = db.Column(db.String(80))
+    handover_to_name = db.Column(db.String(120))
+    opening_difference = db.Column(db.BigInteger)
+    totals = db.Column(db.JSON)
 
 
 class CafeStaffSession(db.Model):

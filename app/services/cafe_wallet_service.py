@@ -76,6 +76,16 @@ def validate_policy(data):
     return dict(data, durations=[{'minutes':item['minutes']} for item in data['durations']])
 
 
+def drawer_shift(vendor_id, actor):
+    """The cafe's open cash-drawer shift. Money collected at the desk goes to it,
+    whoever records it. The actor's own open shift wins if legacy data left two."""
+    own = CafeShift.query.filter_by(open_key=f"{vendor_id}:{actor['id']}").first()
+    if own:
+        return own
+    return (CafeShift.query.filter(CafeShift.vendor_id == vendor_id, CafeShift.closed_at.is_(None))
+            .order_by(CafeShift.opened_at.desc()).first())
+
+
 def audit(vendor_id, actor, action, details):
     db.session.add(CafeAudit(vendor_id=vendor_id, actor_id=actor['id'],
                             actor_name=actor['name'], action=action, details=details))
@@ -125,9 +135,9 @@ def topup(vendor_id, user_id, body, actor):
         raise CafeError(str(error), 403)
     if method not in policy(vendor_id)['desk_methods']:
         raise CafeError('This desk payment method is disabled', 403)
-    shift = CafeShift.query.filter_by(open_key=f"{vendor_id}:{actor['id']}").first()
+    shift = drawer_shift(vendor_id, actor)
     if not shift:
-        raise CafeError('Open your shift before collecting money', 409)
+        raise CafeError('Start a shift before collecting money', 409)
     from app.models.user import User
     if not db.session.get(User, user_id):
         raise CafeError('Gamer not found', 404)
@@ -161,9 +171,9 @@ def refund(vendor_id, entry_id, body, actor):
     delta = -original.amount
     if w.balance + delta < w.reserved:
         raise CafeError('Insufficient available balance for reversal', 409)
-    shift = CafeShift.query.filter_by(open_key=f"{vendor_id}:{actor['id']}").first()
+    shift = drawer_shift(vendor_id, actor)
     if original.kind == 'topup' and not shift:
-        raise CafeError('Open a shift before returning a desk payment', 409)
+        raise CafeError('Start a shift before returning a desk payment', 409)
     w.balance += delta
     return ledger(w, 'refund', delta, actor, idem, fingerprint([entry_id, reason]),
                   reason=reason, reversal_of=original.id, session_id=original.session_id,

@@ -11,7 +11,7 @@ from app.models.session_extension import (SessionExtensionPolicy, RuntimeSession
 from app.models.cafe_wallet import CafePlaySession, CafeSlotReservation, CafeShift
 from app.models.console import Console
 from app.models.console_link_session import ConsoleLinkSession
-from app.services.cafe_wallet_service import CafeError, wallet, key, fingerprint, integer, ledger, audit
+from app.services.cafe_wallet_service import CafeError, wallet, key, fingerprint, integer, ledger, audit, drawer_shift
 from app.services.cafe_slot_reservations import scheduled_slots, ensure_console_window, hold_slots, release_slots, local_window
 
 
@@ -455,8 +455,8 @@ def receipt(row,body,actor):
         return old
     if not row.ended_at or body.get('revision')!=row.revision: raise CafeError('Refresh final settlement summary',409)
     if method not in ('cash','card','cafe_upi','upi','waiver'): raise CafeError('Choose a supported collection method')
-    shift=CafeShift.query.filter_by(open_key=f"{row.vendor_id}:{actor['id']}").first()
-    if method!='waiver' and not shift: raise CafeError('Open your shift before collecting payment',409)
+    shift=drawer_shift(row.vendor_id, actor)
+    if method!='waiver' and not shift: raise CafeError('Start a shift before collecting payment',409)
     if method=='waiver' and not 3<=len(reason)<=500: raise CafeError('A waiver reason of 3–500 characters is required')
     due=sum(p.credit_due-p.credit_paid for p in segments(row))
     if amount>due: raise CafeError('Collection exceeds remaining due',409)

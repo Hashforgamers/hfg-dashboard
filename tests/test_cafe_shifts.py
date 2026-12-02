@@ -1,0 +1,113 @@
+"""Cash-drawer shifts: start on login, count at end, hand over to the next staff member."""
+from datetime import datetime, timedelta
+from sqlalchemy import text
+from test_cafe_wallet import env, staff_token, auth
+
+
+def token(e, staff_id, name, role='staff'):
+    with e.app.test_request_context():
+        return e.rbac.create_access_token_payload(1, staff_id, name, role)['token']
+
+
+def setup(e):
+    with e.app.app_context():
+        VendorStaff = e.c.__dict__.get('VendorStaff')
+        e.db.session.execute(text("INSERT INTO vendor_staff (id,vendor_id,name,role,is_active) VALUES (2,1,'Riya','staff',true)"))
+        for name, kind in [('mode_of_payment', 'varchar'), ('created_at', 'timestamp'), ('source_channel', 'varchar')]:
+            e.db.session.execute(text(f'ALTER TABLE transactions ADD COLUMN {name} {kind}'))
+        e.db.session.commit()
+        import sys
+        sys.modules['app.services.cafe_shift_service']._TX_COLUMNS = None
+
+
+def booking_payment(e, tid, rupees, mode, when=None):
+    with e.app.app_context():
+        e.db.session.execute(text("INSERT INTO transactions (id,vendor_id,user_id,booking_type,amount,settlement_status,mode_of_payment,created_at,source_channel) "
+                                  "VALUES (:id,1,1,'direct',:amt,'completed',:mode,:at,'dashboard')"),
+                             {'id': tid, 'amt': rupees, 'mode': mode, 'at': when or datetime.utcnow()})
+        e.db.session.commit()
+
+
+def test_start_end_handover_and_booking_cash_in_drawer(env):
+    e = env; setup(e); client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam')); riya = auth(token(e, '2', 'Riya'))
+
+    current = client.get('/api/cafe/1/shifts/current', headers=sam).json
+    assert current['shift'] is None and current['last_closed'] is None
+
+    opened = client.post('/api/cafe/1/shifts/open', headers=sam, json={'opening_cash': 100000}).json
+    assert opened['actor_name'] == 'Sam' and opened['totals']['expected_cash'] == 100000
+    # Opening again is idempotent for the same staff member.
+    assert client.post('/api/cafe/1/shifts/open', headers=sam, json={'opening_cash': 5}).json['id'] == opened['id']
+
+    # Desk money from both the wallet and booking checkout lands in the drawer.
+    assert client.post('/api/cafe/1/wallets/1/topups', headers=sam, json={'amount': 20000, 'method': 'cash', 'idempotency_key': 'topup-shift-1'}).status_code == 200
+    assert client.post('/api/cafe/1/wallets/1/topups', headers=sam, json={'amount': 5000, 'method': 'cafe_upi', 'idempotency_key': 'topup-shift-2'}).status_code == 200
+    booking_payment(e, 1, 300, 'cash')
+    booking_payment(e, 2, 150, 'UPI')
+    booking_payment(e, 3, 999, 'online')                     # paid in the app: not drawer money
+    booking_payment(e, 4, 400, 'cash', datetime.utcnow() - timedelta(days=2))  # before the shift
+
+    live = client.get('/api/cafe/1/shifts/current', headers=sam).json
+    t = live['shift']['totals']
+    assert live['mine'] is True
+    assert (t['booking_cash'], t['wallet_cash'], t['cash_collected']) == (30000, 20000, 50000)
+    assert t['expected_cash'] == 150000 and t['upi_collected'] == 15000 + 5000
+
+    # Riya cannot start while Sam's drawer is open; she sees whose shift it is.
+    busy = client.post('/api/cafe/1/shifts/open', headers=riya, json={'opening_cash': 0})
+    assert busy.status_code == 409 and busy.json['code'] == 'shift_open_elsewhere' and busy.json['shift']['actor_name'] == 'Sam'
+    # Plain staff cannot end someone else's shift.
+    assert client.post(f"/api/cafe/1/shifts/{opened['id']}/close", headers=riya, json={'counted_cash': 1}).status_code == 403
+
+    # A short drawer needs a note.
+    short = client.post(f"/api/cafe/1/shifts/{opened['id']}/close", headers=sam, json={'counted_cash': 149000})
+    assert short.status_code == 400
+    closed = client.post(f"/api/cafe/1/shifts/{opened['id']}/close", headers=sam, json={'counted_cash': 149000, 'note': 'Gave ₹10 change twice'}).json
+    assert closed['expected_cash'] == 150000 and closed['difference'] == -1000 and closed['closing_note'] == 'Gave ₹10 change twice'
+    assert closed['totals']['booking_cash'] == 30000
+
+    # Riya starts hers; the handover is linked both ways.
+    current = client.get('/api/cafe/1/shifts/current', headers=riya).json
+    assert current['shift'] is None and current['last_closed']['counted_cash'] == 149000
+    second = client.post('/api/cafe/1/shifts/open', headers=riya, json={'opening_cash': 149000}).json
+    assert second['handover_from_name'] == 'Sam' and second['opening_difference'] == 0
+    history = client.get('/api/cafe/1/shifts', headers=auth(token(e, 'owner-1', 'Owner', 'owner'))).json
+    assert [h['actor_name'] for h in history] == ['Riya', 'Sam']
+    assert history[1]['handover_to_name'] == 'Riya'
+    # A top-up recorded by the owner while Riya's drawer is open goes to Riya's shift.
+    owner = auth(token(e, 'owner-1', 'Owner', 'owner'))
+    assert client.post('/api/cafe/1/wallets/1/topups', headers=owner, json={'amount': 1000, 'method': 'cash', 'idempotency_key': 'topup-shift-3'}).status_code == 200
+    with e.app.app_context():
+        assert e.m.CafeLedger.query.filter_by(idempotency_key='topup-shift-3').one().shift_id == second['id']
+
+
+def test_next_staff_can_take_over_an_unclosed_drawer(env):
+    e = env; setup(e); client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam')); riya = auth(token(e, '2', 'Riya'))
+    first = client.post('/api/cafe/1/shifts/open', headers=sam, json={'opening_cash': 50000}).json
+    taken = client.post('/api/cafe/1/shifts/open', headers=riya, json={'opening_cash': 50000, 'handover': {'counted_cash': 50000}})
+    assert taken.status_code == 200, taken.json
+    assert taken.json['actor_name'] == 'Riya' and taken.json['handover_from_name'] == 'Sam'
+    with e.app.app_context():
+        old = e.db.session.get(e.m.CafeShift, first['id'])
+        assert old.closed_at and old.closed_by_name == 'Riya' and old.handover_to_name == 'Riya' and old.counted_cash == 50000
+        actions = [a.action for a in e.m.CafeAudit.query.order_by(e.m.CafeAudit.id).all()]
+        assert actions.count('shift.closed') == 1 and actions.count('shift.opened') == 2
+
+
+def test_manager_can_close_any_shift_and_report_rows_name_the_shift(env):
+    e = env; setup(e); client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam'))
+    first = client.post('/api/cafe/1/shifts/open', headers=sam, json={'opening_cash': 0}).json
+    booking_payment(e, 10, 200, 'cash')
+    owner = auth(token(e, 'owner-1', 'Owner', 'owner'))
+    closed = client.post(f"/api/cafe/1/shifts/{first['id']}/close", headers=owner, json={'counted_cash': 20000})
+    assert closed.status_code == 200 and closed.json['closed_by_name'] == 'Owner' and closed.json['difference'] == 0
+    import sys
+    svc = sys.modules['app.services.cafe_shift_service']
+    with e.app.app_context():
+        windows = svc.shift_windows(1, datetime.utcnow() - timedelta(days=1), datetime.utcnow() + timedelta(days=1))
+        row = e.db.session.get(e.m.CafeShift, first['id'])
+        assert svc.shift_at(windows, row.opened_at + (row.closed_at - row.opened_at) / 2)[1] == 'Sam'
+        assert svc.shift_at(windows, datetime.utcnow() + timedelta(hours=1)) is None
