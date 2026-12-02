@@ -762,3 +762,9 @@ def test_activity_pages_filters_and_older_records(env):
     assert 'Private' not in first.json['staff']
     assert client.get('/api/cafe/2/activity?page=1',headers=auth(token)).status_code==403
     assert client.get('/api/cafe/1/activity?page=1&from=invalid',headers=auth(token)).status_code==400
+
+
+def test_agent_qr_returns_dashboard_station_name(env):
+    e=env;client=e.app.test_client()
+    body=client.post('/api/cafe/agent/qr',headers=auth('agent-secret')).json
+    assert body['console_id']==1 and body['console_name']=='PC 1'
