@@ -20,11 +20,11 @@ def setup(e):
         sys.modules['app.services.cafe_shift_service']._TX_COLUMNS = None
 
 
-def booking_payment(e, tid, rupees, mode, when=None):
+def booking_payment(e, tid, rupees, mode, when=None, status='completed'):
     with e.app.app_context():
         e.db.session.execute(text("INSERT INTO transactions (id,vendor_id,user_id,booking_type,amount,settlement_status,mode_of_payment,created_at,source_channel) "
-                                  "VALUES (:id,1,1,'direct',:amt,'completed',:mode,:at,'dashboard')"),
-                             {'id': tid, 'amt': rupees, 'mode': mode, 'at': when or datetime.utcnow()})
+                                  "VALUES (:id,1,1,'direct',:amt,:status,:mode,:at,'dashboard')"),
+                             {'id': tid, 'amt': rupees, 'mode': mode, 'at': when or datetime.utcnow(), 'status': status})
         e.db.session.commit()
 
 
@@ -47,6 +47,7 @@ def test_start_end_handover_and_booking_cash_in_drawer(env):
     booking_payment(e, 2, 150, 'UPI')
     booking_payment(e, 3, 999, 'online')                     # paid in the app: not drawer money
     booking_payment(e, 4, 400, 'cash', datetime.utcnow() - timedelta(days=2))  # before the shift
+    booking_payment(e, 5, 250, 'cash', status='pending')    # kiosk extension / pay-later not paid yet
 
     live = client.get('/api/cafe/1/shifts/current', headers=sam).json
     t = live['shift']['totals']
@@ -111,3 +112,35 @@ def test_manager_can_close_any_shift_and_report_rows_name_the_shift(env):
         row = e.db.session.get(e.m.CafeShift, first['id'])
         assert svc.shift_at(windows, row.opened_at + (row.closed_at - row.opened_at) / 2)[1] == 'Sam'
         assert svc.shift_at(windows, datetime.utcnow() + timedelta(hours=1)) is None
+
+
+def test_cash_handed_to_owner_during_and_at_end_of_shift(env):
+    e = env; setup(e); client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam')); riya = auth(token(e, '2', 'Riya'))
+    first = client.post('/api/cafe/1/shifts/open', headers=sam, json={'opening_cash': 100000}).json
+    booking_payment(e, 20, 500, 'cash')
+    # Too much, then a valid mid-shift drop to the owner.
+    assert client.post(f"/api/cafe/1/shifts/{first['id']}/cash-drops", headers=sam, json={'amount': 999999}).status_code == 400
+    dropped = client.post(f"/api/cafe/1/shifts/{first['id']}/cash-drops", headers=sam, json={'amount': 120000, 'note': 'Bank run'}).json
+    assert dropped['totals']['cash_to_owner_during'] == 120000 and dropped['totals']['expected_cash'] == 30000
+    # Close: count 30000, hand all of it to the owner so the drawer is ₹0.
+    assert client.post(f"/api/cafe/1/shifts/{first['id']}/close", headers=sam, json={'counted_cash': 30000, 'cash_to_owner': 40000}).status_code == 400
+    closed = client.post(f"/api/cafe/1/shifts/{first['id']}/close", headers=sam, json={'counted_cash': 30000, 'cash_to_owner': 30000}).json
+    assert closed['difference'] == 0 and closed['left_in_drawer'] == 0 and closed['cash_to_owner'] == 150000
+    assert [d['phase'] for d in closed['cash_drops']] == ['during', 'close']
+    # The next shift starts from the ₹0 left in the drawer.
+    current = client.get('/api/cafe/1/shifts/current', headers=riya).json
+    assert current['last_closed']['left_in_drawer'] == 0
+    second = client.post('/api/cafe/1/shifts/open', headers=riya, json={'opening_cash': 0}).json
+    assert second['opening_difference'] == 0
+
+
+def test_cash_needs_an_open_shift_but_upi_does_not(env):
+    e = env; setup(e); client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam'))
+    cash = client.post('/api/cafe/1/wallets/1/topups', headers=sam, json={'amount': 1000, 'method': 'cash', 'idempotency_key': 'noshift-cash'})
+    assert cash.status_code == 409 and cash.json['code'] == 'shift_required'
+    upi = client.post('/api/cafe/1/wallets/1/topups', headers=sam, json={'amount': 1000, 'method': 'cafe_upi', 'idempotency_key': 'noshift-upi'})
+    assert upi.status_code == 200, upi.json
+    with e.app.app_context():
+        assert e.m.CafeLedger.query.filter_by(idempotency_key='noshift-upi').one().shift_id is None

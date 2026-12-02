@@ -548,7 +548,7 @@ def receipt(row,body,actor):
     transfer=method=='booking_bill'
     if transfer and row.source_kind!='booking': raise CafeError('Only booking sessions can move PC time to the booking bill')
     shift=drawer_shift(row.vendor_id, actor)
-    if method not in ('waiver','booking_bill') and not shift: raise CafeError('Start a shift before collecting payment',409)
+    if method=='cash' and not shift: raise CafeError('No shift is open. Start a shift before taking cash.',409)
     if method=='waiver' and not 3<=len(reason)<=500: raise CafeError('A waiver reason of 3–500 characters is required')
     due=sum(p.credit_due-p.credit_paid for p in segments(row))
     if amount>due: raise CafeError('Collection exceeds remaining due',409)
