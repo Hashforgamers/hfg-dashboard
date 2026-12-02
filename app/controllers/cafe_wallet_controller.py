@@ -491,7 +491,19 @@ def agent_qr():
     if not base:
         raise CafeError('Cafe checkout URL has not been configured', 503)
     return jsonify(token=token, checkout_url=base + '?' + urlencode({'qr': token}), expires_in=QR_VALIDITY_SECONDS,
-                   console_id=link.console_id, vendor_id=link.vendor_id)
+                   console_id=link.console_id, vendor_id=link.vendor_id,
+                   # The dashboard station name (e.g. "PC 08"). The kiosk polls
+                   # this, so already-linked PCs can show it without relinking.
+                   console_name=agent_console_name(link))
+
+
+def agent_console_name(link):
+    from app.models.console import Console
+    console = db.session.get(Console, link.console_id)
+    if console is None:
+        return None
+    name = str(getattr(console, 'model_number', None) or '').strip()
+    return name or f"PC {console.console_number}"
 
 
 def checkout_details(link, user_id, include_bookings=False):
