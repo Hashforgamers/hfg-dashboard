@@ -24,25 +24,52 @@ def page_query(sql,params,where):
         items.append({k:(v.isoformat()+'Z' if isinstance(v,datetime) else v) for k,v in row.items()})
     return dict(items=items,total=total,page=params['page'],limit=params['limit'])
 
+def _has_table(name):
+    return bool(db.session.execute(text("SELECT to_regclass(:n)"),{'n':name}).scalar())
+
+def _has_column(table,column):
+    return bool(db.session.execute(text("SELECT 1 FROM information_schema.columns WHERE table_name=:t AND column_name=:c"),{'t':table,'c':column}).scalar())
+
 def ledger_report(vendor_id,args):
     p=bounds(args);p['vendor']=vendor_id;p['kind']=args.get('kind','')
-    sql="""SELECT 'ledger:'||CAST(l.id AS text) id,l.created_at occurred_at,l.kind,l.amount amount_paise,
+    shifts=_has_table('cafe_staff_shifts')
+    # Every movement names the drawer shift it belongs to: wallet rows by shift_id,
+    # booking records by the shift that was open when they were recorded.
+    ledger_shift="s.actor_name shift_staff,l.shift_id" if shifts else "NULL shift_staff,l.shift_id"
+    ledger_join=" LEFT JOIN cafe_staff_shifts s ON s.id=l.shift_id" if shifts else ""
+    stamp="t.created_at" if _has_column('transactions','created_at') else "(t.booking_date+t.booking_time)"
+    tx_shift=("(SELECT s.actor_name FROM cafe_staff_shifts s WHERE s.vendor_id=t.vendor_id AND s.opened_at<="+stamp+
+              " AND (s.closed_at IS NULL OR s.closed_at>"+stamp+") ORDER BY s.opened_at DESC LIMIT 1),"
+              "(SELECT s.id FROM cafe_staff_shifts s WHERE s.vendor_id=t.vendor_id AND s.opened_at<="+stamp+
+              " AND (s.closed_at IS NULL OR s.closed_at>"+stamp+") ORDER BY s.opened_at DESC LIMIT 1)") if shifts else "NULL,NULL"
+    sql=f"""SELECT 'ledger:'||CAST(l.id AS text) id,l.created_at occurred_at,l.kind,l.amount amount_paise,
         l.method,l.actor_name,COALESCE(u.name,'Guest') gamer_name,l.user_id,l.session_id reference,
-        l.balance_after balance_after_paise,l.reserved_after reserved_after_paise,l.reason,'wallet_or_collection' category
-        FROM cafe_wallet_ledger l LEFT JOIN users u ON u.id=l.user_id WHERE l.vendor_id=:vendor"""
-    sql+=""" UNION ALL SELECT 'transaction:'||CAST(t.id AS text),
+        l.balance_after balance_after_paise,l.reserved_after reserved_after_paise,l.reason,'wallet_or_collection' category,{ledger_shift}
+        FROM cafe_wallet_ledger l LEFT JOIN users u ON u.id=l.user_id{ledger_join} WHERE l.vendor_id=:vendor"""
+    sql+=f""" UNION ALL SELECT 'transaction:'||CAST(t.id AS text),
         ((t.booking_date+t.booking_time) AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC',
         'booking_'||t.booking_type,CAST(round(CAST(t.amount AS numeric)*100) AS bigint),t.mode_of_payment,
         COALESCE(t.initiated_by_staff_name,'App / system'),COALESCE(u.name,'Guest'),t.user_id,CAST(t.booking_id AS text),NULL,NULL,
-        'Booking settlement: '||COALESCE(t.settlement_status,'unknown'),'booking_record'
+        'Booking settlement: '||COALESCE(t.settlement_status,'unknown'),'booking_record',{tx_shift}
         FROM transactions t LEFT JOIN users u ON u.id=t.user_id WHERE t.vendor_id=:vendor"""
-    if db.session.execute(text("SELECT to_regclass('kiosk_session_credit_ledger')")).scalar():
-        has_basis=db.session.execute(text("SELECT 1 FROM information_schema.columns WHERE table_name='kiosk_session_credit_ledger' AND column_name='credit_basis'")).scalar()
+    if shifts and _has_column('cafe_staff_shifts','closing_note'):
+        sql+=""" UNION ALL SELECT 'shift-open:'||s.id,s.opened_at,'shift_opened',s.opening_cash,'cash',s.actor_name,'—',NULL,s.id,NULL,NULL,
+            'Shift started · opening cash'||COALESCE(' · handed over by '||s.handover_from_name,'')
+              ||CASE WHEN COALESCE(s.opening_difference,0)<>0 THEN ' · differs from last count by '||CAST(s.opening_difference/100.0 AS numeric(14,2)) ELSE '' END,
+            'shift',s.actor_name,s.id FROM cafe_staff_shifts s WHERE s.vendor_id=:vendor
+            UNION ALL SELECT 'shift-close:'||s.id,s.closed_at,'shift_closed',s.counted_cash,'cash',COALESCE(s.closed_by_name,s.actor_name),'—',NULL,s.id,NULL,NULL,
+            'Shift ended · counted cash · expected '||CAST(COALESCE(s.expected_cash,0)/100.0 AS numeric(14,2))
+              ||' · difference '||CAST((COALESCE(s.counted_cash,0)-COALESCE(s.expected_cash,0))/100.0 AS numeric(14,2))
+              ||' · UPI '||CAST(COALESCE(s.upi_receipts,0)/100.0 AS numeric(14,2))
+              ||COALESCE(' · handed to '||s.handover_to_name,'')||COALESCE(' · note: '||s.closing_note,''),
+            'shift',s.actor_name,s.id FROM cafe_staff_shifts s WHERE s.vendor_id=:vendor AND s.closed_at IS NOT NULL"""
+    if _has_table('kiosk_session_credit_ledger'):
+        has_basis=_has_column('kiosk_session_credit_ledger','credit_basis')
         # Cafe-policy credit (kiosk auto-extend) is labelled apart from player-consented credit.
         label="'Session credit '||c.kind||COALESCE(' ('||replace(c.credit_basis,'_',' ')||')','')" if has_basis else "'Session credit '||c.kind"
         sql+=f""" UNION ALL SELECT 'credit:'||c.id,c.created_at,'credit_'||c.kind,c.amount,NULL,
             'System / linked collection',COALESCE(u.name,'Guest'),r.user_id,r.id,NULL,NULL,
-            {label},'credit_debt' FROM kiosk_session_credit_ledger c
+            {label},'credit_debt',NULL,NULL FROM kiosk_session_credit_ledger c
             JOIN kiosk_runtime_sessions r ON r.id=c.runtime_id LEFT JOIN users u ON u.id=r.user_id WHERE r.vendor_id=:vendor"""
     return page_query(sql,p,"occurred_at>=:start AND occurred_at<:end AND (:kind='' OR kind=:kind)")
 

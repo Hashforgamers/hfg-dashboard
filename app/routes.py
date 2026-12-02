@@ -430,11 +430,35 @@ def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
             "baseAmount": amount, "mealsAmount": 0.0, "controllerAmount": 0.0, "waiveOffAmount": 0.0,
             "appFeeAmount": 0.0, "netAmount": amount, "taxableAmount": amount, "gstRate": 0.0,
             "cgstAmount": 0.0, "sgstAmount": 0.0, "igstAmount": 0.0, "totalWithTax": amount,
-            "reason": entry.reason,
+            "reason": entry.reason, "_shiftId": getattr(entry, "shift_id", None),
             **_settlement_fields(amount, 0.0, entry.method or "cafe_wallet", entry.method, "completed", "cafe_wallet"),
             "walletKind": entry.kind,
         })
     return rows
+
+
+def _attach_shift_names(vendor_id, from_date, to_date, report):
+    """Name the drawer shift of each row ("shiftStaff", "shiftId") for reports and CSV downloads."""
+    try:
+        from app.services.cafe_shift_service import shift_windows
+        if not db.session.execute(text("SELECT to_regclass('cafe_staff_shifts')")).scalar():
+            return
+        start = datetime.combine(from_date - timedelta(days=1), datetime.min.time())
+        end = datetime.combine(to_date + timedelta(days=2), datetime.min.time())
+        windows = shift_windows(vendor_id, start, end)
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.warning("Shift attribution skipped vendor=%s error=%s", vendor_id, exc)
+        return
+    from app.services.cafe_shift_service import shift_at
+    names = {shift_id: staff for _, _, shift_id, staff in windows}
+    for row in report:
+        shift_id = row.get("_shiftId")
+        if shift_id:
+            row["shiftId"], row["shiftStaff"] = shift_id, names.get(shift_id)
+            continue
+        match = shift_at(windows, row.get("_recordedAt"))
+        row["shiftId"], row["shiftStaff"] = (match[0], match[1]) if match else (None, None)
 
 
 @dashboard_service.route('/transactionReport/<int:vendor_id>/<string:to_date>/<string:from_date>', methods=['GET'])
@@ -538,12 +562,16 @@ def get_transaction_report(to_date, from_date, vendor_id):
                 "totalWithTax": total_with_tax,
                 **_settlement_fields(txn.amount, app_fee_amount, txn.payment_use_case,
                                      txn.mode_of_payment, txn.settlement_status, txn.source_channel),
+                "_recordedAt": txn.created_at,
             }, checkout_id, game_id))
 
         report = _group_checkout_transactions(result) + _cafe_wallet_report_rows(vendor_id, from_date, to_date)
+        _attach_shift_names(vendor_id, from_date, to_date, report)
         report.sort(key=lambda row: (row.get("slotDate") or "", row.get("_sortStamp") or ""), reverse=True)
         for row in report:
             row.pop("_sortStamp", None)
+            row.pop("_recordedAt", None)
+            row.pop("_shiftId", None)
         return jsonify(report), 200
     except Exception as e:
         return jsonify({"error": str(e)}), 500

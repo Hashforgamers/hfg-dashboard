@@ -15,7 +15,7 @@ from app.models.console_link_session import ConsoleLinkSession
 from app.services.rbac_service import get_role_permissions
 from app.services.cafe_wallet_service import (
     CafeError, policy, validate_policy, audit, wallet, topup, refund, reserve,
-    acknowledge, expire_sessions, serialize, integer,
+    acknowledge, expire_sessions, serialize, integer, drawer_shift,
 )
 
 QR_VALIDITY_SECONDS = 30 * 60
@@ -344,59 +344,110 @@ def refund_entry(vendor_id, entry_id):
     return jsonify(serialize(entry))
 
 
+SHIFT_PERMISSIONS = ['wallet.topup', 'booking.manage', 'gaming.manage', 'transactions.view']
+
+
+def _shift_actor(vendor_id):
+    actor = staff_actor(vendor_id, SHIFT_PERMISSIONS)
+    claims = get_jwt()
+    actor['role'] = (claims.get('staff') or {}).get('role')
+    return actor
+
+
+def _can_view_all_shifts(vendor_id):
+    try:
+        staff_actor(vendor_id, 'transactions.view')
+        return True
+    except CafeError:
+        return False
+
+
+def _ist_range(args):
+    import pytz
+    zone = pytz.timezone('Asia/Kolkata')
+    def parse(name):
+        value = args.get(name)
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value, '%Y-%m-%d').date()
+        except ValueError:
+            raise CafeError('Use dates like 2026-12-02')
+    first, last = parse('from'), parse('to')
+    to_utc = lambda day: zone.localize(datetime.combine(day, datetime.min.time())).astimezone(timezone.utc).replace(tzinfo=None)
+    return (to_utc(first) if first else None), (to_utc(last + timedelta(days=1)) if last else None)
+
+
 @bp_cafe.get('/<int:vendor_id>/shifts')
 @jwt_required()
 def shifts(vendor_id):
-    actor = staff_actor(vendor_id, 'wallet.topup')
-    rows = CafeShift.query.filter_by(vendor_id=vendor_id, actor_id=actor['id']).order_by(CafeShift.opened_at.desc()).limit(50).all()
-    return jsonify([serialize(r) for r in rows])
+    """Shift history. Staff with report access see the whole cafe; others see their own."""
+    from app.services import cafe_shift_service as shifts_service
+    actor = _shift_actor(vendor_id)
+    start, end = _ist_range(request.args)
+    everyone = request.args.get('scope') != 'mine' and _can_view_all_shifts(vendor_id)
+    rows = shifts_service.history(vendor_id, start, end, None if everyone else actor['id'],
+                                  limit=500 if (start or end) else 50)
+    return jsonify([shifts_service.present(r) for r in rows])
+
+
+@bp_cafe.get('/<int:vendor_id>/shifts/current')
+@jwt_required()
+def current_shift(vendor_id):
+    """What the dashboard needs on login: the open drawer shift and the last count."""
+    from app.services import cafe_shift_service as shifts_service
+    actor = _shift_actor(vendor_id)
+    row = shifts_service.open_shift_for(vendor_id, actor)
+    last = shifts_service.last_closed_shift(vendor_id)
+    return jsonify(
+        shift=shifts_service.present(row) if row else None,
+        mine=bool(row and row.actor_id == actor['id']),
+        last_closed=shifts_service.present(last, live=False) if last else None,
+        actor={'id': actor['id'], 'name': actor['name'], 'role': actor.get('role')},
+    )
 
 
 @bp_cafe.post('/<int:vendor_id>/shifts/open')
 @jwt_required()
 def open_shift(vendor_id):
-    actor = staff_actor(vendor_id, 'wallet.topup')
-    from app.models.vendor import Vendor
-    if db.engine.dialect.name=='postgresql':
-        from app.services.kiosk_security import vendor_lock
-        vendor_lock(vendor_id)
-    Vendor.query.filter_by(id=vendor_id).populate_existing().with_for_update().one()
-    existing = CafeShift.query.filter_by(open_key=f"{vendor_id}:{actor['id']}").first()
-    if existing:
-        return jsonify(serialize(existing))
-    amount = integer((request.get_json(silent=True) or {}).get('opening_cash'), 0)
-    row = CafeShift(id=str(uuid.uuid4()), vendor_id=vendor_id, actor_id=actor['id'],
-                    actor_name=actor['name'], open_key=f"{vendor_id}:{actor['id']}", opening_cash=amount)
-    db.session.add(row)
-    audit(vendor_id, actor, 'shift.opened', {'shift_id': row.id, 'opening_cash': amount})
+    from app.services import cafe_shift_service as shifts_service
+    actor = _shift_actor(vendor_id)
+    body = request.get_json(silent=True) or {}
+    if 'opening_cash' not in body:
+        body['opening_cash'] = 0
+    try:
+        row, previous = shifts_service.start(vendor_id, actor, body)
+    except shifts_service.ShiftOpenElsewhere as busy:
+        db.session.rollback()
+        return jsonify(error=busy.message, code='shift_open_elsewhere', shift=shifts_service.present(busy.shift)), 409
     db.session.commit()
-    return jsonify(serialize(row))
+    _shift_changed(vendor_id)
+    return jsonify(shifts_service.present(row))
 
 
 @bp_cafe.post('/<int:vendor_id>/shifts/<shift_id>/close')
 @jwt_required()
 def close_shift(vendor_id, shift_id):
-    actor = staff_actor(vendor_id, 'wallet.topup')
-    from app.models.vendor import Vendor
-    if db.engine.dialect.name=='postgresql':
-        from app.services.kiosk_security import vendor_lock
-        vendor_lock(vendor_id)
-    Vendor.query.filter_by(id=vendor_id).populate_existing().with_for_update().one()
-    row = CafeShift.query.filter_by(id=shift_id, vendor_id=vendor_id, actor_id=actor['id']).populate_existing().with_for_update().first()
+    from app.services import cafe_shift_service as shifts_service
+    actor = _shift_actor(vendor_id)
+    shifts_service.lock_cafe(vendor_id)
+    row = CafeShift.query.filter_by(id=shift_id, vendor_id=vendor_id).populate_existing().with_for_update().first()
     if not row:
         raise CafeError('Shift not found', 404)
-    if row.closed_at:
-        return jsonify(serialize(row))
-    counted = integer((request.get_json(silent=True) or {}).get('counted_cash'), 0)
-    def collected(method):
-        return int(db.session.query(func.coalesce(func.sum(CafeLedger.amount), 0)).filter_by(shift_id=shift_id, method=method).scalar())
-    row.expected_cash = row.opening_cash + collected('cash')
-    row.upi_receipts = collected('cafe_upi')
-    row.counted_cash, row.closed_at, row.open_key = counted, datetime.utcnow(), None
-    audit(vendor_id, actor, 'shift.closed', {'shift_id': row.id, 'expected_cash': row.expected_cash,
-          'counted_cash': counted, 'discrepancy': counted - row.expected_cash, 'upi_receipts': row.upi_receipts})
+    if row.actor_id != actor['id'] and not row.closed_at and actor.get('role') not in ('owner', 'manager'):
+        raise CafeError(f"Only {row.actor_name} or a manager can end this shift. Use Start shift to take over.", 403)
+    shifts_service.close(vendor_id, row, actor, request.get_json(silent=True) or {})
     db.session.commit()
-    return jsonify(serialize(row))
+    _shift_changed(vendor_id)
+    return jsonify(shifts_service.present(row))
+
+
+def _shift_changed(vendor_id):
+    try:
+        from app.services.websocket_service import socketio
+        socketio.emit('shift.updated', {'vendor_id': vendor_id}, room=f'vendor_{vendor_id}')
+    except Exception:
+        pass
 
 
 @bp_cafe.get('/<int:vendor_id>/audit')
@@ -769,9 +820,9 @@ def collect_food(vendor_id, order_id):
     method = body.get('method')
     if method not in policy(vendor_id)['desk_methods']:
         raise CafeError('Desk payment method disabled', 403)
-    shift = CafeShift.query.filter_by(open_key=f"{vendor_id}:{actor['id']}").first()
+    shift = drawer_shift(vendor_id, actor)
     if not shift:
-        raise CafeError('Open your shift before collecting payment', 409)
+        raise CafeError('Start a shift before collecting payment', 409)
     # Collection enters shift reconciliation, never the gamer's wallet balance.
     ledger(w, 'food_collection', order.amount, actor, f'food:{order.id}', fingerprint([order.id]),
            method=method, shift_id=shift.id, reason=f'Food order {order.id}')

@@ -9,7 +9,7 @@ from flask import current_app
 from app.extension.extensions import db
 from app.models.cafe_wallet import CafePlaySession, CafeContinuation, CafeOwnerEmail, CafeShift, CafeLedger
 from app.models.console_link_session import ConsoleLinkSession
-from app.services.cafe_wallet_service import CafeError, wallet, reserve, integer, key, fingerprint, serialize, audit, ledger, policy, release_console
+from app.services.cafe_wallet_service import CafeError, wallet, reserve, integer, key, fingerprint, serialize, audit, ledger, policy, release_console, drawer_shift
 
 
 def overtime_charge(session, now=None):
@@ -229,8 +229,8 @@ def settle(vendor_id,session_id,body,actor):
         raise CafeError('There is no completed unpaid duration to settle',409)
     if amount!=row.due_amount: raise CafeError('Balance due changed. Refresh.',409)
     if method not in policy(vendor_id)['desk_methods']: raise CafeError('Desk payment method disabled',403)
-    shift=CafeShift.query.filter_by(open_key=f"{vendor_id}:{actor['id']}").first()
-    if not shift: raise CafeError('Open your shift before collecting payment',409)
+    shift=drawer_shift(vendor_id, actor)
+    if not shift: raise CafeError('Start a shift before collecting payment',409)
     ledger(w,'session_collection',amount,actor,idem,fp,session_id=row.id,method=method,
            shift_id=shift.id,reason='Gaming duration and overtime collected at desk')
     row.settled_at=datetime.utcnow()
