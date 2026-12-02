@@ -7,6 +7,7 @@ from test_subscription_checkout import app,auth,db,Package,Subscription,Console
 from app.controllers import subscription_commerce_controller as routes
 from app.controllers.package_controller import bp_packages
 from app.models.subscription_checkout import SubscriptionCheckout
+from app.models.subscription_mandate import SubscriptionMandate, SubscriptionGatewayPlan
 from app.models.vendor import Vendor
 from app.models.console_link_session import ConsoleLinkSession
 from app.services import subscription_commerce as service
@@ -17,7 +18,7 @@ def commerce(app,monkeypatch):
     app.register_blueprint(routes.bp_commerce)
     app.register_blueprint(bp_packages,url_prefix='/api/packages')
     app.config['SUBSCRIPTION_WEBHOOK_SECRET']='local-webhook-secret'
-    db.metadata.create_all(db.engine,tables=[Vendor.__table__,Console.__table__,ConsoleLinkSession.__table__,SubscriptionCheckout.__table__])
+    db.metadata.create_all(db.engine,tables=[Vendor.__table__,Console.__table__,ConsoleLinkSession.__table__,SubscriptionCheckout.__table__,SubscriptionMandate.__table__,SubscriptionGatewayPlan.__table__])
     base=Package.query.filter_by(code='base').one();base.features={'price_inr':100,'extra_pc_monthly':20,'entitlements':['kiosk','pricing']}
     db.session.add(Package(code='pro',name='Pro',pc_limit=10,features={'price_inr':200,'extra_pc_monthly':20,'entitlements':['kiosk','pricing','staff']},active=True));db.session.commit()
     monkeypatch.setattr(routes.gateway,'create_order',Mock(return_value={'id':'order_new'}))
@@ -26,7 +27,7 @@ def commerce(app,monkeypatch):
     yield app
     db.session.remove()
     if db.engine.dialect.name != "postgresql":
-        db.metadata.drop_all(db.engine,tables=[SubscriptionCheckout.__table__,ConsoleLinkSession.__table__,Console.__table__])
+        db.metadata.drop_all(db.engine,tables=[SubscriptionGatewayPlan.__table__,SubscriptionMandate.__table__,SubscriptionCheckout.__table__,ConsoleLinkSession.__table__,Console.__table__])
 
 
 def preview(app,code='base',extra=0,cycle='monthly'):

@@ -90,9 +90,20 @@ def _subscription_status_snapshot(sub):
 @bp_subs.get('/')
 def get_subscription(vendor_id):
     """Get current subscription status for vendor"""
+    from app.services.subscription_commerce import paid_through, live_mandate
+    from app.services import subscription_autopay
+
+    def autopay_view(vid):
+        try:
+            return subscription_autopay.public(live_mandate(vid) or subscription_autopay.latest(vid))
+        except Exception:  # autopay tables not migrated yet
+            current_app.logger.exception("Autopay status unavailable for vendor %s", vid)
+            db.session.rollback()
+            return None
+
     sub = get_active_subscription(vendor_id)
     if not sub:
-        return jsonify({"status": "none", "has_active": False}), 200
+        return jsonify({"status": "none", "has_active": False, "autopay": autopay_view(vendor_id)}), 200
     
     is_active, _ = is_subscription_active(vendor_id)
     from app.services.subscription_commerce import terms
@@ -116,7 +127,9 @@ def get_subscription(vendor_id):
         "amount_paid": float(sub.unit_amount),
         "commercial_terms": purchased,
         "active_links": linked,
-        "remaining_capacity": max(0,purchased["pc_limit"]-linked)
+        "remaining_capacity": max(0,purchased["pc_limit"]-linked),
+        "paid_through": paid_through(sub).isoformat(),
+        "autopay": autopay_view(vendor_id),
     }), 200
 
 

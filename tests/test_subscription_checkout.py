@@ -34,6 +34,7 @@ from app.models.subscription import Subscription
 from app.models.vendor import Vendor
 from app.models.console_link_session import ConsoleLinkSession
 from app.models.subscription_checkout import SubscriptionCheckout
+from app.models.subscription_mandate import SubscriptionMandate, SubscriptionGatewayPlan
 
 @pytest.fixture
 def app(monkeypatch,request):
@@ -57,7 +58,7 @@ def app(monkeypatch,request):
         if database_url:
             # Keep production columns/indexes; omit unrelated FK dependencies in this isolated schema.
             metadata=MetaData()
-            selected=[Vendor,Package,Subscription,Console,ConsoleLinkSession,SubscriptionCheckout]
+            selected=[Vendor,Package,Subscription,Console,ConsoleLinkSession,SubscriptionCheckout,SubscriptionMandate,SubscriptionGatewayPlan]
             for model in selected:
                 table=model.__table__.to_metadata(metadata)
                 for constraint in list(table.constraints):

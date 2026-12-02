@@ -11,9 +11,39 @@ Open Account settings → Subscription Details → **Current plan · Upgrade · 
 5. Open the immutable payment invoice from Payments & invoices; use the browser's Print / Save as PDF action.
 6. If checkout was interrupted, use Resume payment or Check payment. These reuse the same purchase/order; they do not create another order.
 
-Payments are one-time purchases, not automatic recurring debits. Renewals extend the remaining period rather than throwing away unused days. Mid-period upgrades/additional PCs retain the end date and charge the positive price difference multiplied by remaining time / the original billing-cycle duration, rounded once to paise. Prepaid renewal time is included in the remaining time. Same-cycle upgrades cannot remove purchased features or PC capacity. Downgrades and billing-cycle changes during an active period require Hash support; after expiry a new plan/cycle can be selected.
+Paid plans renew automatically with **autopay** (Razorpay Subscriptions: UPI AutoPay, card or net-banking eMandate); see *Automatic renewals* below. Paying once is still available and does not renew. One-time renewals extend the remaining period rather than throwing away unused days. Mid-period upgrades/additional PCs retain the end date and charge the positive price difference multiplied by remaining time / the original billing-cycle duration, rounded once to paise. Prepaid renewal time is included in the remaining time. Same-cycle upgrades cannot remove purchased features or PC capacity. Downgrades and billing-cycle changes during an active period require Hash support; after expiry a new plan/cycle can be selected.
 
 Base plan prices support monthly, quarterly and yearly amounts. Extra-PC prices are monthly per PC and are multiplied by the number of months in the selected cycle. The configured totals are used directly; this implementation does not infer GST or fabricate a tax breakdown.
+
+## Automatic renewals (autopay)
+
+The review step offers **Set up autopay** (recommended) or **Pay once**.
+
+| Situation | What Razorpay charges at authorisation | Recurring debits start |
+|---|---|---|
+| No active plan (`new`) | The first cycle's price | One cycle after authorisation |
+| Same plan active, autopay off (`renew`) | Nothing (banks may verify with a refunded token amount) | When the paid period ends |
+| Upgrade / add PCs (`upgrade`) | The prorated difference, as an upfront add-on | At the current renewal date, at the new price |
+
+* Plans are created in Razorpay automatically per package + cycle + amount and cached in `subscription_gateway_plans`; no manual plan setup is needed. Quarterly = monthly period with interval 3. Mandates run for 5 years (60 / 20 / 5 debits) unless cancelled.
+* Every captured debit extends the subscription to Razorpay's `billing_end` (`commercial_terms.paid_through`) and creates its own invoice row (`action = autopay_renewal`). Debits are idempotent by Razorpay payment id.
+* While a mandate is live, `current_period_end` is `paid_through + SUBSCRIPTION_AUTOPAY_GRACE_HOURS` (default 72) so the dashboard is not locked while Razorpay charges or retries. A failed debit marks the subscription `past_due` and the dashboard shows a warning. `halted`, `cancelled` or `completed` removes the grace, so access ends at `paid_through`.
+* Turning autopay off cancels the Razorpay subscription immediately (no further debits); access continues until `paid_through`.
+* When a new mandate is authorised (e.g. upgrade), any older mandate is cancelled at Razorpay so the old price is never debited again. One-time renewals/upgrades are refused while autopay is on.
+* Unfinished checkouts (unpaid order or unauthorised mandate) can be cancelled; the server first checks Razorpay for a captured payment and activates instead if one exists.
+
+Autopay APIs (same auth as above, suffix after `/api/vendors/{vendor_id}/subscription`):
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/purchases/{quote_id}/autopay` | Accept a preview with a Razorpay subscription; returns `razorpay_subscription_id`, `key_id`, `prefill` for Checkout |
+| POST | `/purchases/{quote_id}/cancel` | Abandon an unfinished checkout |
+| POST | `/purchases/{quote_id}/reconcile` | Also syncs autopay purchases from Razorpay |
+| GET | `/autopay` | Current mandate: status, next debit, method, amount |
+| POST | `/autopay/sync` | Pull the latest state from Razorpay |
+| POST | `/autopay/cancel` | Turn off autopay |
+
+`GET /` now also returns `paid_through` and `autopay`. Existing fields are unchanged.
 
 ## Hash-team controls
 
@@ -33,7 +63,7 @@ The admin browser now requires HTTP Basic sign-in over the deployed HTTPS site. 
 
 1. Back up the database and apply `sql/20261001_subscription_commerce.sql` to the shared PostgreSQL database. It adds `subscriptions.commercial_terms`, snapshots old subscriptions, and creates `subscription_checkouts`. Rerunning preserves existing snapshots.
 2. Deploy `hfg-dashboard-service`. Keep `SUBSCRIPTION_DEV_MODE=false` for catalog pricing in production. Configure the server's existing Razorpay key ID/secret and a new `SUBSCRIPTION_WEBHOOK_SECRET`.
-3. In Razorpay, configure an HTTPS webhook to `<dashboard-service>/api/subscription-payments/webhook`, using the same webhook secret, for `payment.captured` and `order.paid`. This is required for activation when the browser closes. Test callback signing and provider capture in the target environment.
+3. In Razorpay, enable **Subscriptions** and configure an HTTPS webhook to `<dashboard-service>/api/subscription-payments/webhook`, using the same webhook secret, for `payment.captured`, `order.paid` and all `subscription.*` events (`authenticated`, `activated`, `charged`, `pending`, `halted`, `cancelled`, `completed`, `paused`, `resumed`, `updated`). Apply `sql/20261202_subscription_autopay.sql` before deploying. This is required for activation when the browser closes. Test callback signing and provider capture in the target environment.
 4. Deploy `hfg-onboard` and `vendor-Onboard`. Configure the same existing `SUPER_ADMIN_API_KEY` in dashboard-service and onboard, with the upstream proxy key in the admin website. Set server-only `SUPER_ADMIN_DASHBOARD_USERNAME` and a unique `SUPER_ADMIN_DASHBOARD_PASSWORD` of at least 16 characters in the admin website. Unconfigured authentication denies access.
 5. Deploy `hash-dashboard` together with the new checkout endpoints. Legacy `/create-order` now returns 409 directing clients to the preview flow; old already-issued orders retain the legacy verify endpoint.
 6. Sign in as Hash admin, define and save a plan, then test preview → payment → invoice → PC linking with a test cafe and Razorpay test keys before switching live configuration.
