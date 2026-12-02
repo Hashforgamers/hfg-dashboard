@@ -126,3 +126,37 @@ def get_order_payments(order_id):
     items = payload.get("items", []) if isinstance(payload, dict) else []
     current_app.logger.info("Fetched %s payment(s) for order %s", len(items), order_id)
     return items
+
+
+# --- Razorpay Subscriptions (recurring auto-debit) ---------------------------
+
+def create_plan(period, interval, amount_paise, name, notes=None):
+    """Create a recurring plan. period: daily|weekly|monthly|yearly."""
+    plan = get_razorpay_client().plan.create(data={
+        'period': period,
+        'interval': interval,
+        'item': {'name': name[:120], 'amount': int(amount_paise), 'currency': 'INR'},
+        'notes': notes or {},
+    })
+    current_app.logger.info("Razorpay plan created: %s", plan.get('id'))
+    return plan
+
+
+def create_subscription(data):
+    subscription = get_razorpay_client().subscription.create(data=data)
+    current_app.logger.info("Razorpay subscription created: %s", subscription.get('id'))
+    return subscription
+
+
+def fetch_subscription(subscription_id):
+    return get_razorpay_client().subscription.fetch(subscription_id)
+
+
+def cancel_subscription(subscription_id, at_cycle_end=False):
+    return get_razorpay_client().subscription.cancel(
+        subscription_id, {'cancel_at_cycle_end': 1 if at_cycle_end else 0})
+
+
+def get_subscription_invoices(subscription_id):
+    payload = get_razorpay_client().invoice.all({'subscription_id': subscription_id, 'count': 100})
+    return payload.get('items', []) if isinstance(payload, dict) else []

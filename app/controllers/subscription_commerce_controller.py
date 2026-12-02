@@ -7,6 +7,8 @@ from app.extension.extensions import db
 from app.models.subscription_checkout import SubscriptionCheckout
 from app.services import subscription_commerce as commerce
 from app.services import razorpay_service as gateway
+from app.services import subscription_autopay as autopay
+from app.models.vendor import Vendor
 from app.services.kiosk_security import vendor_identity, bearer_token, KioskError
 
 bp_commerce=Blueprint('subscription_commerce',__name__)
@@ -37,13 +39,14 @@ def preview(vendor_id):
 
 @bp_commerce.get('/api/vendors/<int:vendor_id>/subscription/purchases')
 def purchases(vendor_id):
-    rows=SubscriptionCheckout.query.filter_by(vendor_id=vendor_id).filter(SubscriptionCheckout.state.in_(['paid','paid_unapplied','ordered'])).order_by(SubscriptionCheckout.created_at.desc()).limit(100).all()
+    rows=SubscriptionCheckout.query.filter_by(vendor_id=vendor_id).filter(SubscriptionCheckout.state.in_(['paid','paid_unapplied','ordered','mandate_pending','mandate'])).order_by(SubscriptionCheckout.created_at.desc()).limit(100).all()
     return jsonify(purchases=[commerce.public_quote(row) for row in rows])
 
 @bp_commerce.post('/api/vendors/<int:vendor_id>/subscription/purchases/<checkout_id>/pay')
 def pay(vendor_id,checkout_id):
     commerce.lock_vendor(vendor_id);row=owned(vendor_id,checkout_id)
     if row.state in {'paid','paid_unapplied'}: return jsonify(commerce.public_quote(row))
+    if row.state in {'mandate_pending','mandate','abandoned'}: raise ValueError('This purchase uses autopay or was cancelled. Review a fresh preview.')
     if row.order_id:
         # Resume checks provider capture first: never reopen an already-paid order.
         for payment in gateway.get_order_payments(row.order_id):
@@ -55,6 +58,11 @@ def pay(vendor_id,checkout_id):
     # Do not create concurrent payable orders for conflicting subscription changes.
     pending=SubscriptionCheckout.query.filter_by(vendor_id=vendor_id,state='ordered').filter(SubscriptionCheckout.id!=row.id).first()
     if pending: raise ValueError('A payment is pending. Resume or reconcile it before starting another purchase.')
+    if SubscriptionCheckout.query.filter_by(vendor_id=vendor_id,state='mandate_pending').filter(SubscriptionCheckout.id!=row.id).first():
+        raise ValueError('An autopay setup is pending. Finish or cancel it before starting another purchase.')
+    if row.snapshot['amount_paise']>0 and commerce.live_mandate(vendor_id):
+        # A one-time change would leave the old autopay debiting the old price.
+        raise ValueError('Autopay is on. Use autopay for plan changes, or cancel autopay first.')
     if row.snapshot['amount_paise']==0:
         return jsonify(commerce.public_quote(commerce.activate(row)))
     order=gateway.create_order(amount=row.snapshot['amount_paise']/100,currency='INR',receipt=row.id,
@@ -62,10 +70,63 @@ def pay(vendor_id,checkout_id):
     row.order_id=order['id'];row.state='ordered';db.session.commit()
     return jsonify(**commerce.public_quote(row),key_id=current_app.config['RAZORPAY_KEY_ID'])
 
+def prefill(vendor_id):
+    vendor=db.session.get(Vendor,vendor_id)
+    try: contact=getattr(vendor,'contact_info',None) if vendor else None
+    except Exception: contact=None
+    return dict(name=(getattr(vendor,'owner_name',None) or '') if vendor else '',
+                email=getattr(contact,'email',None) or '',contact=getattr(contact,'phone',None) or getattr(contact,'phone_number',None) or '')
+
+def checkout_payload(row,mandate):
+    return jsonify(**commerce.public_quote(row),key_id=current_app.config['RAZORPAY_KEY_ID'],
+                   razorpay_subscription_id=mandate.gateway_subscription_id,autopay=autopay.public(mandate),prefill=prefill(row.vendor_id))
+
+@bp_commerce.post('/api/vendors/<int:vendor_id>/subscription/purchases/<checkout_id>/autopay')
+def start_autopay(vendor_id,checkout_id):
+    """Accept a preview with a recurring mandate (UPI AutoPay, card or eMandate) instead of a one-time order."""
+    commerce.lock_vendor(vendor_id);row=owned(vendor_id,checkout_id)
+    if row.state in {'paid','paid_unapplied'}: return jsonify(commerce.public_quote(row))
+    mandate=autopay.start(row)
+    return checkout_payload(row,mandate),200
+
+@bp_commerce.post('/api/vendors/<int:vendor_id>/subscription/purchases/<checkout_id>/cancel')
+def cancel_purchase(vendor_id,checkout_id):
+    """Abandon an unfinished checkout after confirming nothing was paid."""
+    commerce.lock_vendor(vendor_id);row=owned(vendor_id,checkout_id)
+    if row.order_id and row.state=='ordered':
+        for payment in gateway.get_order_payments(row.order_id):
+            if payment.get('status')=='captured': return jsonify(commerce.public_quote(commerce.activate(row,payment)))
+    mandate=autopay.mandate_for_checkout(row.id)
+    if mandate and row.state=='mandate_pending':
+        autopay.sync(mandate);row=owned(vendor_id,checkout_id)
+        if row.state!='mandate_pending': return jsonify(commerce.public_quote(row))
+        commerce.lock_vendor(vendor_id)
+    return jsonify(commerce.public_quote(autopay.abandon(row)))
+
+@bp_commerce.get('/api/vendors/<int:vendor_id>/subscription/autopay')
+def autopay_status(vendor_id):
+    return jsonify(autopay=autopay.public(commerce.live_mandate(vendor_id) or autopay.latest(vendor_id)))
+
+@bp_commerce.post('/api/vendors/<int:vendor_id>/subscription/autopay/cancel')
+def cancel_autopay(vendor_id):
+    commerce.lock_vendor(vendor_id)
+    return jsonify(autopay=autopay.public(autopay.cancel(vendor_id)))
+
+@bp_commerce.post('/api/vendors/<int:vendor_id>/subscription/autopay/sync')
+def sync_autopay(vendor_id):
+    commerce.lock_vendor(vendor_id)
+    mandate=commerce.live_mandate(vendor_id) or autopay.latest(vendor_id)
+    if mandate: mandate=autopay.sync(mandate)
+    return jsonify(autopay=autopay.public(mandate))
+
 @bp_commerce.post('/api/vendors/<int:vendor_id>/subscription/purchases/<checkout_id>/reconcile')
 def reconcile(vendor_id,checkout_id):
     commerce.lock_vendor(vendor_id);row=owned(vendor_id,checkout_id)
     if row.state in {'paid','paid_unapplied'}: return jsonify(commerce.public_quote(row))
+    mandate=autopay.mandate_for_checkout(row.id)
+    if mandate:
+        autopay.sync(mandate)
+        return jsonify(**commerce.public_quote(owned(vendor_id,checkout_id)),autopay=autopay.public(mandate))
     if not row.order_id: raise ValueError('No payment order exists')
     payments=gateway.get_order_payments(row.order_id)
     for payment in payments:
@@ -81,6 +142,9 @@ def webhook():
     expected=hmac.new(secret.encode(),request.get_data(),hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature,expected): return jsonify(error='Invalid signature'),401
     data=request.get_json(silent=True) or {}
+    if str(data.get('event') or '').startswith('subscription.'):
+        autopay.handle_webhook(data)
+        return jsonify(ok=True)
     if data.get('event') not in {'payment.captured','order.paid'}: return jsonify(ok=True)
     entity=((data.get('payload') or {}).get('payment') or {}).get('entity') or {}
     row=SubscriptionCheckout.query.filter_by(order_id=entity.get('order_id')).first() if entity.get('order_id') else None

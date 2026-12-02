@@ -42,6 +42,22 @@ def terms(sub):
                 extra_pc_monthly=features.get('extra_pc_monthly',0))
 
 
+def paid_through(sub):
+    """End of the period actually paid for. current_period_end may add an autopay retry grace."""
+    saved=sub.commercial_terms or {}
+    if saved.get('paid_through'):
+        return billing_datetime(saved['paid_through'])
+    return _as_utc(sub.current_period_end)
+
+
+def live_mandate(vendor_id):
+    """The Razorpay subscription that will still auto-debit this cafe, if any."""
+    from app.models.subscription_mandate import SubscriptionMandate
+    return (SubscriptionMandate.query.filter_by(vendor_id=vendor_id)
+            .filter(SubscriptionMandate.status.in_(['authenticated','active','pending']))
+            .order_by(SubscriptionMandate.created_at.desc()).first())
+
+
 def preview(vendor_id, data):
     if not isinstance(data,dict): raise ValueError('Supply a JSON object')
     cycle = data.get('billing_cycle','monthly')
@@ -91,7 +107,8 @@ def preview(vendor_id, data):
                 and old['recurring_paise']==recurring)
         if same:
             if cycle != old['billing_cycle']: raise ValueError('Keep the current billing cycle until this subscription expires')
-            action='renew'; start=_as_utc(current.current_period_end); end=start+relativedelta(months=CYCLES[cycle])
+            if live_mandate(vendor_id): raise ValueError('Autopay already renews this plan automatically')
+            action='renew'; start=paid_through(current); end=start+relativedelta(months=CYCLES[cycle])
         else:
             action='upgrade'
             if cycle != old['billing_cycle']: raise ValueError('Keep the current billing cycle for a prorated upgrade')
@@ -99,13 +116,15 @@ def preview(vendor_id, data):
                 raise ValueError('Mid-period changes must retain existing PCs and features; contact Hash for a downgrade')
             difference=recurring-old['recurring_paise']
             if difference <= 0: raise ValueError('Select a higher-priced plan or add PCs for an upgrade')
-            end=_as_utc(current.current_period_end)
+            end=paid_through(current)
             period_start=billing_datetime(old['cycle_start']) if old.get('cycle_start') else _as_utc(current.current_period_start)
             cycle_end=billing_datetime(old['cycle_end']) if old.get('cycle_end') else end
             duration=Decimal(str((cycle_end-period_start).total_seconds()))
             if duration <= 0: raise ValueError('Invalid existing billing period; contact Hash support')
             remaining=Decimal(str((end-now).total_seconds()))
             charge=int((Decimal(difference)*remaining/duration).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
+            # Razorpay cannot collect less than Rs 1.
+            charge=max(charge,100)
             target['cycle_start']=period_start.isoformat()
             target['cycle_end']=cycle_end.isoformat()
     target.setdefault('cycle_start',start.isoformat())
@@ -113,6 +132,7 @@ def preview(vendor_id, data):
     snapshot=dict(terms=target,action=action,amount_paise=charge,currency='INR',
                   period_start=start.isoformat(),period_end=end.isoformat(),base_subscription_id=current.id if current else None,
                   base_period_end=current.current_period_end.isoformat() if current else None,
+                  base_paid_through=paid_through(current).isoformat() if current else None,
                   customer=dict(vendor_id=vendor_id,cafe_name=vendor.cafe_name),
                   description='Prorated difference; existing renewal date retained' if action=='upgrade' else 'Full billing period',
                   tax_note='Total payable as configured by Hash. No separate tax breakdown is applied.')
@@ -126,7 +146,8 @@ def public_quote(row):
     return dict(id=row.id,state=row.state,expires_at=_as_utc(row.expires_at).isoformat(),
                 order_id=row.order_id,payment_id=row.payment_id,subscription_id=row.subscription_id,
                 invoice_number=('HFG-SUB-'+row.id.upper()) if row.paid_at else None,
-                paid_at=_as_utc(row.paid_at).isoformat() if row.paid_at else None,**row.snapshot)
+                paid_at=_as_utc(row.paid_at).isoformat() if row.paid_at else None,
+                created_at=_as_utc(row.created_at).isoformat() if row.created_at else None,**row.snapshot)
 
 
 def lock_vendor(vendor_id):
@@ -138,16 +159,20 @@ def check_base(row):
     expected=row.snapshot['base_subscription_id']
     if (current.id if current else None) != expected:
         raise ValueError('Subscription changed since this preview. Generate a new preview.')
-    if current and current.current_period_end.isoformat()!=row.snapshot['base_period_end']:
+    if current and paid_through(current).isoformat()!=row.snapshot.get('base_paid_through',row.snapshot['base_period_end']) \
+            and current.current_period_end.isoformat()!=row.snapshot['base_period_end']:
         raise ValueError('Subscription period changed. Generate a new preview.')
     return current
 
 
-def activate(row, payment=None):
-    """Caller holds vendor lock; activation, receipt and invoice commit together."""
+def activate(row, payment=None, order_bound=True):
+    """Caller holds vendor lock; activation, receipt and invoice commit together.
+
+    order_bound=False is used for an autopay upfront charge, which belongs to a Razorpay
+    subscription rather than an order; the caller has already matched it to this purchase."""
     if row.state in {'paid','paid_unapplied'}: return row
     if payment:
-        if payment.get('order_id')!=row.order_id or payment.get('status')!='captured' or payment.get('currency')!='INR' or payment.get('amount')!=row.snapshot['amount_paise']:
+        if (order_bound and payment.get('order_id')!=row.order_id) or payment.get('status')!='captured' or payment.get('currency')!='INR' or payment.get('amount')!=row.snapshot['amount_paise']:
             raise ValueError('Payment is not a captured payment for this order and amount')
         if SubscriptionCheckout.query.filter_by(payment_id=payment['id']).filter(SubscriptionCheckout.id!=row.id).first():
             raise ValueError('Payment already used')
@@ -167,7 +192,7 @@ def activate(row, payment=None):
     if action=='renew' and current:
         # Extend the current entitlement; the invoice separately records the purchased future period.
         sub=current;sub.current_period_end=billing_datetime(row.snapshot['period_end'])
-        saved=terms(sub);saved.setdefault('cycle_start',_as_utc(sub.current_period_start).isoformat());saved.setdefault('cycle_end',row.snapshot['base_period_end']);saved['recurring_paise']=target['recurring_paise'];saved['billing_cycle']=target['billing_cycle']
+        saved=terms(sub);saved.setdefault('cycle_start',_as_utc(sub.current_period_start).isoformat());saved.setdefault('cycle_end',row.snapshot['base_period_end']);saved['recurring_paise']=target['recurring_paise'];saved['billing_cycle']=target['billing_cycle'];saved['paid_through']=row.snapshot['period_end']
         # Keep cycle_start for upgrades until the prepaid period begins.
         sub.commercial_terms=saved
     else:
