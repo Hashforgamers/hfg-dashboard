@@ -114,6 +114,7 @@ def env(monkeypatch):
     load('app.services.rate_card_pricing','app/services/rate_card_pricing.py')
     methods=load('app.services.payment_methods','app/services/payment_methods.py')
     service=load('app.services.cafe_wallet_service','app/services/cafe_wallet_service.py')
+    load('app.services.cafe_shift_service','app/services/cafe_shift_service.py')
     load('app.services.cafe_continuation_service','app/services/cafe_continuation_service.py')
     load('app.services.cafe_owner_email','app/services/cafe_owner_email.py')
     booking_service=load('app.services.cafe_booking_service','app/services/cafe_booking_service.py')
@@ -282,7 +283,7 @@ def test_http_auth_policy_shift_and_food_separation(env):
     opened=client.post('/api/cafe/1/shifts/open',headers=headers,json={'opening_cash':1000}).json
     assert client.post('/api/cafe/1/wallets/1/topups',headers=headers,json={'amount':20000,'method':'cash','idempotency_key':'topup-001'}).status_code==200
     assert client.post('/api/cafe/1/wallets/1/topups',headers=headers,json={'amount':5000,'method':'cafe_upi','idempotency_key':'topup-002'}).status_code==200
-    closed=client.post(f"/api/cafe/1/shifts/{opened['id']}/close",headers=headers,json={'counted_cash':20000}).json
+    closed=client.post(f"/api/cafe/1/shifts/{opened['id']}/close",headers=headers,json={'counted_cash':20000,'note':'One note short'}).json
     assert closed['expected_cash']==21000 and closed['upi_receipts']==5000
     qr=client.post('/api/cafe/agent/qr',headers=auth('agent-secret')).json['token']
     gh=auth(gamer(e));body={'qr':qr,'minutes':60,'payment_method':'cafe_wallet','expected_amount':10000,'idempotency_key':'checkout-01'}

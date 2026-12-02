@@ -15,15 +15,17 @@ def test_topup_and_collection_are_visible_once_with_credit_movement(env):
         fund(e,amount=10000)
         for name,kind in [('booking_date','date'),('booking_time','time'),('mode_of_payment','text'),('initiated_by_staff_name','text')]:e.db.session.execute(text(f'ALTER TABLE transactions ADD COLUMN {name} {kind}'))
         report=reports().ledger_report(1,{})
-        assert report['total']==1 and report['items'][0]['kind']=='topup'
-        assert report['items'][0]['amount_paise']==10000
-        assert report['items'][0]['balance_after_paise']==10000
+        # The drawer shift that took the top-up is listed too, and named on the top-up row.
+        assert sorted(i['kind'] for i in report['items'])==['shift_opened','topup']
+        topup=[i for i in report['items'] if i['kind']=='topup'][0]
+        assert topup['amount_paise']==10000 and topup['shift_staff']=='Sam'
+        assert topup['balance_after_paise']==10000
         assert reports().ledger_report(2,{})['total']==0
         assert reports().ledger_report(1,{'kind':'session_collection'})['total']==0
         e.s.ledger(e.db.session.get(e.m.CafeWallet,(1,1)),'session_collection',10000,{'id':'owner','name':'Owner'},'report-collection-key','report-fingerprint',method='cash',session_id='test-session',reason='Desk extension collected')
         e.db.session.commit()
         page=reports().ledger_report(1,{'limit':'1'})
-        assert page['total']==2 and len(page['items'])==1
+        assert page['total']==3 and len(page['items'])==1
         second=reports().ledger_report(1,{'limit':'1','page':'2'})
         assert page['items'][0]['id']!=second['items'][0]['id']
 
