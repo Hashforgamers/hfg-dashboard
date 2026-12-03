@@ -1,7 +1,7 @@
 from datetime import timezone as dt_timezone
 from app.services.kiosk_security import transactional_device, vendor_assignment
 from app.services.kiosk_runtime import secure_start
-from flask import Blueprint, request, jsonify, current_app, g
+from flask import Blueprint, Response, request, jsonify, current_app, g
 from datetime import datetime,timedelta
 from typing import Dict, Any
 import re
@@ -3648,6 +3648,7 @@ def get_vendor_dashboard(vendor_id):
                 "uploadedAt": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
                 "documentUrl": doc_url,
                 "publicId": doc_public_id,
+                "previewKind": _document_preview_kind(doc_url),
             })
         else:
             normalized_docs.append({
@@ -3738,6 +3739,53 @@ def get_vendor_dashboard(vendor_id):
     return response, 200
 
 
+def _document_preview_kind(url):
+    """pdf | image | file: which viewer the dashboard preview panel should use."""
+    path = (url or "").split("?", 1)[0].lower()
+    ext = path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
+    if ext == "pdf":
+        return "pdf"
+    if ext in {"jpg", "jpeg", "png", "webp", "gif"} or ("/image/upload/" in path and not ext):
+        return "image"
+    return "file" if url else "none"
+
+
+# Uploads go to Cloudinary through hfg-onboard, which can take a while on a cold start.
+DOCUMENT_PROXY_TIMEOUT = 60
+
+
+def _owner_auth_headers():
+    """Pass the owner's login through: hfg-onboard checks it is this cafe's owner."""
+    auth = request.headers.get("Authorization", "")
+    return {"Authorization": auth} if auth.startswith("Bearer ") else {}
+
+
+@dashboard_service.route('/vendor/<int:vendor_id>/documents/<int:document_id>/file', methods=['GET'])
+def vendor_document_file(vendor_id, document_id):
+    """Proxy the owner's uploaded file for the dashboard preview panel."""
+    onboard_base = os.getenv("VENDOR_ONBOARD_URL", "https://hfg-onboard.onrender.com").rstrip("/")
+    target_url = f"{onboard_base}/api/vendor/{int(vendor_id)}/documents/{int(document_id)}/file"
+    params = {"download": "1"} if request.args.get("download") == "1" else None
+    try:
+        upstream = requests.get(target_url, headers=_owner_auth_headers(), params=params, timeout=DOCUMENT_PROXY_TIMEOUT)
+    except requests.RequestException:
+        current_app.logger.exception("vendor_document_file failed vendor_id=%s document_id=%s", vendor_id, document_id)
+        return jsonify({"success": False, "message": "Could not reach the document service. Try again."}), 502
+    if upstream.status_code != 200:
+        try:
+            payload = upstream.json()
+        except Exception:
+            payload = {"success": False, "message": "Could not open the document."}
+        return jsonify(payload), upstream.status_code
+    response = Response(upstream.content, mimetype=upstream.headers.get("Content-Type", "application/octet-stream"))
+    for header in ("Content-Disposition", "Content-Length"):
+        if upstream.headers.get(header):
+            response.headers[header] = upstream.headers[header]
+    response.headers["Cache-Control"] = "private, no-store, max-age=0"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 @dashboard_service.route('/vendor/<int:vendor_id>/documents/<int:document_id>', methods=['PUT'])
 def update_vendor_document(vendor_id, document_id):
     """
@@ -3760,7 +3808,8 @@ def update_vendor_document(vendor_id, document_id):
                     file_obj.mimetype or "application/octet-stream",
                 )
             },
-            timeout=25,
+            headers=_owner_auth_headers(),
+            timeout=DOCUMENT_PROXY_TIMEOUT,
         )
         try:
             payload = response.json()
@@ -3805,7 +3854,8 @@ def upload_vendor_document_by_type(vendor_id):
                     file_obj.mimetype or "application/octet-stream",
                 )
             },
-            timeout=25,
+            headers=_owner_auth_headers(),
+            timeout=DOCUMENT_PROXY_TIMEOUT,
         )
         try:
             payload = response.json()
