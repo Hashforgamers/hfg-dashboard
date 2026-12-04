@@ -1,32 +1,26 @@
 """Transactional outbox: SMTP retries never undo an owner-approval request."""
 from datetime import datetime, timedelta
-from email.message import EmailMessage
-import smtplib
-import ssl
 from flask import current_app
 from app.extension.extensions import db
 from app.models.cafe_wallet import CafeOwnerEmail, CafeContinuation, CafePlaySession
 
 
 def send_owner_email(recipient, request, session):
+    """Renders super admin template cafe.continuation_approval (see hash_mail)."""
+    from app.services.hash_mail import money, send_template
     cfg=current_app.config
     if not cfg.get('MAIL_SERVER') or not cfg.get('MAIL_DEFAULT_SENDER'):
         raise RuntimeError('Owner email transport is not configured')
     if not recipient or '\n' in recipient or '\r' in recipient:
         raise RuntimeError('Owner email is missing or invalid')
-    message=EmailMessage()
-    message['From']=cfg['MAIL_DEFAULT_SENDER'];message['To']=recipient
-    message['Subject']=f'Cafe continuation approval needed: PC {session.console_id}'
-    message['Message-ID']=f'<cafe-continuation-{request.id}@hashforgamers.co.in>'
-    message.set_content(f'Gamer {request.user_id} requests {request.minutes} more minutes on PC {session.console_id}.\n'
-        f'Amount payable after play: INR {request.amount/100:.2f}.\n'
-        'Open Live Sessions in your dashboard to accept or reject. Play stays stopped until approval.\n'
-        f'Request expires at {request.expires_at.isoformat()} UTC.\n')
-    klass=smtplib.SMTP_SSL if cfg.get('MAIL_USE_SSL') else smtplib.SMTP
-    with klass(cfg['MAIL_SERVER'],int(cfg.get('MAIL_PORT',587)),timeout=10) as smtp:
-        if cfg.get('MAIL_USE_TLS') and not cfg.get('MAIL_USE_SSL'): smtp.starttls(context=ssl.create_default_context())
-        if cfg.get('MAIL_USERNAME'): smtp.login(cfg['MAIL_USERNAME'],cfg.get('MAIL_PASSWORD',''))
-        smtp.send_message(message)
+    send_template('cafe.continuation_approval', [recipient], {
+        'console_id': session.console_id,
+        'gamer_id': request.user_id,
+        'minutes': request.minutes,
+        'amount': money(request.amount / 100),
+        'expires_at': request.expires_at.strftime('%d %b %Y, %H:%M UTC'),
+        'dashboard_url': cfg.get('HASH_DASHBOARD_URL') or 'https://dashboard.hashforgamers.com',
+    }, raise_errors=True)
 
 
 def dispatch_owner_emails():
