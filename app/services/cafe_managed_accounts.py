@@ -228,24 +228,104 @@ def reset_password(vendor_id, user_id, body, actor):
     return row, (password if supplied in (None, '') else None)
 
 
-def list_accounts(vendor_id, q=None, limit=50):
-    from app.models.cafe_wallet import CafeWallet
-    query = db.session.query(CafeManagedAccount, CafeWallet).outerjoin(
-        CafeWallet, (CafeWallet.vendor_id == CafeManagedAccount.vendor_id) & (CafeWallet.user_id == CafeManagedAccount.user_id)
-    ).filter(CafeManagedAccount.vendor_id == vendor_id)
+LIST_STATUSES = ('active', 'disabled', 'locked')
+LIST_SORTS = ('name', 'recent', 'last_login', 'balance')
+LIST_MAX = 200
+
+
+def _search_filter(query, q):
+    from sqlalchemy import or_
     q = (q or '').strip()[:80]
-    if q:
-        pattern = '%' + q.lower().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
-        conditions = [CafeManagedAccount.username_key.like(pattern, escape='\\'),
-                      func.lower(CafeManagedAccount.display_name).like(pattern, escape='\\'),
-                      func.lower(func.coalesce(CafeManagedAccount.guardian_name, '')).like(pattern, escape='\\'),
-                      func.coalesce(CafeManagedAccount.guardian_phone, '').like(pattern, escape='\\')]
-        if q.isdigit() and len(q) <= 10:
-            conditions.append(CafeManagedAccount.user_id == int(q))
-        from sqlalchemy import or_
-        query = query.filter(or_(*conditions))
-    rows = query.order_by(CafeManagedAccount.display_name, CafeManagedAccount.user_id).limit(limit).all()
-    return [staff_view(account, wallet) for account, wallet in rows]
+    if not q:
+        return query
+    pattern = '%' + q.lower().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+    conditions = [CafeManagedAccount.username_key.like(pattern, escape='\\'),
+                  func.lower(CafeManagedAccount.display_name).like(pattern, escape='\\'),
+                  func.lower(func.coalesce(CafeManagedAccount.guardian_name, '')).like(pattern, escape='\\'),
+                  func.coalesce(CafeManagedAccount.guardian_phone, '').like(pattern, escape='\\')]
+    if q.isdigit() and len(q) <= 10:
+        conditions.append(CafeManagedAccount.user_id == int(q))
+    return query.filter(or_(*conditions))
+
+
+def _status_filter(query, status, now):
+    locked = (CafeManagedAccount.locked_until.isnot(None)) & (CafeManagedAccount.locked_until > now)
+    if status == 'locked':
+        return query.filter(locked)
+    if status in ('active', 'disabled'):
+        return query.filter(CafeManagedAccount.status == status)
+    return query
+
+
+def list_page(vendor_id, q=None, status=None, sort=None, limit=50, offset=0):
+    """Every kid account at one cafe, for the staff list: filtered, sorted and paged,
+    with per-status counts and the total wallet balance held across all of them."""
+    from app.models.cafe_wallet import CafeWallet
+    if status not in (None, '', 'all') and status not in LIST_STATUSES:
+        raise ManagedError('Status must be active, disabled or locked')
+    if sort not in (None, '') and sort not in LIST_SORTS:
+        raise ManagedError('Sort must be name, recent, last_login or balance')
+    limit = max(1, min(int(limit or 50), LIST_MAX))
+    offset = max(0, int(offset or 0))
+    now = datetime.utcnow()
+    joined = (CafeWallet.vendor_id == CafeManagedAccount.vendor_id) & (CafeWallet.user_id == CafeManagedAccount.user_id)
+    base = db.session.query(CafeManagedAccount, CafeWallet).outerjoin(CafeWallet, joined).filter(
+        CafeManagedAccount.vendor_id == vendor_id)
+    query = _status_filter(_search_filter(base, q), status, now)
+    total = query.count()
+    order = {
+        'recent': [CafeManagedAccount.created_at.desc()],
+        'last_login': [CafeManagedAccount.last_login_at.desc().nullslast()],
+        'balance': [func.coalesce(CafeWallet.balance - CafeWallet.reserved, 0).desc()],
+    }.get(sort or 'name', [])
+    order += [func.lower(CafeManagedAccount.display_name), CafeManagedAccount.user_id]
+    rows = query.order_by(*order).offset(offset).limit(limit).all()
+    locked = func.sum(db.case(((CafeManagedAccount.locked_until.isnot(None)) & (CafeManagedAccount.locked_until > now), 1), else_=0))
+    counts = db.session.query(
+        func.count(CafeManagedAccount.user_id),
+        func.sum(db.case((CafeManagedAccount.status == 'active', 1), else_=0)),
+        func.sum(db.case((CafeManagedAccount.status == 'disabled', 1), else_=0)),
+        locked,
+        func.coalesce(func.sum(CafeWallet.balance - CafeWallet.reserved), 0),
+    ).outerjoin(CafeWallet, joined).filter(CafeManagedAccount.vendor_id == vendor_id).one()
+    return dict(
+        items=[staff_view(account, wallet) for account, wallet in rows], total=total, limit=limit, offset=offset,
+        counts=dict(all=int(counts[0] or 0), active=int(counts[1] or 0), disabled=int(counts[2] or 0),
+                    locked=int(counts[3] or 0)),
+        total_balance=int(counts[4] or 0))
+
+
+def list_accounts(vendor_id, q=None, limit=50):
+    return list_page(vendor_id, q=q, limit=limit)['items']
+
+
+def delete_account(vendor_id, user_id, actor):
+    """Remove a kid's PC login for good. Only allowed once their wallet here is empty, so no
+    money is stranded. The underlying gamer record and its wallet history are kept for the books."""
+    from app.models.cafe_wallet import CafeWallet
+    row = get_account(vendor_id, user_id, lock=True)
+    wallet = CafeWallet.query.filter_by(vendor_id=vendor_id, user_id=user_id)
+    if db.engine.dialect.name == 'postgresql':
+        wallet = wallet.with_for_update()
+    wallet = wallet.first()
+    if wallet and wallet.reserved > 0:
+        raise ManagedError('This player has a PC session holding money. End it before deleting.', 409,
+                           'session_active', reserved=wallet.reserved)
+    if wallet and wallet.balance > 0:
+        raise ManagedError('This player still has money in their wallet. Refund or use it before deleting.',
+                           409, 'balance_remaining', balance=wallet.balance)
+    try:
+        from app.services.session_extensions import ready, debt
+        due = debt(vendor_id, user_id) if ready() else 0
+    except Exception:  # extensions are optional; never block a delete on their absence
+        due = 0
+    if due > 0:
+        raise ManagedError('This player owes the cafe money. Collect it before deleting.', 409,
+                           'credit_due', credit_due=due)
+    username = row.username
+    db.session.delete(row)
+    audit(vendor_id, actor, 'managed_account.deleted', {'user_id': user_id, 'username': username})
+    return dict(user_id=user_id, username=username)
 
 
 def _iso(value):

@@ -43,11 +43,23 @@ def _staff(vendor_id):
 
 # ------------------------------------------------------------------ staff API
 
+def _int_arg(name, default):
+    value = request.args.get(name)
+    if value in (None, ''):
+        return default
+    if not value.isascii() or not value.isdecimal() or len(value) > 6:
+        raise managed.ManagedError(f'{name} must be a whole number')
+    return int(value)
+
+
 @bp_managed.get('/<int:vendor_id>/managed-accounts')
 @jwt_required()
 def list_accounts(vendor_id):
     _staff(vendor_id)
-    return _private(dict(items=managed.list_accounts(vendor_id, request.args.get('q'))))
+    args = request.args
+    return _private(managed.list_page(
+        vendor_id, q=args.get('q'), status=args.get('status'), sort=args.get('sort'),
+        limit=_int_arg('limit', 50), offset=_int_arg('offset', 0)))
 
 
 @bp_managed.post('/<int:vendor_id>/managed-accounts')
@@ -76,6 +88,15 @@ def update_account(vendor_id, user_id):
     row = managed.update_account(vendor_id, user_id, request.get_json(silent=True), actor)
     db.session.commit()
     return _private(dict(account=managed.staff_view(row)))
+
+
+@bp_managed.delete('/<int:vendor_id>/managed-accounts/<int:user_id>')
+@jwt_required()
+def delete_account(vendor_id, user_id):
+    actor = _staff(vendor_id)
+    removed = managed.delete_account(vendor_id, user_id, actor)
+    db.session.commit()
+    return _private(dict(deleted=True, **removed))
 
 
 @bp_managed.post('/<int:vendor_id>/managed-accounts/<int:user_id>/password')

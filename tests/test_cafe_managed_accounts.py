@@ -198,3 +198,52 @@ def test_managed_kid_pays_from_cafe_wallet_at_pc(m):
     assert ack.json['state'] == 'active'
     with e.app.app_context():
         assert e.db.session.get(e.m.CafeWallet, (1, uid)).balance == 10000
+
+
+def test_staff_list_filters_counts_and_paging(m):
+    e = m; client = e.app.test_client(); headers = auth(staff_token(e))
+    a = create(client, headers, display_name='Aarav Kid', username='aarav_07').json['account']['user_id']
+    b = create(client, headers, display_name='Bela Kid', username='bela', guardian_name=None).json['account']['user_id']
+    create(client, headers, display_name='Chirag Kid', username='chirag')
+    client.patch(f'/api/cafe/1/managed-accounts/{b}', headers=headers, json={'status': 'disabled'})
+    with e.app.app_context():
+        fund(e, user=a, amount=15000)
+    res = client.get('/api/cafe/1/managed-accounts', headers=headers)
+    assert res.status_code == 200, res.json
+    body = res.json
+    assert body['total'] == 3 and [i['display_name'] for i in body['items']] == ['Aarav Kid', 'Bela Kid', 'Chirag Kid']
+    assert body['counts'] == {'all': 3, 'active': 2, 'disabled': 1, 'locked': 0}
+    assert body['total_balance'] == 15000
+    disabled = client.get('/api/cafe/1/managed-accounts?status=disabled', headers=headers).json
+    assert disabled['total'] == 1 and disabled['items'][0]['user_id'] == b
+    by_balance = client.get('/api/cafe/1/managed-accounts?sort=balance', headers=headers).json['items']
+    assert by_balance[0]['user_id'] == a and by_balance[0]['available_balance'] == 15000
+    page = client.get('/api/cafe/1/managed-accounts?limit=2&offset=2', headers=headers).json
+    assert page['total'] == 3 and len(page['items']) == 1 and page['items'][0]['display_name'] == 'Chirag Kid'
+    # Search keeps the old shape the desk search relies on.
+    assert [i['user_id'] for i in client.get('/api/cafe/1/managed-accounts?q=bela', headers=headers).json['items']] == [b]
+    assert client.get('/api/cafe/1/managed-accounts?status=gone', headers=headers).status_code == 400
+    assert client.get('/api/cafe/1/managed-accounts?limit=abc', headers=headers).status_code == 400
+
+
+def test_delete_needs_empty_wallet_and_frees_username(m):
+    e = m; client = e.app.test_client(); headers = auth(staff_token(e))
+    uid = create(client, headers).json['account']['user_id']
+    with e.app.app_context():
+        fund(e, user=uid, amount=5000)
+    blocked = client.delete(f'/api/cafe/1/managed-accounts/{uid}', headers=headers)
+    assert blocked.status_code == 409 and blocked.json['code'] == 'balance_remaining' and blocked.json['balance'] == 5000
+    with e.app.app_context():
+        e.db.session.get(e.m.CafeWallet, (1, uid)).balance = 0
+        e.db.session.commit()
+    done = client.delete(f'/api/cafe/1/managed-accounts/{uid}', headers=headers)
+    assert done.status_code == 200 and done.json['deleted'] is True
+    assert client.get(f'/api/cafe/1/managed-accounts/{uid}', headers=headers).status_code == 404
+    assert login(client).status_code == 401
+    assert client.delete(f'/api/cafe/2/managed-accounts/{uid}', headers=headers).status_code == 403
+    # The username can be given to a new kid; history of the old gamer row is untouched.
+    again = create(client, headers)
+    assert again.status_code == 201 and again.json['account']['user_id'] != uid
+    with e.app.app_context():
+        actions = [r.action for r in e.m.CafeAudit.query.all()]
+        assert 'managed_account.deleted' in actions
