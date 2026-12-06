@@ -144,3 +144,26 @@ def test_cash_needs_an_open_shift_but_upi_does_not(env):
     assert upi.status_code == 200, upi.json
     with e.app.app_context():
         assert e.m.CafeLedger.query.filter_by(idempotency_key='noshift-upi').one().shift_id is None
+
+
+def test_shift_at_matches_across_naive_and_aware_datetimes(env):
+    """Shift columns may be timestamptz while report rows are naive UTC (and vice versa)."""
+    import sys
+    from datetime import timezone
+    svc = sys.modules['app.services.cafe_shift_service']
+    ist = timezone(timedelta(hours=5, minutes=30))
+    base = datetime(2026, 12, 6, 6, 0)  # naive UTC
+    aware_windows = [
+        (base.replace(tzinfo=timezone.utc), (base + timedelta(hours=4)).replace(tzinfo=timezone.utc), 'a', 'Sam'),
+        ((base + timedelta(hours=4)).replace(tzinfo=timezone.utc).astimezone(ist), None, 'b', 'Riya'),
+    ]
+    assert svc.shift_at(aware_windows, base + timedelta(hours=1))[:2] == ('a', 'Sam')
+    assert svc.shift_at(aware_windows, base + timedelta(hours=4))[:2] == ('b', 'Riya')
+    assert svc.shift_at(aware_windows, base - timedelta(minutes=1)) is None
+    assert svc.shift_at(aware_windows, None) is None
+
+    naive_windows = [(base, base + timedelta(hours=4), 'a', 'Sam'), (base + timedelta(hours=4), None, 'b', 'Riya')]
+    # 07:00 UTC == 12:30 IST
+    assert svc.shift_at(naive_windows, (base + timedelta(hours=1)).replace(tzinfo=timezone.utc).astimezone(ist))[:2] == ('a', 'Sam')
+    assert svc.shift_at(naive_windows, (base + timedelta(hours=5)).replace(tzinfo=timezone.utc))[:2] == ('b', 'Riya')
+    assert svc.naive_utc(datetime(2026, 12, 6, 12, 0, tzinfo=ist)) == datetime(2026, 12, 6, 6, 30)
