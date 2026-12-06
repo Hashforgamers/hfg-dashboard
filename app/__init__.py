@@ -13,6 +13,7 @@ from app.config import Config
 from app.extension.extensions import db
 from app.services.websocket_service import socketio, register_dashboard_events, start_upstream_bridge
 from app.middleware.rbac_guard import enforce_rbac_permissions
+from app.middleware.compression import gzip_large_json
 
 jwt = JWTManager()
 
@@ -116,7 +117,8 @@ def create_app():
             "Cache-Control",
             app.config.get("API_DEFAULT_CACHE_CONTROL", "no-store"),
         )
-        return _apply_cors_headers(response)
+        response = _apply_cors_headers(response)
+        return gzip_large_json(response, int(app.config.get("API_GZIP_MIN_BYTES", 4096)))
 
     @app.before_request
     def handle_rbac_guard():
