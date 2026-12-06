@@ -8,7 +8,7 @@ shift is open belongs to it:
 Amounts are integer paise.
 """
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import func, text
 
@@ -318,14 +318,23 @@ def history(vendor_id, start=None, end=None, actor_id=None, limit=200):
 def shift_windows(vendor_id, start, end):
     """[(opened_at, closed_at|None, id, staff)] overlapping [start, end) for report attribution."""
     rows = history(vendor_id, start, end, limit=2000)
-    return sorted(((r.opened_at, r.closed_at, r.id, r.actor_name) for r in rows), key=lambda w: w[0])
+    return sorted(((r.opened_at, r.closed_at, r.id, r.actor_name) for r in rows), key=lambda w: naive_utc(w[0]))
+
+
+def naive_utc(value):
+    """A datetime as naive UTC, so timestamptz and timestamp columns compare safely."""
+    if value is not None and value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 
 def shift_at(windows, moment):
+    moment = naive_utc(moment)
     if moment is None:
         return None
     match = None
     for opened, closed, shift_id, staff in windows:
-        if opened <= moment and (closed is None or moment < closed):
+        start, end = naive_utc(opened), naive_utc(closed)
+        if start <= moment and (end is None or moment < end):
             match = (shift_id, staff, opened)
     return match
