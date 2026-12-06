@@ -44,3 +44,31 @@ def test_unchanged_report_answers_304():
     response = client.get("/big", headers={"If-None-Match": 'W/"abc"', "Accept-Encoding": "gzip"})
     assert response.status_code == 304
     assert response.get_data() == b""
+
+
+def test_owner_login_token_with_object_sub_is_accepted():
+    """hfg-login-service owner tokens use {"id", "type"} as sub; PyJWT 2.10+ rejects that unless told not to."""
+    import time
+    import jwt as pyjwt
+    from flask_jwt_extended import JWTManager, verify_jwt_in_request, get_jwt
+
+    flask_app = Flask(__name__)
+    flask_app.config.update(JWT_SECRET_KEY="x" * 32, JWT_VERIFY_SUB=False)
+    JWTManager(flask_app)
+
+    @flask_app.get("/who")
+    def who():
+        verify_jwt_in_request()
+        return jsonify(vendor=get_jwt()["vendor_id"])
+
+    token = pyjwt.encode({"sub": {"id": 7, "type": "vendor"}, "vendor_id": 7, "type": "access",
+                          "jti": "t", "fresh": False, "exp": int(time.time()) + 60}, "x" * 32, algorithm="HS256")
+    response = flask_app.test_client().get("/who", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    assert response.get_json() == {"vendor": 7}
+
+
+def test_create_app_turns_off_strict_subject_check():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "app/__init__.py").read_text()
+    assert 'app.config.setdefault("JWT_VERIFY_SUB", False)' in src

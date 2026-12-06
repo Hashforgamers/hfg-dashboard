@@ -62,6 +62,11 @@ def create_app():
     app.config.setdefault("JWT_HEADER_TYPE", "Bearer")
     app.config.setdefault("JWT_ALGORITHM", "HS256")
     app.config.setdefault("JWT_ACCESS_TOKEN_EXPIRES", timedelta(hours=8))
+    # Owner login tokens from hfg-login-service carry an object-shaped "sub"
+    # ({"id": .., "type": "vendor"}). PyJWT 2.10+ rejects that by default, so
+    # every RBAC-checked request made with an owner login answered 401 (the
+    # Transactions page then showed ₹0). Signature and expiry are still checked.
+    app.config.setdefault("JWT_VERIFY_SUB", False)
     jwt.init_app(app)
 
     # ✅ CORS - allow dashboard origins across all response paths
