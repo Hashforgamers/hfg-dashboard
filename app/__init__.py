@@ -13,6 +13,7 @@ from app.config import Config
 from app.extension.extensions import db
 from app.services.websocket_service import socketio, register_dashboard_events, start_upstream_bridge
 from app.middleware.rbac_guard import enforce_rbac_permissions
+from app.middleware.compression import gzip_large_json
 
 jwt = JWTManager()
 
@@ -61,6 +62,11 @@ def create_app():
     app.config.setdefault("JWT_HEADER_TYPE", "Bearer")
     app.config.setdefault("JWT_ALGORITHM", "HS256")
     app.config.setdefault("JWT_ACCESS_TOKEN_EXPIRES", timedelta(hours=8))
+    # Owner login tokens from hfg-login-service carry an object-shaped "sub"
+    # ({"id": .., "type": "vendor"}). PyJWT 2.10+ rejects that by default, so
+    # every RBAC-checked request made with an owner login answered 401 (the
+    # Transactions page then showed ₹0). Signature and expiry are still checked.
+    app.config.setdefault("JWT_VERIFY_SUB", False)
     jwt.init_app(app)
 
     # ✅ CORS - allow dashboard origins across all response paths
@@ -116,7 +122,8 @@ def create_app():
             "Cache-Control",
             app.config.get("API_DEFAULT_CACHE_CONTROL", "no-store"),
         )
-        return _apply_cors_headers(response)
+        response = _apply_cors_headers(response)
+        return gzip_large_json(response, int(app.config.get("API_GZIP_MIN_BYTES", 4096)))
 
     @app.before_request
     def handle_rbac_guard():

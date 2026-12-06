@@ -8,6 +8,7 @@ import re
 import time
 import threading
 import hashlib
+import json
 import os
 import requests
 from .models.transaction import Transaction
@@ -381,7 +382,9 @@ def _transaction_local_stamp(txn):
     moment = datetime.combine(txn.booking_date, txn.booking_time or datetime.min.time())
     if str(txn.source_channel or "") == "excel_import":
         return moment
-    return moment.replace(tzinfo=dt_timezone.utc).astimezone(IST).replace(tzinfo=None)
+    # India has kept a fixed UTC+05:30 with no daylight saving since 1945;
+    # plain addition is the same answer as a zone lookup and far cheaper per row.
+    return moment + timedelta(hours=5, minutes=30)
 
 
 # Desk money held in the cafe wallet ledger (top-ups, extra-time and food
@@ -461,6 +464,109 @@ def _attach_shift_names(vendor_id, from_date, to_date, report):
         row["shiftId"], row["shiftStaff"] = (match[0], match[1]) if match else (None, None)
 
 
+# The longest range one report request may cover. A wider range is refused
+# with a clear message instead of tying up the worker.
+TRANSACTION_REPORT_MAX_DAYS = 400
+
+_TRANSACTION_REPORT_COLUMNS = (
+    Transaction.id, Transaction.booking_id, Transaction.user_id, Transaction.user_name,
+    Transaction.booking_date, Transaction.booking_time, Transaction.booked_date,
+    Transaction.amount, Transaction.original_amount, Transaction.discounted_amount,
+    Transaction.mode_of_payment, Transaction.payment_use_case, Transaction.booking_type,
+    Transaction.settlement_status, Transaction.source_channel,
+    Transaction.initiated_by_staff_id, Transaction.initiated_by_staff_name,
+    Transaction.initiated_by_staff_role,
+    Transaction.base_amount, Transaction.meals_amount, Transaction.controller_amount,
+    Transaction.waive_off_amount, Transaction.app_fee_amount,
+    Transaction.taxable_amount, Transaction.gst_rate, Transaction.cgst_amount,
+    Transaction.sgst_amount, Transaction.igst_amount, Transaction.total_with_tax,
+    Transaction.created_at,
+)
+
+
+def _transaction_report_row(txn, user_name):
+    """One report row. txn is a plain column row, not an ORM object."""
+    local_stamp = _transaction_local_stamp(txn)
+    base_amount = float(txn.base_amount or 0)
+    meals_amount = float(txn.meals_amount or 0)
+    controller_amount = float(txn.controller_amount or 0)
+    waive_off_amount = float(txn.waive_off_amount or 0)
+    gst_rate = float(txn.gst_rate or 0)
+    amount = float(txn.amount or 0)
+
+    taxable_amount = float(txn.taxable_amount or 0)
+    if taxable_amount <= 0:
+        derived_taxable = base_amount + meals_amount + controller_amount - waive_off_amount
+        taxable_amount = round(derived_taxable if derived_taxable > 0 else amount, 2)
+
+    cgst_amount = float(txn.cgst_amount or 0)
+    sgst_amount = float(txn.sgst_amount or 0)
+    igst_amount = float(txn.igst_amount or 0)
+    total_tax_amount = cgst_amount + sgst_amount + igst_amount
+
+    if total_tax_amount <= 0 and gst_rate > 0 and taxable_amount > 0:
+        estimated_tax = round((taxable_amount * gst_rate) / 100.0, 2)
+        if igst_amount > 0:
+            igst_amount = estimated_tax
+        else:
+            cgst_amount = round(estimated_tax / 2.0, 2)
+            sgst_amount = round(estimated_tax - cgst_amount, 2)
+        total_tax_amount = cgst_amount + sgst_amount + igst_amount
+
+    total_with_tax = float(txn.total_with_tax or 0)
+    if total_with_tax <= 0:
+        total_with_tax = round(taxable_amount + total_tax_amount, 2)
+        if total_with_tax <= 0:
+            total_with_tax = amount
+    app_fee_amount = float(txn.app_fee_amount or 0)
+
+    if local_stamp is not None:
+        stamp_date = local_stamp.date().isoformat()
+        stamp_time = local_stamp.strftime("%I:%M %p")
+        sort_stamp = local_stamp.time().isoformat(timespec="seconds")
+    else:
+        stamp_date = stamp_time = None
+        sort_stamp = ""
+
+    return {
+        "id": txn.id,
+        "bookingId": txn.booking_id,
+        "slotDate": stamp_date,
+        "playDate": txn.booked_date.isoformat() if txn.booked_date else None,
+        "slotTime": stamp_time,
+        "_sortStamp": sort_stamp,
+        "userName": user_name or txn.user_name,
+        "amount": txn.amount,
+        "originalAmount": txn.original_amount,
+        "discountedAmount": txn.discounted_amount,
+        "modeOfPayment": txn.mode_of_payment,
+        "paymentUseCase": txn.payment_use_case,
+        "bookingType": txn.booking_type,
+        "settlementStatus": txn.settlement_status,
+        "userId": txn.user_id,
+        "bookedOn": stamp_date,
+        "sourceChannel": txn.source_channel,
+        "staffId": txn.initiated_by_staff_id,
+        "staffName": txn.initiated_by_staff_name,
+        "staffRole": txn.initiated_by_staff_role,
+        "baseAmount": base_amount,
+        "mealsAmount": meals_amount,
+        "controllerAmount": controller_amount,
+        "waiveOffAmount": waive_off_amount,
+        "appFeeAmount": app_fee_amount,
+        "netAmount": round(amount - app_fee_amount, 2),
+        "taxableAmount": taxable_amount,
+        "gstRate": gst_rate,
+        "cgstAmount": cgst_amount,
+        "sgstAmount": sgst_amount,
+        "igstAmount": igst_amount,
+        "totalWithTax": total_with_tax,
+        **_settlement_fields(txn.amount, app_fee_amount, txn.payment_use_case,
+                             txn.mode_of_payment, txn.settlement_status, txn.source_channel),
+        "_recordedAt": txn.created_at,
+    }
+
+
 @dashboard_service.route('/transactionReport/<int:vendor_id>/<string:to_date>/<string:from_date>', methods=['GET'])
 def get_transaction_report(to_date, from_date, vendor_id):
     try:
@@ -469,11 +575,20 @@ def get_transaction_report(to_date, from_date, vendor_id):
             from_date = datetime.utcnow().date()
         else:
             from_date = datetime.strptime(from_date, "%Y%m%d").date()
+    except ValueError:
+        return jsonify({"error": "Dates must be YYYYMMDD"}), 400
+    if from_date > to_date:
+        from_date, to_date = to_date, from_date
+    if (to_date - from_date).days > TRANSACTION_REPORT_MAX_DAYS:
+        return jsonify({"error": f"Choose a range of at most {TRANSACTION_REPORT_MAX_DAYS} days"}), 400
 
+    try:
         # Rows are stamped in UTC; the cafe reads its day in IST. Fetch one
         # extra UTC day so 00:00-05:30 IST payments land on the right date.
+        # Plain column rows: building ORM objects was most of the request time.
         rows = (
-            db.session.query(Transaction, User.name.label("user_name"), Booking.access_code_id, Booking.game_id)
+            db.session.query(*_TRANSACTION_REPORT_COLUMNS, User.name.label("joined_user_name"),
+                             Booking.access_code_id, Booking.game_id)
             .select_from(Transaction)
             .outerjoin(Booking, Booking.id == Transaction.booking_id)
             .outerjoin(User, User.id == Transaction.user_id)
@@ -490,80 +605,11 @@ def get_transaction_report(to_date, from_date, vendor_id):
         )
 
         result = []
-        for txn, user_name, checkout_id, game_id in rows:
-            local_stamp = _transaction_local_stamp(txn)
-            if local_stamp is not None and not (from_date <= local_stamp.date() <= to_date):
+        for txn in rows:
+            row = _transaction_report_row(txn, txn.joined_user_name)
+            if row["slotDate"] is not None and not (from_date.isoformat() <= row["slotDate"] <= to_date.isoformat()):
                 continue
-            base_amount = float(txn.base_amount or 0)
-            meals_amount = float(txn.meals_amount or 0)
-            controller_amount = float(txn.controller_amount or 0)
-            waive_off_amount = float(txn.waive_off_amount or 0)
-            gst_rate = float(txn.gst_rate or 0)
-
-            taxable_amount = float(txn.taxable_amount or 0)
-            if taxable_amount <= 0:
-                derived_taxable = base_amount + meals_amount + controller_amount - waive_off_amount
-                taxable_amount = round(derived_taxable if derived_taxable > 0 else float(txn.amount or 0), 2)
-
-            cgst_amount = float(txn.cgst_amount or 0)
-            sgst_amount = float(txn.sgst_amount or 0)
-            igst_amount = float(txn.igst_amount or 0)
-            total_tax_amount = cgst_amount + sgst_amount + igst_amount
-
-            if total_tax_amount <= 0 and gst_rate > 0 and taxable_amount > 0:
-                estimated_tax = round((taxable_amount * gst_rate) / 100.0, 2)
-                if igst_amount > 0:
-                    igst_amount = estimated_tax
-                else:
-                    cgst_amount = round(estimated_tax / 2.0, 2)
-                    sgst_amount = round(estimated_tax - cgst_amount, 2)
-                total_tax_amount = cgst_amount + sgst_amount + igst_amount
-
-            total_with_tax = float(txn.total_with_tax or 0)
-            if total_with_tax <= 0:
-                total_with_tax = round(taxable_amount + total_tax_amount, 2)
-                if total_with_tax <= 0:
-                    total_with_tax = float(txn.amount or 0)
-            app_fee_amount = float(getattr(txn, "app_fee_amount", 0) or 0)
-            net_amount = round(float(txn.amount or 0) - app_fee_amount, 2)
-
-            result.append(({
-                "id": txn.id,
-                "bookingId": txn.booking_id,
-                "slotDate": local_stamp.strftime("%Y-%m-%d") if local_stamp else None,
-                "playDate": txn.booked_date.strftime("%Y-%m-%d") if txn.booked_date else None,
-                "slotTime": local_stamp.strftime("%I:%M %p") if local_stamp else None,
-                "_sortStamp": local_stamp.strftime("%H:%M:%S") if local_stamp else "",
-                "userName": user_name or txn.user_name,
-                "amount": txn.amount,
-                "originalAmount": txn.original_amount,
-                "discountedAmount": txn.discounted_amount,
-                "modeOfPayment": txn.mode_of_payment,
-                "paymentUseCase": txn.payment_use_case,
-                "bookingType": txn.booking_type,
-                "settlementStatus": txn.settlement_status,
-                "userId": txn.user_id,
-                "bookedOn": local_stamp.strftime("%Y-%m-%d") if local_stamp else None,
-                "sourceChannel": txn.source_channel,
-                "staffId": txn.initiated_by_staff_id,
-                "staffName": txn.initiated_by_staff_name,
-                "staffRole": txn.initiated_by_staff_role,
-                "baseAmount": base_amount,
-                "mealsAmount": meals_amount,
-                "controllerAmount": controller_amount,
-                "waiveOffAmount": waive_off_amount,
-                "appFeeAmount": app_fee_amount,
-                "netAmount": net_amount,
-                "taxableAmount": taxable_amount,
-                "gstRate": gst_rate,
-                "cgstAmount": cgst_amount,
-                "sgstAmount": sgst_amount,
-                "igstAmount": igst_amount,
-                "totalWithTax": total_with_tax,
-                **_settlement_fields(txn.amount, app_fee_amount, txn.payment_use_case,
-                                     txn.mode_of_payment, txn.settlement_status, txn.source_channel),
-                "_recordedAt": txn.created_at,
-            }, checkout_id, game_id))
+            result.append((row, txn.access_code_id, txn.game_id))
 
         report = _group_checkout_transactions(result) + _cafe_wallet_report_rows(vendor_id, from_date, to_date)
         _attach_shift_names(vendor_id, from_date, to_date, report)
@@ -572,9 +618,18 @@ def get_transaction_report(to_date, from_date, vendor_id):
             row.pop("_sortStamp", None)
             row.pop("_recordedAt", None)
             row.pop("_shiftId", None)
-        return jsonify(report), 200
     except Exception as e:
+        db.session.rollback()
+        current_app.logger.exception("transaction_report_failed vendor_id=%s", vendor_id)
         return jsonify({"error": str(e)}), 500
+
+    # Same array as before. The ETag lets the page's minute poll get a tiny 304
+    # when nothing changed; the browser still revalidates every time.
+    response = current_app.response_class(
+        json.dumps(report, separators=(",", ":"), default=str), mimetype="application/json")
+    response.set_etag(hashlib.sha1(response.get_data()).hexdigest(), weak=True)
+    response.headers["Cache-Control"] = "private, no-cache"
+    return response.make_conditional(request)
 
 
 @dashboard_service.route('/vendor/<int:vendor_id>/tax-profile', methods=['GET', 'PUT'])
@@ -5638,14 +5693,40 @@ def get_vendor_settlement_summary(vendor_id: int):
             Transaction.amount, Transaction.app_fee_amount, Transaction.payment_use_case,
             Transaction.mode_of_payment, Transaction.settlement_status,
         )
+        # Everything stamped two or more UTC days before the range is before it
+        # in IST too, so the opening balance is summed in the database by
+        # payment kind instead of reading the cafe's whole history row by row.
+        # What Hash owes is linear in amount and app fee for a given kind.
+        window_start = from_date - timedelta(days=1)
+        opening_groups = (
+            db.session.query(
+                Transaction.payment_use_case, Transaction.mode_of_payment,
+                Transaction.settlement_status, Transaction.source_channel,
+                func.coalesce(func.sum(Transaction.amount), 0),
+                func.coalesce(func.sum(Transaction.app_fee_amount), 0),
+            )
+            .filter(Transaction.vendor_id == vendor_id, Transaction.booking_date < window_start)
+            .group_by(
+                Transaction.payment_use_case, Transaction.mode_of_payment,
+                Transaction.settlement_status, Transaction.source_channel,
+            )
+            .all()
+        )
+        opening_balance = 0.0
+        for use_case, mode, status, source, amount_sum, fee_sum in opening_groups:
+            opening_balance += sm.settle_row(amount_sum, fee_sum, use_case, mode, status, source)["hashOwesCafe"]
+
         tx_rows = (
             db.session.query(*columns)
-            .filter(Transaction.vendor_id == vendor_id, Transaction.booking_date <= to_date)
+            .filter(
+                Transaction.vendor_id == vendor_id,
+                Transaction.booking_date >= window_start,
+                Transaction.booking_date <= to_date,
+            )
             .all()
         )
 
         days: Dict[str, Dict[str, Any]] = {}
-        opening_balance = 0.0
         for tx in tx_rows:
             stamp = _transaction_local_stamp(tx)
             if stamp is None or stamp.date() > to_date:
