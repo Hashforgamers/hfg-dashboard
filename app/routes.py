@@ -1316,6 +1316,37 @@ def delete_console(vendor_id, console_id):
         current_app.logger.error(f"Error: {str(e)}")
         return jsonify({"error": str(e)}), 500
 
+@dashboard_service.route('/vendor/<int:vendor_id>/console-screen-sizes', methods=['PUT'])
+def update_console_screen_sizes(vendor_id):
+    """Set TV sizes for several consoles at once; other hardware fields are untouched."""
+    from app.services.console_screen_sizes import parse_screen_sizes
+    try:
+        sizes = parse_screen_sizes(request.get_json(silent=True))
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
+    try:
+        consoles = (
+            Console.query
+            .options(joinedload(Console.hardware_specifications))
+            .filter(Console.vendor_id == vendor_id, Console.id.in_(list(sizes.keys())))
+            .all()
+        )
+        if len(consoles) != len(sizes):
+            return jsonify(success=False, error="One or more consoles are not at this cafe."), 404
+        for console in consoles:
+            spec = console.hardware_specifications
+            if spec is None:
+                spec = HardwareSpecification(console_id=console.id)
+                db.session.add(spec)
+            spec.screen_size_inches = sizes[console.id]
+        db.session.commit()
+        _invalidate_vendor_caches(vendor_id)
+        return jsonify(success=True, updated={str(cid): size for cid, size in sizes.items()}), 200
+    except Exception as error:
+        db.session.rollback()
+        current_app.logger.error("console screen sizes vendor=%s failed: %s", vendor_id, error)
+        return jsonify(success=False, error="Could not save TV sizes."), 500
+
 @dashboard_service.route('/console/update/vendor/<int:vendor_id>', methods=['PUT'])
 def update_console(vendor_id):
     started_at = time.perf_counter()
