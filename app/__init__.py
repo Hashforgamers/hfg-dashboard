@@ -197,6 +197,8 @@ def create_app():
     app.register_blueprint(bp_console_tv)
     from app.controllers.session_extensions_controller import bp_extensions
     app.register_blueprint(bp_extensions)
+    from app.controllers.delay_strikes_controller import bp_delay_strikes
+    app.register_blueprint(bp_delay_strikes)
     from app.services.session_realtime import register_gamer_realtime
     register_gamer_realtime(app,socketio)
     from app.services.session_extensions import start_worker as start_extension_worker

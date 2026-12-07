@@ -312,6 +312,7 @@ def test_migration_creates_complete_schema_from_scratch(env):
             conn.cursor().execute((Path(__file__).parents[1]/'sql/20261007_kiosk_extensions.sql').read_text())
             conn.cursor().execute((Path(__file__).parents[1]/'sql/20261013_pc_command_ack.sql').read_text());conn.commit()
             conn.cursor().execute((Path(__file__).parents[1]/'sql/20261122_kiosk_auto_extend.sql').read_text());conn.commit()
+            conn.cursor().execute((Path(__file__).parents[1]/'sql/20261207_session_end_staff_decision.sql').read_text());conn.commit()
         finally:conn.close()
         columns={c['name'] for c in inspect(e.db.engine).get_columns('kiosk_runtime_sessions')}
         assert {'event_sequence','console_claim','revision','credit_mode'}<=columns

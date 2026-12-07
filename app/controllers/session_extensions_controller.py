@@ -175,6 +175,10 @@ def update_policy(vendor_id):
     if limit is not None: integer(limit,0)
     auto=data.get('kiosk_auto_extend')
     if auto is not None and type(auto) is not bool: raise CafeError('kiosk_auto_extend must be boolean')
+    hold=data.get('end_hold_enabled');hold_minutes=data.get('end_hold_minutes')
+    if hold is not None and type(hold) is not bool: raise CafeError('end_hold_enabled must be boolean')
+    if hold_minutes is not None and (type(hold_minutes) is not int or not 2<=hold_minutes<=30):
+        raise CafeError('end_hold_minutes must be a whole number from 2 to 30')
     from app.services.cafe_wallet_service import wallet, audit
     from app.models.vendor import Vendor
     Vendor.query.filter_by(id=vendor_id).with_for_update().one()
@@ -183,6 +187,11 @@ def update_policy(vendor_id):
     row.credit_mode=mode;row.credit_limit=limit;row.updated_at=service.datetime.utcnow()
     if auto is not None: row.kiosk_auto_extend=auto
     elif row.kiosk_auto_extend is None: row.kiosk_auto_extend=False
+    # Additive: older clients omit these and keep the stored values.
+    if hold is not None: row.end_hold_enabled=hold
+    elif row.end_hold_enabled is None: row.end_hold_enabled=False
+    if hold_minutes is not None: row.end_hold_minutes=hold_minutes
+    elif row.end_hold_minutes is None: row.end_hold_minutes=10
     audit(vendor_id,actor,'extension.policy_changed',data);db.session.commit()
     return jsonify(service.settings(vendor_id))
 
@@ -239,3 +248,45 @@ def staff_snapshot(vendor_id,runtime_id):
             result=service.snapshot(row);result['offline_overtime']=offline;db.session.commit();service.dispatch()
             return jsonify(result)
     return answer(row)
+
+
+# ---- Staff decide when a PC booking session ends (app/services/session_end_decision.py)
+
+def decision_row(vendor_id,runtime_id):
+    check_ready();actor=staff_actor(vendor_id,'booking.manage');data=body()
+    row=service.lock_row(runtime_id,vendor_id=vendor_id)
+    return actor,data,row
+
+@bp_extensions.post('/api/cafe/<int:vendor_id>/extensions/<runtime_id>/staff-extend')
+@jwt_required()
+def staff_extend(vendor_id,runtime_id):
+    from app.services import session_end_decision as decisions
+    actor,data,row=decision_row(vendor_id,runtime_id)
+    decisions.staff_extend(row,data,actor)
+    return answer(row)
+
+@bp_extensions.post('/api/cafe/<int:vendor_id>/extensions/<runtime_id>/staff-end')
+@jwt_required()
+def staff_end_decision(vendor_id,runtime_id):
+    from app.services import session_end_decision as decisions
+    actor,data,row=decision_row(vendor_id,runtime_id)
+    decisions.staff_end(row,data,actor)
+    return answer(row)
+
+@bp_extensions.post('/api/cafe/<int:vendor_id>/extensions/<runtime_id>/delay-next')
+@jwt_required()
+def delay_next_booking(vendor_id,runtime_id):
+    from app.services import session_end_decision as decisions
+    actor,data,row=decision_row(vendor_id,runtime_id)
+    info=decisions.delay_next(row,data,actor)
+    result=service.snapshot(row);db.session.commit();service.dispatch()
+    decisions.after_delay(info)
+    delayed={k:info.get(k) for k in ('booking_id','minutes','old_start_at','new_start_at','new_end_at','strike_id')}
+    return jsonify(dict(result,delayed_booking=None if info.get('replay') else delayed,strikes=info['strikes']))
+
+@bp_extensions.get('/api/cafe/<int:vendor_id>/strikes')
+@jwt_required()
+def cafe_strikes(vendor_id):
+    from app.services import session_end_decision as decisions
+    check_ready();staff_actor(vendor_id,'dashboard.view')
+    return jsonify(decisions.strike_status(vendor_id))
