@@ -10,6 +10,11 @@ class SessionExtensionPolicy(db.Model):
     # Owner opt-in: a kiosk may extend a Self QR session past the wallet and
     # bill the rest as owed. Recorded as cafe policy, never as player consent.
     kiosk_auto_extend = db.Column(db.Boolean, nullable=False, default=False)
+    # Owner opt-in: when a PC booking's paid time runs out and the gamer did not
+    # press Continue, alert staff and hold the PC open (billed at the desk, per
+    # second actually played) until staff choose Extend or End.
+    end_hold_enabled = db.Column(db.Boolean, nullable=False, default=False)
+    end_hold_minutes = db.Column(db.Integer, nullable=False, default=10)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 class RuntimeSession(db.Model):
@@ -43,6 +48,8 @@ class RuntimeSession(db.Model):
     status = db.Column(db.String(32), nullable=False, default='active')
     reason = db.Column(db.String(80))
     notice_boundary = db.Column(db.DateTime)
+    # Staff end decision (app/services/session_end_decision.py); null = none.
+    end_decision = db.Column(db.JSON)
     __table_args__ = (db.UniqueConstraint('source_kind','source_id','console_id'),)
 
 class ExtensionSegment(db.Model):
@@ -145,3 +152,38 @@ class BaseSlotRelease(db.Model):
     runtime_id = db.Column(db.String(36), db.ForeignKey('kiosk_runtime_sessions.id'), nullable=False)
     units = db.Column(db.Integer, nullable=False)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class DelayStrikePolicy(db.Model):
+    """Hash super admin rules for pushing a booked gamer back. vendor_id 0 is the
+    global row; a cafe row overrides only the fields it sets (null = inherit)."""
+    __tablename__ = 'cafe_delay_strike_policies'
+    vendor_id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    max_strikes = db.Column(db.Integer)
+    window_days = db.Column(db.Integer)
+    max_delay_minutes = db.Column(db.Integer)
+    max_delays_per_booking = db.Column(db.Integer)
+    action_at_limit = db.Column(db.String(32))
+    warn_at = db.Column(db.Integer)
+    note = db.Column(db.String(500))
+    updated_by = db.Column(db.String(120))
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class DelayStrike(db.Model):
+    """One push of the next booked gamer by a cafe. Forgiven strikes stay for audit."""
+    __tablename__ = 'cafe_delay_strikes'
+    id = db.Column(db.String(36), primary_key=True)
+    vendor_id = db.Column(db.Integer, nullable=False, index=True)
+    runtime_id = db.Column(db.String(36))
+    delayed_booking_id = db.Column(db.Integer, nullable=False, index=True)
+    console_id = db.Column(db.Integer)
+    minutes = db.Column(db.Integer, nullable=False)
+    old_start_at = db.Column(db.DateTime)
+    new_start_at = db.Column(db.DateTime)
+    actor = db.Column(db.String(160), nullable=False)
+    reason = db.Column(db.String(500))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    forgiven_at = db.Column(db.DateTime)
+    forgiven_by = db.Column(db.String(160))
+    forgive_reason = db.Column(db.String(500))

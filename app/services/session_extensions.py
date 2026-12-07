@@ -32,7 +32,26 @@ def settings(vendor_id):
     row=db.session.get(SessionExtensionPolicy,vendor_id)
     return {'self_qr_credit_mode':row.credit_mode if row else 'automatic',
             'credit_limit_paise':row.credit_limit if row else None,
-            'kiosk_auto_extend':bool(row and row.kiosk_auto_extend),'reminder_seconds':300}
+            'kiosk_auto_extend':bool(row and row.kiosk_auto_extend),'reminder_seconds':300,
+            'end_hold_enabled':bool(row and getattr(row,'end_hold_enabled',False)),
+            'end_hold_minutes':int(getattr(row,'end_hold_minutes',None) or 10) if row else 10}
+
+def _decisions():
+    """Staff end-decision engine; None where it is not deployed (older test harnesses)."""
+    try:
+        from app.services import session_end_decision
+        return session_end_decision
+    except ImportError:
+        return None
+
+END_DECISION_FIELDS=('status','alerted_at','hold_until','ends_at','extended_minutes','next_booking_at','message','can_hold')
+
+def end_decision_payload(row):
+    """Additive snapshot field: what staff decided (or still must decide) about the end of play."""
+    stored=getattr(row,'end_decision',None) or {}
+    result={name:stored.get(name) for name in END_DECISION_FIELDS}
+    result['status']=result['status'] or 'none'
+    return result
 
 def credit_authorized(row,config=None):
     """Unfunded Self QR time may become credit only on the player's own
@@ -83,13 +102,16 @@ def snapshot(row):
           'player_consent_credit_paise':sum(p.credit_due for p in parts if p.credit_basis==PLAYER_CONSENT),
           'net_cafe_balance_paise':(w.balance if w else 0)-debt(row.vendor_id,row.user_id),
           'as_of':stamp(row.billed_at),'is_final':row.ended_at is not None and row.reason!='billing_unavailable',
-          'requires_reconciliation':row.reason=='billing_unavailable'}}
+          'requires_reconciliation':row.reason=='billing_unavailable'},
+        'end_decision':end_decision_payload(row)}
 
-def changed(row, state_changed=True, availability_changed=False):
+def changed(row, state_changed=True, availability_changed=False, decision_event=False):
     if state_changed: row.revision+=1
     row.event_sequence=(row.event_sequence or 0)+1
     db.session.flush()
-    db.session.add(SessionOutbox(id=uid(),runtime_id=row.id,revision=row.revision,snapshot=dict(snapshot(row),availability_changed=availability_changed)))
+    extra={'availability_changed':availability_changed}
+    if decision_event: extra['end_decision_event']=True
+    db.session.add(SessionOutbox(id=uid(),runtime_id=row.id,revision=row.revision,snapshot=dict(snapshot(row),**extra)))
 
 def runtime_wallet(row):
     # Desk/app guests need an invoice, not a cafe wallet or app login.
@@ -256,6 +278,8 @@ def grant(row,q,owner=False):
         ledger(w,'extension_reserve',0,{'id':'runtime','name':'Session runtime'},'reserve-ext:'+part.id,
             fingerprint([part.id,fund]),session_id=row.source_id,reason='Reserved wallet funding for continuation')
     row.reserved_until=q.ends_at;row.status='active';row.reason=None;row.stop_at=None;q.status='granted'
+    decisions=_decisions()
+    if decisions: decisions.clear(row,'The gamer added time on the PC.')
     notice(row,'extension_granted',price_paise=q.amount,credit_authorized_paise=credit)
     if credit and row.source_kind=='self_qr': notice(row,'credit_authorized',amount_paise=credit,credit_basis=basis)
     changed(row,availability_changed=True);return True
@@ -598,6 +622,11 @@ def tick():
                 statuses=db.session.execute(text('SELECT status FROM bookings WHERE id IN :ids').bindparams(__import__('sqlalchemy').bindparam('ids',expanding=True)),{'ids':row.booking_ids}).scalars().all()
                 if not statuses or all(s in ('cancelled','canceled','completed') for s in statuses):
                     finish(row,now);db.session.commit();continue
+            decisions=_decisions()
+            if decisions and decisions.step(row,now):
+                # Staff end decision owns this boundary (alert, hold, hold expiry).
+                if row.event_sequence==previous_sequence and sum(p.charged for p in segments(row))!=previous_charge: changed(row,state_changed=False)
+                db.session.commit();continue
             if row.stop_at and now>=row.stop_at: finish(row,row.stop_at)
             elif now>=row.reserved_until:
                 if row.status!='overtime_pending':
@@ -678,6 +707,9 @@ def dispatch():
                 socketio.emit('slots.updated',{'vendor_id':row.vendor_id,'event_id':event.id,'server_time':payload['server_time']},room=f'public-cafe:{row.vendor_id}',namespace='/cafe-availability')
                 socketio.emit('booking_slots_updated',{'vendor_id':row.vendor_id,'console_id':row.console_id},room=f'vendor_{row.vendor_id}')
                 socketio.emit('console_availability',{'vendor_id':row.vendor_id,'console_id':row.console_id,'is_available':row.ended_at is not None},room=f'vendor_{row.vendor_id}')
+            if event.snapshot.get('end_decision_event'):
+                decisions=_decisions()
+                if decisions: decisions.emit_staff_event(socketio,row,event.snapshot)
             tv_emits=_console_tv_events(row,event)
             event.published_at=datetime.utcnow();db.session.commit()
             if tv_emits:_console_tv_publish(tv_emits)
@@ -721,6 +753,8 @@ def stop(row,body):
     if mode not in ('now','at_authorized_end'): raise CafeError('Choose now or at_authorized_end')
     if mode=='at_authorized_end' and not row.ended_at and body.get('revision')!=row.revision: raise CafeError('Stale session revision',409)
     db.session.add(RuntimeMutation(runtime_id=row.id,idempotency_key=idem,fingerprint=fp))
+    decisions=_decisions()
+    if decisions and not row.ended_at: decisions.clear(row,'The session was stopped.')
     if mode=='now': finish(row,count_offline=bool(body.get('count_offline_play')))
     elif not row.ended_at:
         row.rolling=False;row.stop_at=row.reserved_until
