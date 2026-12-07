@@ -130,6 +130,7 @@ def env(monkeypatch):
     load('app.services.kiosk_runtime','app/services/kiosk_runtime.py')
     load('app.services.session_realtime','app/services/session_realtime.py')
     extensions=load('app.services.session_extensions','app/services/session_extensions.py')
+    load('app.services.gamer_push','app/services/gamer_push.py')
     load('app.services.session_end_decision','app/services/session_end_decision.py')
     load('app.services.session_state','app/services/session_state.py')
     extensions_api=load('app.controllers.session_extensions_controller','app/controllers/session_extensions_controller.py')

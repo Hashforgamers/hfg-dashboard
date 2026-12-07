@@ -22,6 +22,8 @@ python-dateutil
 pytz
 setuptools==57.5.0
 razorpay==1.4.2
+# Gamer-app push notifications (FCM), same as hfg-user-onboard.
+firebase-admin
 
 # Cross-worker delivery of private kiosk/dashboard session events.
 redis>=5,<6

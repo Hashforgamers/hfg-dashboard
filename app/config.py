@@ -64,3 +64,5 @@ class Config:
     API_ENABLE_TIMING_HEADERS = os.getenv("API_ENABLE_TIMING_HEADERS", "true").lower() in ("true", "1", "t", "yes", "y")
     API_SLOW_REQUEST_MS = int(os.getenv("API_SLOW_REQUEST_MS", "120") or 120)
     API_DEFAULT_CACHE_CONTROL = os.getenv("API_DEFAULT_CACHE_CONTROL", "no-store")
+    # Gamer-app push (same service account as hfg-user-onboard): file path or the JSON itself.
+    FIREBASE_KEY = os.getenv("FIREBASE_KEY")

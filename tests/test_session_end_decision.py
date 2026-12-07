@@ -380,3 +380,76 @@ def test_migration_is_repeatable(env):
         finally:
             conn.close()
         assert e.db.session.get(models().DelayStrikePolicy, 0).max_strikes == 5
+
+
+def _push_tables(e):
+    e.db.session.execute(text("""CREATE TABLE IF NOT EXISTS notifications(id uuid PRIMARY KEY, user_id bigint NOT NULL,
+        type varchar(64) NOT NULL, reference_id varchar(64), title varchar(255) NOT NULL, message text NOT NULL,
+        is_read boolean NOT NULL, created_at timestamptz NOT NULL DEFAULT now())"""))
+    e.db.session.execute(text("""CREATE TABLE IF NOT EXISTS fcm_tokens(id serial PRIMARY KEY, user_id integer NOT NULL,
+        token varchar(512) UNIQUE NOT NULL, platform varchar(20), created_at timestamp)"""))
+    e.db.session.execute(text("INSERT INTO fcm_tokens(user_id,token) VALUES (2,'tok-a'),(2,'tok-b'),(1,'other-user')"))
+    e.db.session.commit()
+
+
+def _delayed_info(e, monkeypatch):
+    rid, boundary, local_end = booking_runtime(e, monkeypatch)
+    next_booking(e, local_end, 5)
+    tick(e, monkeypatch, rid, boundary - timedelta(minutes=4))
+    tick(e, monkeypatch, rid, boundary - timedelta(seconds=80))
+    clock(monkeypatch, boundary - timedelta(seconds=60))
+    info = _delay(e, rid, 10, 'delay-push-10'); e.db.session.commit()
+    return info
+
+
+def test_delay_sends_app_push_and_notification_row(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        _push_tables(e)
+        info = _delayed_info(e, monkeypatch)
+        gp = sys.modules['app.services.gamer_push']
+        sent = []
+        monkeypatch.setattr(gp, '_send_all', lambda key, tokens, title, body, data, logger: sent.append((key, tokens, title, body, data)))
+        class SyncThread:
+            def __init__(self, target, args, **kw): self.target, self.args = target, args
+            def start(self): self.target(*self.args)
+        monkeypatch.setattr(gp.threading, 'Thread', SyncThread)
+        e.app.config['FIREBASE_KEY'] = '/secrets/firebase.json'
+        ed().after_delay(info)
+        start, end = info['local_start'], info['local_end']
+        original = (start - timedelta(minutes=10)).strftime('%I:%M %p').lstrip('0')
+        new = start.strftime('%I:%M %p').lstrip('0')
+        assert len(sent) == 1
+        key, tokens, title, body, data = sent[0]
+        assert key == '/secrets/firebase.json' and sorted(tokens) == ['tok-a', 'tok-b']
+        assert title == 'Your booking time moved'
+        assert body.startswith(f'Your {original} slot at ') and body.endswith(f' now starts at {new}. You keep your full 30 minutes.')
+        assert data == {'type': 'booking_delayed', 'booking_id': '1000', 'vendor_id': '1', 'minutes': '10',
+                        'start_at': info['new_start_at'], 'end_at': info['new_end_at'],
+                        'original_start_at': info['old_start_at'], 'cafe_name': data['cafe_name'], 'route': 'bookings'}
+        assert data['cafe_name'] and data['cafe_name'] in body
+        row = e.db.session.execute(text('SELECT user_id,type,reference_id,title,message,is_read FROM notifications')).mappings().one()
+        assert (row['user_id'], row['type'], row['reference_id'], row['is_read']) == (2, 'booking_delayed', '1000', False)
+        assert row['title'] == title and row['message'] == body
+
+
+def test_delay_push_failures_never_block(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        info = _delayed_info(e, monkeypatch)  # no notifications / fcm_tokens tables at all
+        gp = sys.modules['app.services.gamer_push']
+        e.app.config['FIREBASE_KEY'] = '/secrets/firebase.json'
+        ed().after_delay(info)  # tables missing: silently skipped
+        _push_tables(e)
+        def boom(*a, **k): raise RuntimeError('firebase down')
+        monkeypatch.setattr(gp, '_firebase', boom)
+        class SyncThread:
+            def __init__(self, target, args, **kw): self.target, self.args = target, args
+            def start(self): self.target(*self.args)
+        monkeypatch.setattr(gp.threading, 'Thread', SyncThread)
+        ed().after_delay(info)  # FCM setup raises inside the sender: logged, not raised
+        monkeypatch.setattr(gp, 'save_notification', boom)
+        ed().after_delay(info)  # even an unexpected error is swallowed by after_delay
+        assert models().DelayStrike.query.count() == 1
+        moved = e.db.session.execute(text('SELECT start_time FROM vendor_1_dashboard WHERE book_id=1000')).scalar()
+        assert moved == info['local_start'].time()
