@@ -12,10 +12,12 @@ from app.extension.extensions import db
 
 
 class KioskError(HTTPException):
-    def __init__(self, code, status=401):
+    def __init__(self, code, status=401, extra=None):
         super().__init__(description=code)
         self.code = status
         self.error_code = code
+        # Extra response keys (added next to status/code/message, never replacing them).
+        self.extra = extra or {}
 
 
 def positive_id(value):

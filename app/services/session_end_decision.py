@@ -707,11 +707,43 @@ def after_delay(info):
         _email_gamer(info, vendor_id)
     except Exception:
         current_app.logger.exception('Delay email to gamer failed booking=%s', info.get('booking_id'))
+    try:
+        _notify_gamer_app(info, vendor_id)
+    except Exception:
+        current_app.logger.exception('Delay push to gamer failed booking=%s', info.get('booking_id'))
     if info.get('warn_owner'):
         try:
             _email_owner(info, vendor_id)
         except Exception:
             current_app.logger.exception('Delay strike warning email failed vendor=%s', vendor_id)
+
+
+def _clock12(value):
+    return value.strftime('%I:%M %p').lstrip('0')
+
+
+def delay_push_content(info, cafe_name):
+    """Title, body and FCM data for the gamer app (HFG-frontend handles type booking_delayed)."""
+    start, end = info['local_start'], info['local_end']
+    original = start - timedelta(minutes=int(info['minutes']))
+    duration = int((end - start).total_seconds() // 60)
+    title = 'Your booking time moved'
+    body = (f"Your {_clock12(original)} slot at {cafe_name} now starts at {_clock12(start)}. "
+            f"You keep your full {duration} minutes.")
+    data = {'type': 'booking_delayed', 'booking_id': info['booking_id'], 'vendor_id': info['strikes']['vendor_id'],
+            'minutes': info['minutes'], 'start_at': info['new_start_at'], 'end_at': info['new_end_at'],
+            'original_start_at': info['old_start_at'], 'cafe_name': cafe_name, 'route': 'bookings'}
+    return title, body, data
+
+
+def _notify_gamer_app(info, vendor_id):
+    if not info.get('user_id'):
+        return
+    from app.models.vendor import Vendor
+    from app.services import gamer_push
+    title, body, data = delay_push_content(info, _cafe_name(db.session.get(Vendor, vendor_id)))
+    gamer_push.save_notification(info['user_id'], 'booking_delayed', info['booking_id'], title, body)
+    gamer_push.push(info['user_id'], title, body, data)
 
 
 def _cafe_name(vendor):

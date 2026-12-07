@@ -25,6 +25,29 @@ def utc_window(day, start, end):
     return begin, finish
 
 
+def early_check_in(booking_id, begin, now=None):
+    """Gamer-facing reason for a check-in before the booking starts.
+
+    Added as extra keys on the existing session_not_active 409 (code and message
+    stay as the kiosk knows them). ``begin`` is the dashboard window, which a
+    staff delay has already moved.
+    """
+    local = begin.astimezone(IST)
+    today = (now or datetime.now(timezone.utc)).astimezone(IST).date()
+    clock = local.strftime('%I:%M %p').lstrip('0') + ('' if local.date() == today else local.strftime(' on %d %b').replace(' 0', ' '))
+    delayed = False
+    try:
+        if db.session.execute(text("SELECT to_regclass('cafe_delay_strikes')")).scalar():
+            delayed = db.session.execute(text('SELECT 1 FROM cafe_delay_strikes WHERE delayed_booking_id=:bid LIMIT 1'),
+                                         {'bid': int(booking_id)}).first() is not None
+    except Exception:
+        delayed = False
+    error = (f'Your PC is free from {clock}. Please check in then.' if delayed
+             else f'Your booking starts at {clock}. Please check in then.')
+    return {'error': error, 'starts_at': begin.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'delayed': delayed}
+
+
 def assigned_consoles(row):
     details = row.get('squad_details') or {}
     ids = {int(cid) for cid in details.get('assigned_console_ids', []) if int(cid)>0}
@@ -322,6 +345,8 @@ def secure_start(fn=None, *, verify_only=False, phone=False):
                     raise KioskError('session_ended', 409)
             else:
                 begin, finish = utc_window(target['date'], target['start_time'], target['end_time'])
+                if datetime.now(timezone.utc) < begin:
+                    raise KioskError('session_not_active', 409, extra=early_check_in(target['id'], begin))
                 if not begin <= datetime.now(timezone.utc) < finish:
                     raise KioskError('session_not_active', 409)
             if verify_only:

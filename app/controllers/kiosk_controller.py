@@ -99,7 +99,10 @@ def install_kiosk_errors(app):
             'invalid_pc_qr':'This QR code is not a valid PC code. Scan the QR shown on the PC.',
             'pc_qr_expired':'This PC QR has expired or the PC was re-linked. Scan the fresh code on the PC.',
             'rate_limited':'Too many attempts. Please wait one minute.'}
-        response = jsonify({'status': 'error', 'code': exc.error_code,'message':messages.get(exc.error_code,exc.error_code.replace('_',' ').capitalize()),'request_id':reference})
+        body = {'status': 'error', 'code': exc.error_code,'message':messages.get(exc.error_code,exc.error_code.replace('_',' ').capitalize()),'request_id':reference}
+        for extra_key, extra_value in (getattr(exc, 'extra', None) or {}).items():
+            body.setdefault(extra_key, extra_value)
+        response = jsonify(body)
         response.status_code = exc.code
         if exc.code == 429:
             response.headers['Retry-After'] = '60'

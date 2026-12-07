@@ -120,7 +120,7 @@ class KioskTests(unittest.TestCase):
         @self.app.errorhandler(security['KioskError'])
         def error(exc):
             db.session.rollback()
-            return jsonify(status='error', code=exc.error_code), exc.code
+            return jsonify(status='error', code=exc.error_code, **getattr(exc, 'extra', {})), exc.code
         @self.app.route('/release/<gameid>/<console_id>/<vendor_id>', methods=['POST'])
         @security['transactional_device']
         def release(gameid, console_id, vendor_id):
@@ -197,6 +197,53 @@ class KioskTests(unittest.TestCase):
         self.assertIn('test-reference',output)
         self.assertNotIn('123456',output)
         self.assertNotIn('link-b',output)
+
+    def _upcoming_in(self, minutes):
+        start = datetime.now(runtime['IST']).replace(tzinfo=None, second=0, microsecond=0) + timedelta(minutes=minutes)
+        db.session.execute(text("UPDATE bookings SET status='confirmed' WHERE id=5"))
+        db.session.execute(text("UPDATE vendor_1_dashboard SET book_status='upcoming',console_id=NULL,"
+                                "date=:day,start_time=:s,end_time=:e WHERE book_id=5"),
+                           dict(day=start.date(), s=start.time(), e=(start + timedelta(minutes=60)).time()))
+        db.session.commit()
+        return start
+
+    def test_early_check_in_says_when_the_booking_starts(self):
+        start = self._upcoming_in(30)
+        result = self.post('/start', {'console_id': 10, 'access_code': '123456'})
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.json['code'], 'session_not_active')  # unchanged for the kiosk
+        clock = start.strftime('%I:%M %p').lstrip('0')
+        self.assertTrue(result.json['error'].startswith(f'Your booking starts at {clock}'))
+        self.assertTrue(result.json['error'].endswith('Please check in then.'))
+        self.assertFalse(result.json['delayed'])
+        self.assertTrue(result.json['starts_at'].endswith('Z'))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(db.session.execute(text('SELECT count(*) FROM kiosk_code_redemptions')).scalar(), 0)
+
+    def test_early_check_in_after_staff_delay_says_pc_is_free_from(self):
+        start = self._upcoming_in(40)
+        with db.engine.begin() as conn:
+            conn.execute(text("CREATE TABLE cafe_delay_strikes(id varchar(36) PRIMARY KEY, delayed_booking_id integer, minutes integer);"
+                              "INSERT INTO cafe_delay_strikes VALUES('s1', 5, 10)"))
+        result = self.post('/start', {'console_id': 10, 'access_code': '123456'})
+        self.assertEqual(result.status_code, 409)
+        self.assertTrue(result.json['delayed'])
+        self.assertTrue(result.json['error'].startswith('Your PC is free from ' + start.strftime('%I:%M %p').lstrip('0')))
+        self.assertTrue(result.json['error'].endswith('Please check in then.'))
+
+    def test_early_check_in_wording_and_other_day(self):
+        now = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)  # 2:30 PM IST
+        same = runtime['early_check_in'](5, datetime(2026, 12, 7, 9, 40, tzinfo=timezone.utc), now)
+        self.assertEqual(same, {'error': 'Your booking starts at 3:10 PM. Please check in then.',
+                                'starts_at': '2026-12-07T09:40:00Z', 'delayed': False})
+        later = runtime['early_check_in'](5, datetime(2026, 12, 9, 3, 30, tzinfo=timezone.utc), now)
+        self.assertEqual(later['error'], 'Your booking starts at 9:00 AM on 9 Dec. Please check in then.')
+
+    def test_late_check_in_has_no_start_hint(self):
+        self._upcoming_in(-90)
+        result = self.post('/start', {'console_id': 10, 'access_code': '123456'})
+        self.assertEqual(result.status_code, 409)
+        self.assertNotIn('error', result.json)
 
     def test_unaccepted_pay_at_cafe_cannot_verify_or_unlock(self):
         self.app.add_url_rule('/verify',view_func=runtime['secure_start'](lambda:None,verify_only=True),methods=['POST'])
