@@ -127,7 +127,8 @@ def validate_owner_pin():
     if not isinstance(pin,str) or not pin.isascii() or not pin.isdigit() or not 4<=len(pin)<=6:
         raise KioskError('invalid_pin_format',400)
     action=data.get('action')
-    if action not in ('force_exit','admin_settings'):raise KioskError('invalid_action',400)
+    # 'troubleshoot' (additive): opens the kiosk troubleshoot panel when PC Kiosk settings ask for the PIN.
+    if action not in ('force_exit','admin_settings','troubleshoot'):raise KioskError('invalid_action',400)
     row=db.session.execute(text('SELECT p.pin_code,v.owner_name FROM vendor_pins p JOIN vendors v ON v.id=p.vendor_id WHERE p.vendor_id=:vid'),{'vid':identity['vendor_id']}).mappings().first()
     valid=False
     if row:
