@@ -87,10 +87,10 @@ def current_session():
     row=RuntimeSession.query.filter_by(link_id=link.id,ended_at=None).order_by(RuntimeSession.started_at.desc()).first()
     if not row:
         return jsonify(session=None,capabilities=pc_capabilities(link.vendor_id),server_time=service.stamp(service.datetime.utcnow()),
-            **pc_settings_marker(link.vendor_id))
+            **pc_settings_marker(link.vendor_id,link))
     service.seen(row)
     result=service.snapshot(row);db.session.commit();service.dispatch()
-    return jsonify(session=result,capabilities=pc_capabilities(link.vendor_id),**pc_settings_marker(link.vendor_id))
+    return jsonify(session=result,capabilities=pc_capabilities(link.vendor_id),**pc_settings_marker(link.vendor_id,link))
 
 def pc_capabilities(vendor_id):
     # Additive, PC kiosks only: kiosk_settings_v1 means GET /api/kiosk/settings and
@@ -100,16 +100,31 @@ def pc_capabilities(vendor_id):
         from app.services import kiosk_pc_settings
         if kiosk_pc_settings.ready(): caps.append('kiosk_settings_v1')
     except ImportError: pass
+    try:
+        # pc_commands_v1: kiosk.command.requested, GET /api/kiosk/commands, inventory and screen uploads.
+        from app.services import pc_remote
+        if pc_remote.ready(): caps.append(pc_remote.CAPABILITY)
+    except ImportError: pass
     return caps
 
-def pc_settings_marker(vendor_id):
-    """kiosk_settings_version on every heartbeat, so a kiosk that missed the socket event re-reads settings."""
+def pc_settings_marker(vendor_id,link=None):
+    """kiosk_settings_version on every heartbeat, so a kiosk that missed the socket event re-reads settings.
+    Also pc_commands_pending (open remote actions to pull) and the PC's online mark for the dashboard."""
+    marker={}
     try:
         from app.services import kiosk_pc_settings
-        if not kiosk_pc_settings.ready(): return {}
-        return {'kiosk_settings_version':kiosk_pc_settings.current_version(vendor_id)}
+        if kiosk_pc_settings.ready(): marker['kiosk_settings_version']=kiosk_pc_settings.current_version(vendor_id)
     except Exception:
-        db.session.rollback();return {}
+        db.session.rollback()
+    if link is not None:
+        try:
+            from app.services import pc_remote
+            if pc_remote.ready():
+                pc_remote.touch(link)
+                marker['pc_commands_pending']=pc_remote.pending_count(link)
+        except Exception:
+            db.session.rollback()
+    return marker
 
 @bp_extensions.post('/api/kiosk/session/extension/quote')
 def extension_quote():

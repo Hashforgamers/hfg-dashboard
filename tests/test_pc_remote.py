@@ -1,0 +1,278 @@
+"""PC remote management: allow-listed actions, roles, session protection, audit trail,
+kiosk pull/status, inventory and the screen wall. Real PostgreSQL (CAFE_TEST_DATABASE_URL)."""
+import importlib.util
+from pathlib import Path
+import sys
+
+import pytest
+from sqlalchemy import text
+
+from test_cafe_wallet import env, auth, staff_token  # noqa: F401
+
+ROOT = Path(__file__).parents[1]
+PC1 = {'Authorization': 'Bearer agent-secret'}
+PC2 = {'Authorization': 'Bearer agent-other'}
+JPEG = b'\xff\xd8\xff\xe0' + b'0' * 2000
+
+
+@pytest.fixture(autouse=True)
+def postgres_only(env):
+    if not env.pg:
+        pytest.skip('needs CAFE_TEST_DATABASE_URL (PostgreSQL)')
+
+
+@pytest.fixture
+def api(env, monkeypatch):
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, ROOT / path)
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+        return module
+    service = load('app.services.pc_remote', 'app/services/pc_remote.py')
+    monkeypatch.setattr(sys.modules['app.services'], 'pc_remote', service, raising=False)
+    controller = load('app.controllers.pc_remote_controller', 'app/controllers/pc_remote_controller.py')
+    env.app.register_blueprint(controller.bp_pc_remote)
+    sent = []
+    from app.services import websocket_service
+    monkeypatch.setattr(websocket_service.socketio, 'emit', lambda event, data, **kw: sent.append((event, data, kw)))
+    with env.app.app_context():
+        raw = env.db.engine.raw_connection()
+        try:
+            for name in ('20261210_kiosk_pc_settings.sql', '20261212_pc_remote_management.sql'):
+                raw.cursor().execute((ROOT / 'sql' / name).read_text()); raw.commit()
+        finally:
+            raw.close()
+    env.sent = sent
+    env.service = service
+    return env
+
+
+def inventory(actions, games=None, mac='AA:BB:CC:DD:EE:01'):
+    return {'app_version': '1.4.0+40', 'capabilities': {'pc_commands': 1, 'actions': actions},
+            'games': games or [], 'disks': [{'drive': 'C:', 'free_bytes': 50 * 2**30, 'total_bytes': 500 * 2**30}],
+            'hardware': {'cpu': 'Ryzen 5 5600', 'gpu': 'RTX 3060', 'ram_gb': 16},
+            'network': {'lan_ip': '192.168.1.21', 'mac': mac}}
+
+
+ALL = ['send_report', 'show_message', 'restart_pc', 'update_game', 'install_game', 'cleanup_disk',
+       'screen_watch', 'screenshot', 'wake_pc', 'rescan_games', 'check_game_updates', 'copy_game_lan']
+
+
+def set_role(e, role):
+    e.db.session.execute(text('UPDATE vendor_staff SET role=:r WHERE id=1'), {'r': role}); e.db.session.commit()
+
+
+def test_before_the_migration_cafe_api_is_503_and_kiosk_reports_are_not_stored(env, monkeypatch):
+    e = env
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, ROOT / path)
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module); spec.loader.exec_module(module); return module
+    load('app.services.pc_remote', 'app/services/pc_remote.py')
+    e.app.register_blueprint(load('app.controllers.pc_remote_controller', 'app/controllers/pc_remote_controller.py').bp_pc_remote)
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        assert client.get('/api/cafe/1/pc-fleet', headers=owner).status_code == 503
+        got = client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        assert got.status_code == 200 and got.json['stored'] is False
+        assert client.get('/api/kiosk/commands', headers=PC1).json['items'] == []
+        assert client.get('/api/kiosk/commands').status_code == 401
+
+
+def test_action_flow_with_audit_and_kiosk_status(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        assert client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL)).json['stored'] is True
+        fleet = client.get('/api/cafe/1/pc-fleet', headers=owner).json
+        pc1 = next(i for i in fleet['items'] if i['console_id'] == 1)
+        pc2 = next(i for i in fleet['items'] if i['console_id'] == 2)
+        assert pc1['online'] and pc1['summary']['hardware']['gpu'] == 'RTX 3060' and not pc1['kiosk_update_needed']
+        assert pc2['kiosk_update_needed'] and pc2['supports'] == ['send_report', 'rescan_games', 'close_launchers', 'clear_game_cache']
+
+        made = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'show_message', 'console_ids': 'all', 'params': {'text': '  Closing in   10 minutes ', 'seconds': 20}})
+        assert made.status_code == 201, made.json
+        assert [c['console_id'] for c in made.json['commands']] == [1]
+        assert made.json['skipped'][0]['console_id'] == 2 and 'latest kiosk' in made.json['skipped'][0]['reason']
+        command = made.json['commands'][0]
+        assert command['params'] == {'text': 'Closing in 10 minutes', 'seconds': 20} and command['requested_by'] == 'Sam'
+        pushed = [d for ev, d, kw in e.sent if ev == 'kiosk.command.requested' and kw.get('room') == 'kiosk_link_1']
+        assert pushed and pushed[0]['action'] == 'show_message' and pushed[0]['command_id'] == command['command_id']
+
+        # Pull fallback marks it sent; heartbeat counts what is still unsent.
+        assert client.get('/api/kiosk/session', headers=PC1).json.get('pc_commands_pending', 1) == 1
+        pulled = client.get('/api/kiosk/commands', headers=PC1).json['items']
+        assert [p['command_id'] for p in pulled] == [command['command_id']] and pulled[0]['status'] == 'sent'
+        # Another PC cannot see or answer it.
+        assert client.get('/api/kiosk/commands', headers=PC2).json['items'] == []
+        assert client.post(f"/api/kiosk/commands/{command['command_id']}/status", headers=PC2,
+                           json={'status': 'succeeded'}).status_code == 404
+        assert client.post(f"/api/kiosk/commands/{command['command_id']}/status", headers=PC1,
+                           json={'status': 'running', 'progress': 40}).json['ok'] is True
+        done = client.post(f"/api/kiosk/commands/{command['command_id']}/status", headers=PC1,
+                           json={'status': 'succeeded', 'message': 'Shown', 'result': {'shown_seconds': 20}})
+        assert done.json == {'ok': True, 'status': 'succeeded'}
+        assert client.post(f"/api/kiosk/commands/{command['command_id']}/status", headers=PC1,
+                           json={'status': 'succeeded'}).json['ok'] is True  # repeat is fine
+        log = client.get('/api/cafe/1/pc-commands', headers=owner).json['items']
+        assert log[0]['status'] == 'succeeded' and log[0]['progress'] == 100 and log[0]['result'] == {'shown_seconds': 20}
+        audit = e.db.session.execute(text("SELECT action, details FROM cafe_activity_audit WHERE action='pc.command_requested'")).mappings().all()
+        assert audit and audit[0]['details']['action'] == 'show_message'
+
+        # Nothing outside the allow-list, no shell.
+        for bad in ({'action': 'run_shell', 'console_ids': [1], 'params': {'cmd': 'format c:'}},
+                    {'action': 'kill_process', 'console_ids': [1], 'params': {'process': 'x & del /q *'}},
+                    {'action': 'install_game', 'console_ids': [1], 'params': {'store': 'steam', 'game_id': '730;rm', 'name': 'CS2'}},
+                    {'action': 'show_message', 'console_ids': [99], 'params': {'text': 'hi'}}):
+            assert client.post('/api/cafe/1/pc-commands', headers=owner, json=bad).status_code in (400, 404)
+
+
+def test_roles_and_running_sessions_are_protected(api, monkeypatch):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client()
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        staff = auth(staff_token(e, 'staff'))
+        restart = {'action': 'restart_pc', 'console_ids': [1]}
+        denied = client.post('/api/cafe/1/pc-commands', headers=staff, json=restart)
+        assert denied.status_code == 403 and 'manager' in denied.json['error']
+        catalog = client.get('/api/cafe/1/pc-actions', headers=staff).json
+        assert {a['key']: a['allowed'] for a in catalog['actions']}['restart_pc'] is False
+        set_role(e, 'manager')
+        manager = auth(staff_token(e, 'manager'))
+        monkeypatch.setattr(e.service, '_busy', lambda vendor_id, console_id: True)
+        busy = client.post('/api/cafe/1/pc-commands', headers=manager, json=restart)
+        assert busy.status_code == 409 and 'gamer is playing' in busy.json['error']
+        forced = client.post('/api/cafe/1/pc-commands', headers=manager, json=dict(restart, force=True))
+        assert forced.status_code == 201 and forced.json['commands'][0]['forced'] is True
+        # "When idle" actions are accepted during a session; the PC waits.
+        upd = client.post('/api/cafe/1/pc-commands', headers=manager, json={
+            'action': 'update_game', 'console_ids': [1], 'params': {'store': 'steam', 'game_id': '730'}})
+        assert upd.status_code == 201 and upd.json['commands'][0]['params']['when'] == 'idle'
+        assert client.post('/api/cafe/1/pc-commands', headers=manager, json={
+            'action': 'uninstall_game', 'console_ids': [1], 'params': {'store': 'steam', 'game_id': '730'}}).status_code == 403
+        set_role(e, 'staff')
+        assert client.post('/api/cafe/1/pc-commands', headers=staff, json={
+            'action': 'send_report', 'console_ids': [1], 'force': True}).status_code == 403
+
+
+def test_cancel_tells_the_pc_and_late_status_is_refused(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        made = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'cleanup_disk', 'console_ids': [1], 'params': {'targets': ['temp_files', 'recycle_bin']}}).json
+        cid = made['commands'][0]['command_id']
+        assert client.post(f'/api/cafe/1/pc-commands/{cid}/cancel', headers=owner).json['status'] == 'cancelled'
+        assert any(ev == 'kiosk.command.cancelled' and d['command_id'] == cid for ev, d, kw in e.sent)
+        late = client.post(f'/api/kiosk/commands/{cid}/status', headers=PC1, json={'status': 'running'}).json
+        assert late == {'ok': False, 'status': 'cancelled', 'stop': True}
+        assert client.post(f'/api/cafe/1/pc-commands/{cid}/cancel', headers=owner).status_code == 409
+
+
+def test_old_kiosk_gets_troubleshoot_event_and_its_report_closes_the_command(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        made = client.post('/api/cafe/1/pc-commands', headers=owner, json={'action': 'rescan_games', 'console_ids': [2]})
+        assert made.status_code == 201
+        cid = made.json['commands'][0]['command_id']
+        legacy = [d for ev, d, kw in e.sent if ev == 'kiosk.troubleshoot.requested' and kw.get('room') == 'kiosk_link_2']
+        assert legacy and legacy[0]['request_id'] == cid and legacy[0]['action'] == 'rescan_games'
+        assert client.post('/api/kiosk/diagnostics', headers=PC2, json={'request_id': cid, 'kiosk_state': 'idle'}).json['stored']
+        log = client.get('/api/cafe/1/pc-commands', headers=owner).json['items']
+        assert log[0]['command_id'] == cid and log[0]['status'] == 'succeeded'
+
+
+def test_games_inventory_grouped_with_updates(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        cs2 = {'store': 'steam', 'id': '730', 'name': 'Counter-Strike 2', 'version': '14050', 'update_available': False,
+               'image_url': 'https://cdn.example/cs2.jpg'}
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL, [cs2, {
+            'store': 'epic', 'id': 'Fortnite', 'name': 'Fortnite', 'update_state': 'update_available', 'version': '33.10'}]))
+        client.post('/api/kiosk/inventory', headers=PC2, json=inventory(ALL, [dict(cs2, version='14049', update_available=True)],
+                                                                         mac='AA:BB:CC:DD:EE:02'))
+        listing = client.get('/api/cafe/1/pc-games', headers=owner).json
+        assert listing['pcs_reporting'] == 2
+        game = next(g for g in listing['items'] if g['game_id'] == '730')
+        assert game['installed_count'] == 2 and game['update_count'] == 1 and game['mixed_versions'] is True
+        fortnite = next(g for g in listing['items'] if g['game_id'] == 'Fortnite')
+        assert [m['console_id'] for m in fortnite['missing_on']] == [2]
+        # Copy over LAN from PC 1 to PC 2, then it shows as a job on the game.
+        copy = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'copy_game_lan', 'console_ids': [2],
+            'params': {'store': 'epic', 'game_id': 'Fortnite', 'name': 'Fortnite', 'source_console_id': 1}})
+        assert copy.status_code == 201 and copy.json['commands'][0]['params']['source_console_name']
+        assert 'lan_token' not in copy.json['commands'][0]['params']  # never shown on the dashboard
+        target = [d for ev, d, kw in e.sent if ev == 'kiosk.command.requested' and kw.get('room') == 'kiosk_link_2'][-1]
+        share = [d for ev, d, kw in e.sent if ev == 'kiosk.lan_share.requested' and kw.get('room') == 'kiosk_link_1'][-1]
+        assert target['params']['source_lan_ip'] == '192.168.1.21' and target['params']['source_port'] == 47810
+        assert target['params']['lan_token'] == share['lan_token'] and len(share['lan_token']) == 64
+        assert share['target_console_id'] == 2 and share['target_lan_ip'] == '192.168.1.21' and share['game_id'] == 'Fortnite'
+        assert client.get('/api/kiosk/lan-shares', headers=PC1).json['items'][0]['lan_token'] == share['lan_token']
+        assert client.get('/api/kiosk/lan-shares', headers=PC2).json['items'] == []
+        assert client.get('/api/kiosk/commands', headers=PC2).json['items'][0]['params']['lan_token'] == share['lan_token']
+        log = client.get('/api/cafe/1/pc-commands', headers=owner).json['items']
+        assert all('lan_token' not in c['params'] for c in log)
+        assert client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'copy_game_lan', 'console_ids': [1],
+            'params': {'store': 'epic', 'game_id': 'Fortnite', 'name': 'Fortnite', 'source_console_id': 1}}).status_code == 400
+        fortnite = next(g for g in client.get('/api/cafe/1/pc-games', headers=owner).json['items'] if g['game_id'] == 'Fortnite')
+        assert fortnite['jobs'][0]['action'] == 'copy_game_lan'
+
+
+def test_wake_on_lan_goes_through_another_online_pc(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        client.post('/api/kiosk/inventory', headers=PC2, json=inventory(ALL, mac='aa-bb-cc-dd-ee-02'))
+        e.db.session.execute(text("UPDATE kiosk_pc_presence SET last_seen_at = last_seen_at - interval '1 hour' WHERE link_id=2"))
+        e.db.session.commit()
+        woke = client.post('/api/cafe/1/pc-commands', headers=owner, json={'action': 'wake_pc', 'console_ids': [2]})
+        assert woke.status_code == 201
+        command = woke.json['commands'][0]
+        assert command['console_id'] == 2 and command['params']['mac'] == 'AA:BB:CC:DD:EE:02'
+        relayed = [d for ev, d, kw in e.sent if ev == 'kiosk.command.requested' and kw.get('room') == 'kiosk_link_1']
+        assert relayed and relayed[-1]['action'] == 'wake_pc' and relayed[-1]['params']['target_console_id'] == 2
+        # The relay PC sees it in its own pull and can answer it.
+        assert client.get('/api/kiosk/commands', headers=PC1).json['items'][0]['command_id'] == command['command_id']
+        assert client.post(f"/api/kiosk/commands/{command['command_id']}/status", headers=PC1,
+                           json={'status': 'succeeded'}).json['ok'] is True
+
+
+def test_screen_is_only_accepted_while_someone_watches(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        assert client.post('/api/kiosk/screen', headers=dict(PC1, **{'Content-Type': 'image/jpeg'}), data=JPEG).status_code == 409
+        watch = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'screen_watch', 'console_ids': [1], 'params': {'seconds': 60, 'interval': 3}})
+        assert watch.status_code == 201
+        assert client.post('/api/kiosk/screen', headers=dict(PC1, **{'Content-Type': 'image/jpeg'}), data=b'GIF89a').status_code == 400
+        up = client.post('/api/kiosk/screen', headers=dict(PC1, **{'Content-Type': 'image/jpeg', 'X-Image-Width': '640'}), data=JPEG)
+        assert up.status_code == 200 and up.json['stored'] is True
+        assert any(ev == 'pc.screen.updated' for ev, d, kw in e.sent)
+        listing = client.get('/api/cafe/1/pc-screens', headers=owner).json['items']
+        assert listing[0]['console_id'] == 1 and listing[0]['width'] == 640
+        image = client.get('/api/cafe/1/pc-screens/1/image', headers=owner)
+        assert image.status_code == 200 and image.data == JPEG and image.mimetype == 'image/jpeg'
+        # Screen watches stay out of the activity log by default.
+        assert client.get('/api/cafe/1/pc-commands', headers=owner).json['items'] == []
+        assert client.get('/api/cafe/1/pc-screens/1/image').status_code == 401
+
+
+def test_migration_is_repeatable(api):
+    e = api
+    with e.app.app_context():
+        raw = e.db.engine.raw_connection()
+        try:
+            raw.cursor().execute((ROOT / 'sql' / '20261212_pc_remote_management.sql').read_text()); raw.commit()
+        finally:
+            raw.close()

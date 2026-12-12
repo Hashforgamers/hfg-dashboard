@@ -426,6 +426,12 @@ def save_report(link, data):
     row = _row(link.vendor_id)
     db.session.commit()
     try:
+        # A report answering a dashboard action (older kiosks echo its id as request_id).
+        from app.services import pc_remote
+        pc_remote.close_from_report(link, data.get('request_id'))
+    except ImportError:
+        pass
+    try:
         from app.services.websocket_service import socketio
         socketio.emit('kiosk.report.updated', {'vendor_id': link.vendor_id, 'console_id': link.console_id,
                                                'request_id': data.get('request_id'), 'server_time': stamp(utcnow())},
