@@ -821,6 +821,50 @@ def update_console_pricing(vendor_id):
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
 
+def _iso_utc(value):
+    try:
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).astimezone(dt_timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _apply_kiosk_session_projection(payload, booking_dues):
+    """Self-QR / kiosk sessions (cafe wallet, kid accounts, owner credit) on the floor.
+
+    The SQL above only knows the session's original end, so it prorates every
+    minute since then as overtime, even when the PC runtime extended the session
+    from the wallet or stopped metering. Use the same snapshot the Live sessions
+    list and the kiosk use for the due amount and the paid window."""
+    ids = [item.get("currentQrSessionId") for item in payload if item.get("currentQrSessionId")]
+    if not ids:
+        return
+    try:
+        from app.services.cafe_continuation_service import floor_projection
+        live = floor_projection(ids)
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Kiosk session projection failed")
+        return
+    for item in payload:
+        info = live.get(item.get("currentQrSessionId"))
+        if not info:
+            continue
+        due = round(float(booking_dues.get(item["id"]) or 0.0) + info["payment_due"] / 100, 2)
+        item["collectibleAmount"] = due
+        item["hasPendingCollection"] = due > 0
+        item["currentQrSessionKind"] = info["kind"]
+        start, end = _iso_utc(info["started_at"]), _iso_utc(info["ends_at"])
+        # Additive: exact UTC window of the kiosk session (no date is sent for it otherwise).
+        item["currentSessionStartAt"] = start.isoformat().replace('+00:00', 'Z') if start else None
+        item["currentSessionEndAt"] = end.isoformat().replace('+00:00', 'Z') if end else None
+        if not item.get("currentBookingId"):
+            if start:
+                item["currentStartTime"] = start.astimezone(IST).strftime('%I:%M %p')
+                item["currentDate"] = start.astimezone(IST).date().isoformat()
+            if end:
+                item["currentEndTime"] = end.astimezone(IST).strftime('%I:%M %p')
+
+
 @dashboard_service.route('/getConsoles/vendor/<int:vendor_id>', methods=['GET'])
 def get_consoles(vendor_id):
     started_at = time.perf_counter()
@@ -989,6 +1033,7 @@ def get_consoles(vendor_id):
 
         rows = db.session.execute(sql_query, {"vendor_id": vendor_id}).fetchall()
         payload = []
+        booking_dues = {}
         for row in rows:
             capabilities = resolve_console_capabilities(vendor_id=vendor_id, raw_console=row.console_type)
             normalized_slug = str(capabilities.get("slug") or normalize_console_slug(row.console_type) or "unknown")
@@ -999,8 +1044,8 @@ def get_consoles(vendor_id):
             is_available = bool(int(row.is_available_int or 0) == 1) if row.is_available_int is not None else True
             has_live_booking = (not is_available) or bool(row.current_booking_id or row.current_qr_session_id)
             occupancy_state = "maintenance" if is_maintenance else ("occupied" if has_live_booking else "free")
-            pending_due = float(row.pending_due or 0.0)
-            pending_due = round(pending_due + float(row.qr_payment_due or 0)/100, 2)
+            booking_due = float(row.pending_due or 0.0)
+            pending_due = round(booking_due + float(row.qr_payment_due or 0)/100, 2)
             display_username = row.current_username or row.qr_username
             squad_details = row.current_squad_details if isinstance(row.current_squad_details, dict) else {}
             member_console_map = (
@@ -1059,6 +1104,9 @@ def get_consoles(vendor_id):
                 "mapX": row.map_x,
                 "mapY": row.map_y,
             })
+            booking_dues[row.id] = booking_due
+
+        _apply_kiosk_session_projection(payload, booking_dues)
 
         with _vendor_consoles_cache_lock:
             _vendor_consoles_cache[cache_key] = {

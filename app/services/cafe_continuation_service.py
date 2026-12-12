@@ -70,6 +70,29 @@ def snapshot(session):
     return result
 
 
+def floor_projection(session_ids):
+    """Due and window of live self-QR / kiosk sessions for the station floor.
+
+    The same numbers as the Live sessions list: when the PC meters the session
+    (kiosk runtime), its billing and paid boundary win over the session's
+    original end, so extensions the wallet already paid and the capped overtime
+    rate are not billed again as prorated overtime."""
+    ids = [sid for sid in dict.fromkeys(session_ids or []) if sid]
+    result = {}
+    if not ids:
+        return result
+    for row in CafePlaySession.query.filter(CafePlaySession.id.in_(ids)).all():
+        snap = snapshot(row)
+        result[row.id] = {
+            'payment_due': int(snap.get('payment_due') or 0),
+            'started_at': snap.get('started_at'),
+            'ends_at': snap.get('ends_at'),
+            'kind': row.kind,
+            'state': row.state,
+        }
+    return result
+
+
 def publish_session(session, event=None):
     from app.services.websocket_service import socketio
     try:
