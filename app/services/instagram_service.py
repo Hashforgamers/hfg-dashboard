@@ -12,7 +12,7 @@ Environment (dashboard service):
   INSTAGRAM_APP_ID, INSTAGRAM_APP_SECRET  Instagram app ID and secret (Meta app > Instagram > API setup
                                           with Instagram login), not the Facebook app ID.
   INSTAGRAM_REDIRECT_URI                  The dashboard page Meta sends people back to, for example
-                                          https://dashboard.hashforgamers.com/social. Must be listed as a
+                                          https://dashboard.hashforgamers.com/instagram. Must be listed as a
                                           valid OAuth redirect URI in the Meta app, character for character.
   INSTAGRAM_TOKEN_KEY                     Fernet key that encrypts stored tokens
                                           (python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())").
