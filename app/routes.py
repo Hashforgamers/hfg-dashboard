@@ -4827,6 +4827,32 @@ def delete_menu_item(vendor_id, category_id, menu_id):
         return jsonify({"error": str(e)}), 500
 
 
+@dashboard_service.route('/vendor/<int:vendor_id>/extra-services/category/<int:category_id>/menu/<int:menu_id>', methods=['PUT', 'PATCH'])
+def update_menu_item(vendor_id, category_id, menu_id):
+    """Edit a menu item. Accepts JSON or multipart form data (with an optional new image)."""
+    try:
+        image_file = None
+        if request.content_type and request.content_type.startswith('multipart/form-data'):
+            data = {
+                key: request.form.get(key)
+                for key in ('name', 'price', 'description', 'stock_quantity', 'stock_unit', 'low_stock_threshold', 'remove_image')
+                if key in request.form
+            }
+            image_file = request.files.get('image')
+        else:
+            data = request.get_json(silent=True) or {}
+
+        result, status_code = ExtraServiceService.update_menu_item(vendor_id, category_id, menu_id, data, image_file)
+        if status_code == 200:
+            try:
+                socketio.emit("extras_updated", {"vendor_id": vendor_id}, room=f"vendor_{vendor_id}")
+            except Exception:
+                current_app.logger.warning("extras_updated emit failed for vendor %s", vendor_id)
+        return jsonify(result), status_code
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @dashboard_service.route('/vendor/<int:vendor_id>/extra-services/category/<int:category_id>/menu/<int:menu_id>/inventory', methods=['PATCH'])
 def update_menu_inventory(vendor_id, category_id, menu_id):
     """Set/increment/decrement stock for a menu item."""
