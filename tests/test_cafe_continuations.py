@@ -330,3 +330,14 @@ def test_live_feed_projections_skip_unused_snapshots(env, monkeypatch):
         assert filtered.json['requests'][0]['id'] == pending.id
         snapshot.assert_not_called()
         assert client.get('/api/cafe/2/sessions/live?requests_only=1', headers=headers).status_code == 403
+
+
+def test_floor_projection_matches_live_list_without_pc_runtime(env):
+    e=env
+    with e.app.app_context():
+        parent=started(e);c=services()
+        parent.ends_at=datetime.utcnow()-timedelta(minutes=10);e.db.session.commit()
+        live=c.floor_projection([parent.id])[parent.id]
+        assert live['payment_due']==c.snapshot(parent)['payment_due']==c.overtime_charge(parent)>0
+        c.end_session(parent.id,{'id':'1','name':'Sam'});e.db.session.commit()
+        assert c.floor_projection([parent.id])[parent.id]['payment_due']==parent.due_amount

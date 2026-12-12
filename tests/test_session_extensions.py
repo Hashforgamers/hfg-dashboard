@@ -860,3 +860,21 @@ def test_absorb_keeps_overrun_past_the_extension_and_charged_parts(env):
         c.absorb_overrun(row, old, old + timedelta(minutes=30)); e.db.session.commit()
         (part,) = [p for p in c.segments(row) if p.is_overrun]
         assert part.starts_at == old + timedelta(minutes=30) and part.amount == c.overtime_amount(row, part.starts_at, part.ends_at)
+
+
+def test_floor_projection_uses_runtime_billing_not_prorated_original_end(env):
+    # A kiosk (kid / wallet) session the PC extended from the wallet: the floor
+    # must not bill every minute since the original end as overtime again.
+    e=env
+    with e.app.app_context():
+        row,qr=active(e);extend(e,row)
+        qr.ends_at=datetime.utcnow()-timedelta(days=3);e.db.session.commit()
+        c=sys.modules['app.services.cafe_continuation_service']
+        assert c.overtime_charge(qr)>100000  # what the station floor used to show
+        live=c.floor_projection([qr.id,None,qr.id])
+        assert list(live)==[qr.id]
+        snap=c.snapshot(qr)
+        assert live[qr.id]['payment_due']==snap['payment_due']==0
+        assert live[qr.id]['ends_at']==engine().snapshot(row)['reserved_until']
+        assert live[qr.id]['kind']=='wallet' and live[qr.id]['state']=='active'
+        assert c.floor_projection([])=={}
