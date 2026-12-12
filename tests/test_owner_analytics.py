@@ -73,7 +73,8 @@ def _raw(days=30):
         consoles=[dict(id=100, console_number=1, console_type='pc', model_number='RTX'),
                   dict(id=101, console_number=1, console_type='ps5', model_number='PS5'),
                   dict(id=102, console_number=2, console_type='ps5', model_number='PS5')],
-        games={10: 'PC', 11: 'PS5'}, sessions=sessions,
+        games={10: 'PC', 11: 'PS5'}, game_prices=[{'id': 10, 'name': 'PC', 'price': 100.0}, {'id': 11, 'name': 'PS5', 'price': 150.0}],
+        sessions=sessions,
         food=[dict(name='Cold coffee', date=TODAY - timedelta(days=3), qty=2, revenue=160.0)],
         opening='10:00 AM', closing='11:00 PM',
         users={1: {'name': 'Aarav', 'phone': '9000000001'}, 2: {'name': 'Kabir', 'phone': None}, 3: {'name': 'Riya', 'phone': '9000000003'}},
@@ -178,3 +179,47 @@ def test_time_typed_opening_hours_serialise_to_json():
     assert result['opening_hours'] == {'opening': '10:00 AM', 'closing': '11:00 PM', 'hours_per_day': 13.0}
     assert oa.parse_clock(time(21, 30)) == 21.5
     assert oa.to_json_safe({'d': date(2026, 1, 2), 't': time(9, 5), 'n': Decimal('1.5')}) == {'d': '2026-01-02', 't': '09:05:00', 'n': 1.5}
+
+
+def test_plays_and_insights_carry_ready_to_create_offers_and_passes():
+    raw = _raw()
+    for i in range(30):
+        day = TODAY - timedelta(days=29 - i)
+        for console in (100, 101, 102):
+            raw['sessions'].append(dict(book_id=20000 + i * 10 + console, console_id=console, game_id=11, user_id=1, date=day,
+                                        start_time=time(14, 0), end_time=time(23, 0), book_status='completed', booking_status='completed'))
+    result = oa.compute(raw)
+    plays = {p['id']: p for p in result['plays']}
+    offer = plays['happy-hour']['action']
+    assert offer['type'] == 'offer' and offer['schedule'] == 'weekly'
+    assert offer['start'] == '10:00' and offer['end'] == '13:00' and offer['weeks'] == 4 and offer['discount_pct'] == 20
+    assert {c['id'] for c in offer['consoles']} == {10, 11} and all(c['selected'] for c in offer['consoles'])
+    assert len(offer['name']) <= 100
+    squad = plays['bring-a-friend']['action']
+    assert squad and int(squad['start'][:2]) >= 17
+    # quiet-window insight carries the same one-click offer
+    quiet_tip = next(i for i in result['insights'] if 'quiet' in i['title'] or 'offers' in i['title'])
+    assert quiet_tip['action']['type'] == 'offer'
+    # every play has an action key (None when nothing can be created)
+    assert all('action' in p for p in result['plays'])
+
+
+def test_pass_action_priced_below_regular_spend():
+    raw = _raw()
+    # make gamer 2 and 3 regulars too so the passes play shows
+    for uid in (4, 5):
+        raw['history'].append(dict(user_id=uid, first_date=TODAY - timedelta(days=90), last_date=TODAY, visit_days=6, lifetime=900))
+        raw['txns'].append(dict(id=7000 + uid, user_id=uid, booking_id=None, booking_date=TODAY - timedelta(days=2), booking_time=time(10, 0),
+                                amount=600.0, meals_amount=0, source_channel='app', mode_of_payment='upi', booking_type='booking', game_id=10))
+    result = oa.compute(raw)
+    action = oa.pass_action(result)
+    assert action['type'] == 'pass' and action['pass_mode'] == 'date_based' and action['days_valid'] == 30
+    assert action['price'] % 50 == 0 and action['price'] >= 300
+    assert action['price'] < result['gamers']['regular_monthly_spend']
+
+
+def test_no_console_prices_means_no_offer_action():
+    raw = _raw()
+    raw['game_prices'] = []
+    result = oa.compute(raw)
+    assert all((p['action'] or {}).get('type') != 'offer' for p in result['plays'])
