@@ -165,3 +165,16 @@ def test_busy_cafe_gets_happy_hour_for_its_quiet_window():
     assert 'happy-hour' in plays and plays['happy-hour']['cta']['href'] == '/console-pricing'
     assert '10 AM' in plays['happy-hour']['title']                # mornings are the empty window
     assert 'peak-pricing' in plays
+
+
+def test_time_typed_opening_hours_serialise_to_json():
+    """Production stores timing.opening_time as TIME: the payload must still be plain JSON."""
+    import json
+    from decimal import Decimal
+    raw = _raw()
+    raw.update(opening=time(10, 0), closing=time(23, 0), active_passes=Decimal('2'))
+    result = oa.to_json_safe(oa.compute(raw))
+    json.dumps(result)
+    assert result['opening_hours'] == {'opening': '10:00 AM', 'closing': '11:00 PM', 'hours_per_day': 13.0}
+    assert oa.parse_clock(time(21, 30)) == 21.5
+    assert oa.to_json_safe({'d': date(2026, 1, 2), 't': time(9, 5), 'n': Decimal('1.5')}) == {'d': '2026-01-02', 't': '09:05:00', 'n': 1.5}

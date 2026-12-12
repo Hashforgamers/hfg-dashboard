@@ -78,10 +78,37 @@ def _inr(value):
     return f"{sign}₹{digits}"
 
 
+def _clock_label(value):
+    """Opening/closing time as '10:00 AM' text, whatever type the column has."""
+    hours = parse_clock(value)
+    if hours is None:
+        return str(value) if value not in (None, "") else None
+    hour, minute = int(hours), int(round((hours - int(hours)) * 60))
+    return f"{hour % 12 or 12}:{minute:02d} {'AM' if hour < 12 else 'PM'}"
+
+
+def to_json_safe(value):
+    """Plain JSON types only: dates/times become ISO text, Decimals floats."""
+    from decimal import Decimal
+    if isinstance(value, dict):
+        return {str(k): to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [to_json_safe(v) for v in value]
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    if isinstance(value, Decimal):
+        return float(value)
+    return value
+
+
 def parse_clock(value):
     """'10:00 AM', '10 am', '22:00', '9:30pm' -> hours as float, or None."""
     if value is None:
         return None
+    if isinstance(value, time):
+        return value.hour + value.minute / 60.0
     raw = str(value).strip().lower().replace(".", "")
     match = re.match(r"^(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(am|pm)?$", raw)
     if not match:
@@ -489,7 +516,8 @@ def compute(raw: dict) -> dict:
     result = {
         "period": {"days": days, "from": start.isoformat(), "to": end.isoformat(),
                    "previous_from": prev_start.isoformat(), "previous_to": (start - timedelta(days=1)).isoformat()},
-        "opening_hours": {"opening": raw.get("opening"), "closing": raw.get("closing"), "hours_per_day": round(hours_per_day, 1)},
+        "opening_hours": {"opening": _clock_label(raw.get("opening")), "closing": _clock_label(raw.get("closing")),
+                          "hours_per_day": round(hours_per_day, 1)},
         "kpis": kpis,
         "series": series,
         "by_weekday": by_weekday,
@@ -796,7 +824,7 @@ def analytics(vendor_id: int, days: int = 30, *, fresh=False):
             hit = _cache.get(key)
         if hit and hit[0] > now:
             return hit[1]
-    result = compute(load(vendor_id, days))
+    result = to_json_safe(compute(load(vendor_id, days)))
     result["generated_at"] = (datetime.utcnow() + IST_OFFSET).replace(microsecond=0).isoformat()
     with _cache_lock:
         if len(_cache) > 500:
