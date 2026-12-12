@@ -11,7 +11,7 @@ import pytest
 @pytest.fixture
 def handlers(monkeypatch):
     source = Path(__file__).resolve().parents[1] / 'app/routes.py'
-    names = {'_normalize_pass_type_id', 'create_vendor_pass', 'update_vendor_pass'}
+    names = {'_normalize_pass_type_id', '_pass_field_problem', 'create_vendor_pass', 'update_vendor_pass'}
     nodes = [n for n in ast.parse(source.read_text()).body
              if isinstance(n, ast.FunctionDef) and n.name in names]
     for node in nodes:
@@ -27,7 +27,8 @@ def handlers(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     session = Mock()
     request = Mock()
-    scope = dict(request=request, db=SimpleNamespace(session=session),
+    from app.services import form_validation
+    scope = dict(request=request, db=SimpleNamespace(session=session), fv=form_validation,
                  jsonify=lambda value: value, current_app=Mock(), socketio=Mock(),
                  _sync_cafe_specific_pass_payment_method=Mock(),
                  _invalidate_vendor_caches=Mock())
@@ -79,3 +80,33 @@ def test_omitted_id_is_optional_on_create_and_preserved_on_update(handlers):
     assert h.model.call_args.kwargs['pass_type_id'] is None
     assert h.scope['update_vendor_pass'](41, 7)[1] == 200
     assert h.existing.pass_type_id == 3
+
+
+@pytest.mark.parametrize('operation', ['create', 'update'])
+@pytest.mark.parametrize('field,value,message', [
+    ('name', '12345', 'Pass name must contain letters'),
+    ('price', -5, 'Price cannot be negative'),
+    ('price', '99.999', 'Price can have at most 2 decimals'),
+    ('price', 0, 'Price must be more than 0'),
+    ('days_valid', 0, 'Validity (days) must be between 1 and 3650'),
+    ('days_valid', 1.5, 'Validity (days) must be a whole number'),
+    ('description', 'x' * 301, 'Description must be at most 300 characters'),
+])
+def test_pass_fields_are_validated(handlers, operation, field, value, message):
+    h = handlers
+    body = dict(name='PC Day Pass', price=700, pass_mode='date_based', days_valid=30, description='')
+    body[field] = value
+    h.request.get_json.return_value = body
+    if operation == 'create':
+        result, status = h.scope['create_vendor_pass'](41)
+    else:
+        result, status = h.scope['update_vendor_pass'](41, 7)
+    assert status == 400 and result['error'] == message
+    h.session.commit.assert_not_called()
+
+
+def test_hour_pass_needs_sane_hours(handlers):
+    h = handlers
+    h.request.get_json.return_value = dict(name='PC Pack', price=700, pass_mode='hour_based', days_valid=30, total_hours=5000)
+    result, status = h.scope['create_vendor_pass'](41)
+    assert status == 400 and result['error'] == 'Total hours must be at most 2000'

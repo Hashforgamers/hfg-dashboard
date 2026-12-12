@@ -33,8 +33,10 @@ def api():
     route=next(n for n in ast.parse((ROOT/'app/routes.py').read_text()).body if isinstance(n,ast.FunctionDef) and n.name=='update_business_details')
     route.decorator_list=[]
     invalidations=[]
+    import re
+    from app.services import form_validation
     scope=dict(db=db,Vendor=Vendor,request=request,jsonify=jsonify,SQLAlchemyError=SQLAlchemyError,current_app=app,
-               _invalidate_vendor_caches=invalidations.append)
+               _invalidate_vendor_caches=invalidations.append,fv=form_validation,re=re)
     exec(compile(ast.Module(body=[route],type_ignores=[]),'routes.py','exec'),scope)
     app.add_url_rule('/vendor/<int:vendor_id>/business-details',view_func=scope['update_business_details'],methods=['PATCH'])
     with app.app_context():
@@ -82,3 +84,12 @@ def test_all_public_name_consumers_have_the_same_fallback(model):
     name=production_public_name(ROOT.parent/model)
     assert name(SimpleNamespace(display_name=None,cafe_name='Legal Name'))=='Legal Name'
     assert name(SimpleNamespace(display_name='  Arena  ',cafe_name='Legal Name'))=='Arena'
+
+
+def test_business_details_reject_junk_contact(api):
+    for body,message in [({'phone':'98547586558998555'},'Phone must be a 10-digit mobile number or a landline with STD code'),
+                         ({'website':'not a site'},'Website must be a valid website, like example.com'),
+                         ({'email':'owner@'},'Email is not a valid email'),
+                         ({'address':'short'},'Address must be at least 10 characters')]:
+        response=api.client.patch('/vendor/1/business-details',json=body)
+        assert response.status_code==400 and response.json['message']==message
