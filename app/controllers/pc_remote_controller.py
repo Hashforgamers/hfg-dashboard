@@ -73,6 +73,13 @@ def create_command(vendor_id):
     return jsonify(service.create(vendor_id, actor, role, _body())), 201
 
 
+@bp_pc_remote.put('/api/cafe/<int:vendor_id>/pc-fleet/<int:console_id>/name')
+@jwt_required()
+def rename_pc(vendor_id, console_id):
+    actor, role = _cafe(vendor_id)
+    return jsonify(service.rename_station(vendor_id, console_id, _body(), actor, role))
+
+
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-commands')
 @jwt_required()
 def list_commands(vendor_id):
