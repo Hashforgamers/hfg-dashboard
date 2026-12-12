@@ -201,8 +201,13 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
         SELECT id, console_number, console_type, model_number FROM consoles WHERE vendor_id = :v
     """), {"v": vendor_id})]
 
-    games = {r.id: r.game_name for r in db.session.execute(text(
-        "SELECT id, game_name FROM available_games WHERE vendor_id = :v"), {"v": vendor_id})}
+    games, game_prices = {}, []
+    for r in db.session.execute(text(
+            "SELECT id, game_name, single_slot_price FROM available_games WHERE vendor_id = :v ORDER BY id"),
+            {"v": vendor_id}):
+        games[r.id] = r.game_name
+        if r.single_slot_price:
+            game_prices.append({"id": r.id, "name": r.game_name, "price": float(r.single_slot_price)})
 
     sessions, food = [], []
     dash = f"VENDOR_{vendor_id}_DASHBOARD"
@@ -253,7 +258,7 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
     return {
         "today": today, "days": days, "start": start, "end": end, "prev_start": prev_start,
         "txns": txns, "history": history, "first_channel": first_channel, "ledger": ledger,
-        "consoles": consoles, "games": games, "sessions": sessions, "food": food,
+        "consoles": consoles, "games": games, "game_prices": game_prices, "sessions": sessions, "food": food,
         "opening": timing.opening_time if timing else None, "closing": timing.closing_time if timing else None,
         "users": users, "reviews": reviews, "active_passes": active_passes, "active_offers": active_offers,
     }
@@ -386,6 +391,8 @@ def compute(raw: dict) -> dict:
     lapsed.sort(key=lambda r: (-r["lifetime"], r["days_away"]))
 
     regulars = [uid for uid in gamers["cur"] if int(history.get(uid, {}).get("visit_days") or 0) >= 4]
+    regular_monthly_spend = (
+        _round(sum(gamer_spend.get(uid, 0) for uid in regulars) / len(regulars) * 30 / days) if regulars else None)
 
     acquisition = Counter()
     channel_names = {"app": "Hash app", "excel_import": "Imported", "kiosk": "PC kiosk", "cafe_wallet": "Walk-in (desk)"}
@@ -531,6 +538,7 @@ def compute(raw: dict) -> dict:
             "acquisition": [{"channel": k, "gamers": v} for k, v in acquisition.most_common()],
             "top": top_gamers, "lapsed": lapsed[:25], "lapsed_total": len(lapsed),
             "repeat_rate": repeat_rate, "repeat_cohort": len(cohort),
+            "regular_monthly_spend": regular_monthly_spend,
         },
         "fnb": {
             "revenue": _round(cur["fnb"]), "attach_rate": attach_rate,
@@ -539,6 +547,7 @@ def compute(raw: dict) -> dict:
         "payment_mix": [{"method": k, "amount": _round(v)} for k, v in payment_mix.most_common() if v],
         "reviews": raw.get("reviews"),
         "setup": {"active_passes": raw.get("active_passes"), "active_offers": raw.get("active_offers")},
+        "price_list": raw.get("game_prices") or [],
     }
     result["insights"] = build_insights(result)
     result["plays"] = build_plays(result)
@@ -568,13 +577,78 @@ def _peak_and_quiet(result, min_len=2):
     return peak, quiet
 
 
+def _quiet_block(result, length=3, min_start=None, max_start=None):
+    """Quietest block of `length` open hours, optionally starting inside [min_start, max_start]."""
+    best = None
+    for wd, row in enumerate(result["heatmap"]):
+        hours = row["hours"]
+        for h in range(24):
+            if (min_start is not None and h < min_start) or (max_start is not None and h > max_start):
+                continue
+            window = [hours[(h + i) % 24] for i in range(length)]
+            if all(v is not None for v in window):
+                cand = (sum(window) / length, wd, h, h + length)
+                best = cand if best is None or cand < best else best
+    return best
+
+
+def _round_to(value, step=50, floor=0):
+    return max(floor, int(round((value or 0) / step)) * step)
+
+
+def offer_action(result, name, description, *, weekday=None, start_hour=None, end_hour=None,
+                 discount_pct=20, weeks=4, days=None, game_names=None):
+    """A ready-to-create pricing offer the dashboard can post to /pricing-offers.
+
+    schedule "weekly": one offer per week on `weekday` between start/end hour (IST).
+    schedule "range": one continuous offer from today for `days` days.
+    """
+    prices = result.get("price_list") or []
+    if not prices:
+        return None
+    wanted = {n.lower() for n in game_names} if game_names else None
+    consoles = [{"id": p["id"], "name": p["name"], "price": p["price"],
+                 "selected": wanted is None or p["name"].lower() in wanted} for p in prices]
+    if not any(c["selected"] for c in consoles):
+        for c in consoles:
+            c["selected"] = True
+    action = {"type": "offer", "label": "Create offer", "name": name[:100], "description": description[:255],
+              "discount_pct": discount_pct, "consoles": consoles}
+    if days:
+        action.update(schedule="range", days=days)
+    else:
+        action.update(schedule="weekly", weekday=weekday, weekday_label=WEEKDAYS[weekday], weeks=weeks,
+                      start=f"{start_hour % 24:02d}:00", end=f"{end_hour % 24:02d}:00",
+                      window=_span_label(start_hour, end_hour))
+    return action
+
+
+def pass_action(result):
+    k, g = result["kpis"], result["gamers"]
+    monthly = g.get("regular_monthly_spend") or (k.get("avg_spend_per_visit") or 0) * 8
+    if not monthly:
+        return None
+    price = _round_to(monthly * 0.85, 50, floor=300)
+    hourly = None
+    if k.get("avg_spend_per_visit") and k.get("avg_session_hours"):
+        hourly = k["avg_spend_per_visit"] / max(k["avg_session_hours"], 0.5)
+    return {
+        "type": "pass", "label": "Create pass", "name": "Monthly Regular Pass", "pass_mode": "date_based",
+        "days_valid": 30, "price": price,
+        "description": "Unlimited visits for 30 days. Priced about 15% below what a regular spends in a month.",
+        "based_on": _inr(monthly) + " a regular spends a month",
+        "hour_option": {"name": "10-Hour Pass", "total_hours": 10, "days_valid": 30,
+                        "price": _round_to(hourly * 10 * 0.85, 50, floor=200) if hourly else None},
+    }
+
+
 def build_insights(result):
     k = result["kpis"]
     out = []
 
-    def add(area, tone, title, detail, href=None, money=False, priority=50):
+    def add(area, tone, title, detail, href=None, money=False, priority=50, action=None):
         out.append({"area": area, "tone": tone, "title": title, "detail": detail, "href": href,
-                    "owner_only": money, "priority": priority})
+                    "owner_only": money, "priority": priority, "action": action})
 
     days = result["period"]["days"]
     if k["revenue_change"] is not None:
@@ -584,6 +658,12 @@ def build_insights(result):
             f"{_inr(k['revenue'])} in the last {days} days, {_inr(k['avg_spend_per_visit'])} per visit on average.",
             "/analytics", money=True, priority=90 if not up else 60)
     peak, quiet = _peak_and_quiet(result)
+    quiet_offer = None
+    if quiet:
+        quiet_offer = offer_action(
+            result, f"Happy hour {WEEKDAYS[quiet[1]][:3]} {_span_label(quiet[2], quiet[3])}",
+            "Discounted play in a quiet window. Created from Hash insights.",
+            weekday=quiet[1], start_hour=quiet[2], end_hour=quiet[3])
     if peak and peak[0] >= 80:
         add("stations", "good", f"{WEEKDAYS[peak[1]]} {_hour_label(peak[2])} is {peak[0]:.0f}% full",
             "Your busiest hour. Gamers may be turned away then; a small peak-time price can lift earnings without losing them.",
@@ -591,11 +671,11 @@ def build_insights(result):
     if k["stations"] and k["utilization"] < 8 and days >= 7:
         add("stations", "warn", f"Stations are only {k['utilization']:.0f}% busy overall",
             f"Across open hours in the last {days} days. Getting new gamers in is the biggest lever right now.",
-            "/analytics?tab=growth", priority=86)
+            "/analytics?tab=growth", priority=86, action=quiet_offer)
     elif quiet and quiet[0] <= 25:
         add("stations", "tip", f"{WEEKDAYS[quiet[1]]} {_span_label(quiet[2], quiet[3])} is quiet ({quiet[0]:.0f}% busy)",
             "A happy-hour offer for this window fills empty seats that otherwise earn nothing.",
-            "/console-pricing", priority=75)
+            "/console-pricing", priority=75, action=quiet_offer)
     if k["utilization"] and k["stations"]:
         idle = [s for s in result["stations"] if s["sessions"] == 0]
         if idle:
@@ -640,10 +720,12 @@ def build_insights(result):
     setup = result.get("setup") or {}
     if setup.get("active_offers") == 0 and quiet:
         add("pricing", "tip", "No pricing offers are running",
-            "A time-limited offer on quiet hours is the quickest way to fill seats.", "/console-pricing", priority=58)
+            "A time-limited offer on quiet hours is the quickest way to fill seats.", "/console-pricing", priority=58,
+            action=quiet_offer)
     if setup.get("active_passes") == 0 and k["regulars"] >= 3:
         add("passes", "tip", f"{k['regulars']} regulars and no passes on sale",
-            "Regulars buy monthly or hour passes, which locks in their visits and brings cash upfront.", "/pass", priority=62)
+            "Regulars buy monthly or hour passes, which locks in their visits and brings cash upfront.", "/pass", priority=62,
+            action=pass_action(result))
     top_types = [t for t in result["console_types"] if t["hours"]]
     if len(top_types) >= 2:
         best = max(top_types, key=lambda t: t["revenue"])
@@ -696,9 +778,10 @@ def build_plays(result):
     g = result["gamers"]
     plays = []
 
-    def play(pid, goals, title, why, steps, cta_label, cta_href, impact=None, score=50):
+    def play(pid, goals, title, why, steps, cta_label, cta_href, impact=None, score=50, action=None):
         plays.append({"id": pid, "goals": goals, "title": title, "why": why, "steps": steps,
-                      "cta": {"label": cta_label, "href": cta_href}, "impact": impact, "score": score})
+                      "cta": {"label": cta_label, "href": cta_href}, "impact": impact, "score": score,
+                      "action": action})
 
     avg = k["avg_spend_per_visit"] or 0
     peak, quiet = _peak_and_quiet(result)
@@ -724,12 +807,18 @@ def build_plays(result):
          impact=(f"+{max(1, round(k['new_gamers'] * 0.15))} returning gamers / period ≈ {_inr(max(1, round(k['new_gamers'] * 0.15)) * avg)}"
                  if k["new_gamers"] and avg else None),
          score=85 if (g["repeat_rate"] is not None and g["repeat_rate"] < 40) else 55)
+    evening = _quiet_block(result, 3, min_start=17, max_start=21) or quiet
+    squad_offer = offer_action(
+        result, f"Squad night {WEEKDAYS[evening[1]][:3]} {_span_label(evening[2], evening[3])}",
+        "Bring a friend: discounted play on squad night. Created from Hash insights.",
+        weekday=evening[1], start_hour=evening[2], end_hour=evening[3], discount_pct=25) if evening else None
     play("bring-a-friend", ["new"], "Run a 'bring a friend' squad night",
-         "Friends of your regulars are the cheapest new gamers you can get.",
+         ("Friends of your regulars are the cheapest new gamers you can get."
+          + (f" {WEEKDAYS[evening[1]]} {_span_label(evening[2], evening[3])} is your quietest evening." if evening else "")),
          ["Pick your quietest evening and announce: book 2 seats, get the 2nd hour half price.",
           "Post it on Instagram and pin it for the week.",
           "Ask staff to mention it to every regular at check-in."],
-         "Create an offer", "/console-pricing", score=60)
+         "Create an offer", "/console-pricing", score=60, action=squad_offer)
     play("tournament", ["new", "return"], "Host a small monthly tournament",
          (f"{max(result['console_types'], key=lambda t: t['sessions'])['name']} is your most played setup."
           if result["console_types"] else "Tournaments bring groups who then return for practice."),
@@ -760,7 +849,8 @@ def build_plays(result):
              ["Create a monthly or 10-hour pass priced at about 15% below what a regular spends.",
               "Offer it at the desk to anyone on their 3rd visit.",
               "Remind pass holders when hours are running low."],
-             "Create a pass", "/pass", score=75 if (result["setup"] or {}).get("active_passes") == 0 else 45)
+             "Create a pass", "/pass", score=75 if (result["setup"] or {}).get("active_passes") == 0 else 45,
+             action=pass_action(result))
     play("reviews", ["new", "return"], "Ask happy gamers for a review",
          (f"You have {(result.get('reviews') or {}).get('total', 0)} reviews"
           + (f" averaging {(result.get('reviews') or {}).get('average', 0):.1f}." if (result.get('reviews') or {}).get('total') else ".")),
@@ -776,7 +866,10 @@ def build_plays(result):
               "Target students: post it as 'after-class hour'.",
               "Check this page in 2 weeks; the block should get warmer."],
              "Create the offer", "/console-pricing",
-             impact=f"2 extra sessions a week ≈ {_inr(avg * 2 * 4 * 0.75)} / month" if avg else None, score=80)
+             impact=f"2 extra sessions a week ≈ {_inr(avg * 2 * 4 * 0.75)} / month" if avg else None, score=80,
+             action=offer_action(result, f"Happy hour {WEEKDAYS[quiet[1]][:3]} {_span_label(quiet[2], quiet[3])}",
+                                 "Discounted play in a quiet window. Created from Hash insights.",
+                                 weekday=quiet[1], start_hour=quiet[2], end_hour=quiet[3]))
     if peak and peak[0] >= 80:
         play("peak-pricing", ["spend"], f"Charge a little more at peak ({WEEKDAYS[peak[1]]} {_hour_label(peak[2])})",
              f"You are {peak[0]:.0f}% full then. Gamers who want that slot will pay a small premium.",
@@ -791,7 +884,10 @@ def build_plays(result):
         play("underused", ["quiet"], f"Promote your {t['name']} setup",
              f"{t['name']} is only {t['utilization']:.0f}% used.",
              ["Add popular titles for it in the Game Library.", "Run a launch-week offer just for this setup."],
-             "Open game library", "/games", score=55)
+             "Open game library", "/games", score=55,
+             action=offer_action(result, f"{t['name']} launch week"[:100],
+                                 f"7 days of discounted {t['name']} play. Created from Hash insights.",
+                                 days=7, discount_pct=20, game_names=[t["name"]]))
 
     # Spend per visit
     fnb_rate = result["fnb"]["attach_rate"]
