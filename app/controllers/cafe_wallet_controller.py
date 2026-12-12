@@ -666,7 +666,13 @@ def agent_session():
     from app.services.session_extensions import ready, RuntimeSession, seen, dispatch
     if row and ready():
         runtime=RuntimeSession.query.filter_by(source_kind='self_qr',source_id=row.id,ended_at=None).first()
-        if runtime:
+        # The lock screen polls this every few seconds. It proves the kiosk app
+        # is running, not that anyone is playing: the PC locks at the paid end
+        # (it only plays until reserved_until). Counting the poll as a heartbeat
+        # after that end metered a locked PC as overtime all night. Past the
+        # paid end only the playing timer's own heartbeat (/api/kiosk/session)
+        # keeps the meter running.
+        if runtime and datetime.utcnow()<runtime.reserved_until:
             seen(runtime);db.session.commit();dispatch()
     return jsonify(command(row) if row else None)
 
