@@ -14,6 +14,14 @@ from app.services.cafe_wallet_service import CafeError
 bp_kiosk_pc_settings = Blueprint('kiosk_pc_settings', __name__)
 
 
+@bp_kiosk_pc_settings.errorhandler(CafeError)
+def cafe_error(error):
+    # Without this the app-wide Exception handler turned e.g. "needs the migration" (503) into a 500.
+    from app.extension.extensions import db
+    db.session.rollback()
+    return jsonify(error=error.message), error.status
+
+
 @bp_kiosk_pc_settings.after_request
 def private_response(response):
     response.headers['Cache-Control'] = 'private, no-store'
