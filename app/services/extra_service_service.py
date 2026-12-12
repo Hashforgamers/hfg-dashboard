@@ -561,6 +561,141 @@ class ExtraServiceService:
             return {'success': False, 'error': str(e)}, 500
 
     @staticmethod
+    def update_menu_item(vendor_id, category_id, menu_id, data, image_file=None):
+        """Edit an existing menu item: name, price, description, stock settings and image."""
+        try:
+            data = data or {}
+            menu_item = db.session.query(ExtraServiceMenu).join(
+                ExtraServiceCategory
+            ).filter(
+                ExtraServiceMenu.id == menu_id,
+                ExtraServiceMenu.category_id == category_id,
+                ExtraServiceCategory.vendor_id == vendor_id,
+                ExtraServiceCategory.is_active == True
+            ).first()
+
+            if not menu_item:
+                return {'success': False, 'error': 'Menu item not found'}, 404
+
+            category = menu_item.category
+
+            if 'name' in data and data.get('name') is not None:
+                name = str(data.get('name')).strip()
+                if not name:
+                    return {'success': False, 'error': 'Menu item name is required'}, 400
+                if len(name) > 255:
+                    return {'success': False, 'error': 'Menu item name must be 255 characters or fewer'}, 400
+                duplicate = db.session.query(ExtraServiceMenu.id).filter(
+                    ExtraServiceMenu.category_id == category_id,
+                    ExtraServiceMenu.id != menu_item.id,
+                    ExtraServiceMenu.is_active == True,
+                    ExtraServiceMenu.name.ilike(name)
+                ).first()
+                if duplicate:
+                    return {'success': False, 'error': 'Menu item name already exists in this category'}, 400
+                menu_item.name = name
+
+            if 'price' in data and data.get('price') not in (None, ''):
+                try:
+                    price = float(data.get('price'))
+                except (TypeError, ValueError):
+                    return {'success': False, 'error': 'Invalid price format'}, 400
+                if price < 0:
+                    return {'success': False, 'error': 'Price must be non-negative'}, 400
+                menu_item.price = price
+
+            if 'description' in data and data.get('description') is not None:
+                description = str(data.get('description')).strip()
+                if len(description) > 500:
+                    return {'success': False, 'error': 'Description must be 500 characters or fewer'}, 400
+                menu_item.description = description
+
+            if 'stock_unit' in data and data.get('stock_unit') is not None:
+                stock_unit = str(data.get('stock_unit')).strip() or 'units'
+                if len(stock_unit) > 32:
+                    return {'success': False, 'error': 'stock_unit must be 32 characters or fewer'}, 400
+                menu_item.stock_unit = stock_unit
+
+            if 'low_stock_threshold' in data:
+                threshold = data.get('low_stock_threshold')
+                if threshold in (None, ''):
+                    threshold = 0
+                try:
+                    threshold = int(threshold)
+                except (TypeError, ValueError):
+                    return {'success': False, 'error': 'low_stock_threshold must be an integer'}, 400
+                if threshold < 0:
+                    return {'success': False, 'error': 'low_stock_threshold cannot be negative'}, 400
+                menu_item.low_stock_threshold = threshold
+
+            if 'stock_quantity' in data and data.get('stock_quantity') not in (None, ''):
+                try:
+                    stock_quantity = int(data.get('stock_quantity'))
+                except (TypeError, ValueError):
+                    return {'success': False, 'error': 'stock_quantity must be an integer'}, 400
+                if stock_quantity < 0:
+                    return {'success': False, 'error': 'stock_quantity cannot be negative'}, 400
+                menu_item.stock_quantity = stock_quantity
+
+            remove_image = str(data.get('remove_image') or '').strip().lower() in {'1', 'true', 'yes'}
+            old_public_ids = []
+            if (image_file and image_file.filename) or remove_image:
+                if image_file and image_file.filename:
+                    upload_result = CloudinaryMenuImageService.upload_menu_item_image(
+                        image_file=image_file,
+                        vendor_id=vendor_id,
+                        category_name=category.name if category else '',
+                        item_name=menu_item.name
+                    )
+                    if not upload_result.get('success'):
+                        db.session.rollback()
+                        return {'success': False, 'error': upload_result.get('error') or 'Image upload failed'}, 502
+                old_public_ids = [img.public_id for img in menu_item.images if img.public_id]
+                # delete-orphan cascade removes the old rows
+                menu_item.images = []
+                if image_file and image_file.filename:
+                    menu_item.images.append(ExtraServiceMenuImage(
+                        image_url=upload_result['url'],
+                        public_id=upload_result['public_id']
+                    ))
+
+            db.session.commit()
+
+            for public_id in old_public_ids:
+                try:
+                    CloudinaryMenuImageService.delete_menu_image(public_id)
+                except Exception:
+                    current_app.logger.warning(f"Could not delete old menu image {public_id}")
+
+            return {
+                'success': True,
+                'message': 'Menu item updated successfully',
+                'menu_item': {
+                    'id': menu_item.id,
+                    'name': menu_item.name,
+                    'price': float(menu_item.price),
+                    'description': menu_item.description or '',
+                    'category_id': menu_item.category_id,
+                    'is_active': bool(menu_item.is_active),
+                    'stock_quantity': int(menu_item.stock_quantity) if menu_item.stock_quantity is not None else None,
+                    'stock_unit': menu_item.stock_unit or 'units',
+                    'low_stock_threshold': int(menu_item.low_stock_threshold or 0),
+                    'is_low_stock': bool(
+                        menu_item.stock_quantity is not None
+                        and int(menu_item.stock_quantity) <= int(menu_item.low_stock_threshold or 0)
+                    ),
+                    'images': [
+                        {'id': img.id, 'image_url': img.image_url, 'public_id': img.public_id}
+                        for img in menu_item.images
+                    ],
+                }
+            }, 200
+        except Exception as e:
+            db.session.rollback()
+            current_app.logger.error(f"Error updating menu item {menu_id} for vendor {vendor_id}: {str(e)}")
+            return {'success': False, 'error': str(e)}, 500
+
+    @staticmethod
     def update_menu_item_status(vendor_id, category_id, menu_id, is_active):
         """Activate/deactivate a menu item."""
         try:
