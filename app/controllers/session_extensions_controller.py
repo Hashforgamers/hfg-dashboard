@@ -122,6 +122,7 @@ def pc_settings_marker(vendor_id,link=None):
             if pc_remote.ready():
                 pc_remote.touch(link)
                 marker['pc_commands_pending']=pc_remote.pending_count(link)
+                marker['console_name']=pc_remote.station_name(link)
         except Exception:
             db.session.rollback()
     return marker

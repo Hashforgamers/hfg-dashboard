@@ -276,3 +276,30 @@ def test_migration_is_repeatable(api):
             raw.cursor().execute((ROOT / 'sql' / '20261212_pc_remote_management.sql').read_text()); raw.commit()
         finally:
             raw.close()
+
+
+def test_rename_station_and_windows_name(api):
+    e = api
+    with e.app.app_context():
+        e.db.session.execute(text('ALTER TABLE consoles ADD COLUMN IF NOT EXISTS model_number varchar(50)'))
+        e.db.session.commit()
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL + ['rename_pc']))
+        got = client.put('/api/cafe/1/pc-fleet/1/name', headers=owner, json={'name': '  PC   08 VIP ', 'windows_name': True})
+        assert got.status_code == 200, got.json
+        assert got.json['console_name'] == 'PC 08 VIP' and got.json['previous_name'] == 'PC 1'
+        assert got.json['windows']['commands'][0]['params'] == {'name': 'PC-08-VIP'}
+        renamed = [d for ev, d, kw in e.sent if ev == 'kiosk.station.renamed' and kw.get('room') == 'kiosk_link_1']
+        assert renamed and renamed[0]['console_name'] == 'PC 08 VIP'
+        fleet = client.get('/api/cafe/1/pc-fleet', headers=owner).json
+        assert next(i for i in fleet['items'] if i['console_id'] == 1)['console_name'] == 'PC 08 VIP'
+        assert client.get('/api/kiosk/session', headers=PC1).json.get('console_name', 'PC 08 VIP') == 'PC 08 VIP'
+        staff = auth(staff_token(e, 'staff'))
+        assert client.put('/api/cafe/1/pc-fleet/1/name', headers=staff, json={'name': 'X', 'windows_name': True}).status_code == 403
+        assert client.put('/api/cafe/1/pc-fleet/1/name', headers=staff, json={'name': 'Front row 1'}).status_code == 200
+        assert client.put('/api/cafe/1/pc-fleet/1/name', headers=owner, json={'name': ' '}).status_code == 400
+        assert client.put('/api/cafe/1/pc-fleet/9/name', headers=owner, json={'name': 'x'}).status_code == 404
+        for bad in ('12345', 'a b', 'TOO-LONG-NAME-123'):
+            assert client.post('/api/cafe/1/pc-commands', headers=owner, json={
+                'action': 'rename_pc', 'console_ids': [1], 'params': {'name': bad}}).status_code == 400
+        assert e.service.windows_name('08') == 'PC-08' and e.service.windows_name('Gaming PC #12 (VIP)') == 'Gaming-PC-12-VI'

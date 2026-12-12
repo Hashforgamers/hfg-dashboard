@@ -443,13 +443,19 @@ def save_report(link, data):
 
 def _console_names(vendor_id):
     from app.models.console import Console
+    # Same station name the dashboard and the PC's QR show (consoles.model_number), else "PC <number>".
+    saved = {}
+    try:
+        saved = {r[0]: str(r[1] or '').strip() for r in db.session.execute(
+            text('SELECT id, model_number FROM consoles WHERE vendor_id=:v'), {'v': vendor_id}).all()}
+    except Exception:
+        db.session.rollback()
     names = {}
     for console in Console.query.filter_by(vendor_id=vendor_id).all():
         kind = (getattr(console, 'console_type', None) or 'pc').lower()
         if kind != 'pc':
             continue
-        name = getattr(console, 'console_name', None)
-        names[console.id] = name or f"PC {getattr(console, 'console_number', None) or console.id}"
+        names[console.id] = saved.get(console.id) or f"PC {getattr(console, 'console_number', None) or console.id}"
     return names
 
 

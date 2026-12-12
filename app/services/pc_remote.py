@@ -181,6 +181,25 @@ def _p_screen_watch(params):
             'max_width': _int(params.get('max_width'), 'max_width', 320, 1280, default=640)}
 
 
+HOSTNAME = re.compile(r'^(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$')
+
+
+def windows_name(name):
+    """A valid Windows computer name from a station name: "PC 08" -> "PC-08" (max 15, letters/digits/hyphens)."""
+    value = re.sub(r'[^A-Za-z0-9-]+', '-', str(name or '')).strip('-')
+    value = re.sub(r'-{2,}', '-', value)[:15].strip('-')
+    if not value or value.isdigit():
+        value = ('PC-' + value)[:15].strip('-')
+    return value
+
+
+def _p_rename_pc(params):
+    name = params.get('name')
+    if not isinstance(name, str) or not HOSTNAME.match(name):
+        raise CafeError('Windows computer name: up to 15 letters, numbers or hyphens, not only numbers')
+    return {'name': name.upper()}
+
+
 def _p_screenshot(params):
     return {'max_width': _int(params.get('max_width'), 'max_width', 320, 1920, default=1280)}
 
@@ -203,6 +222,8 @@ ACTIONS = {
     'restart_pc':         ('Restart PC', 'power', 'manager', 'refuse', _no_params, 10),
     'shutdown_pc':        ('Shut down PC', 'power', 'manager', 'refuse', _no_params, 10),
     'update_kiosk_app':   ('Update kiosk app', 'power', 'owner', 'idle', _no_params, 24 * 60),
+    # Windows computer name; Windows applies it at the next restart (the PC restarts when free).
+    'rename_pc':          ('Rename Windows computer', 'pc', 'manager', 'idle', _p_rename_pc, 24 * 60),
     # Maintenance
     'cleanup_disk':       ('Clean up disk', 'maintenance', 'manager', 'idle', _p_cleanup, 24 * 60),
     'disk_check':         ('Check disk health', 'maintenance', 'staff', 'allow', _no_params, 30),
@@ -597,6 +618,57 @@ def cancel(vendor_id, command_id, actor):
     result = _public(updated, _pcs(vendor_id))
     _emit(DASHBOARD_COMMAND_EVENT, _dashboard_event(result), f'vendor_{vendor_id}')
     return result
+
+
+def rename_station(vendor_id, console_id, data, actor, role):
+    """Renames the station everywhere (dashboard, kiosk lock screen/QR, bookings) and, if asked,
+    the PC's Windows computer name too. The station name is consoles.model_number, the same field
+    Gaming Stations edits."""
+    if not isinstance(data, dict):
+        raise CafeError('Supply a JSON object')
+    name = data.get('name')
+    if not isinstance(name, str) or not name.strip():
+        raise CafeError('Enter a name for the PC')
+    name = ' '.join(name.split())
+    if len(name) > 50:
+        raise CafeError('The name can be at most 50 characters')
+    row = db.session.execute(text('SELECT console_number, model_number FROM consoles WHERE id=:c AND vendor_id=:v FOR UPDATE'),
+                             {'c': console_id, 'v': vendor_id}).mappings().first()
+    if not row:
+        raise CafeError('That PC does not belong to this cafe', 404)
+    old = str(row['model_number'] or '').strip() or f"PC {row['console_number']}"
+    also_windows = data.get('windows_name', False)
+    if type(also_windows) is not bool:
+        raise CafeError('windows_name must be true or false')
+    if also_windows and not role_allows(role, 'manager'):
+        raise CafeError('Only a manager or the owner can rename the Windows computer', 403)
+    db.session.execute(text('UPDATE consoles SET model_number=:n WHERE id=:c AND vendor_id=:v'),
+                       {'n': name, 'c': console_id, 'v': vendor_id})
+    from app.services.cafe_wallet_service import audit
+    audit(vendor_id, actor, 'pc.renamed', {'console_id': console_id, 'from': old, 'to': name})
+    db.session.commit()
+    link_id = _links(vendor_id).get(console_id)
+    payload = {'vendor_id': vendor_id, 'console_id': console_id, 'console_name': name, 'server_time': stamp(utcnow())}
+    if link_id:
+        _emit('kiosk.station.renamed', payload, f'kiosk_link_{link_id}')
+    _emit('pc.inventory.updated', payload, f'vendor_{vendor_id}')
+    result = {'console_id': console_id, 'console_name': name, 'previous_name': old, 'windows': None}
+    if also_windows and ready():
+        try:
+            result['windows'] = create(vendor_id, actor, role, {'action': 'rename_pc', 'console_ids': [console_id],
+                                                                'params': {'name': windows_name(name)}})
+        except CafeError as error:
+            result['windows'] = {'error': error.message}
+    return result
+
+
+def station_name(link):
+    """Name of this PC's station, for the kiosk heartbeat."""
+    row = db.session.execute(text('SELECT console_number, model_number FROM consoles WHERE id=:c'),
+                             {'c': link.console_id}).mappings().first()
+    if not row:
+        return None
+    return str(row['model_number'] or '').strip() or f"PC {row['console_number']}"
 
 
 # ----------------------------------------------------------------- kiosk: commands
