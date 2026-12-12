@@ -878,3 +878,24 @@ def test_floor_projection_uses_runtime_billing_not_prorated_original_end(env):
         assert live[qr.id]['ends_at']==engine().snapshot(row)['reserved_until']
         assert live[qr.id]['kind']=='wallet' and live[qr.id]['state']=='active'
         assert c.floor_projection([])=={}
+
+
+def test_lock_screen_poll_after_paid_end_is_not_play(env):
+    # The PC locks at reserved_until; its lock screen keeps polling
+    # /api/cafe/agent/session. That poll used to refresh last_seen_at, so a
+    # locked PC was metered as overtime for hours (kid session left overnight).
+    e=env
+    with e.app.app_context():
+        row,qr=active(e);client=e.app.test_client()
+        start=row.started_at;now=datetime.utcnow()
+        row.reserved_until=now-timedelta(hours=19);row.last_seen_at=now-timedelta(hours=19);e.db.session.commit()
+        assert client.get('/api/cafe/agent/session',headers=auth('agent-secret')).status_code==200
+        e.db.session.refresh(row)
+        assert row.last_seen_at<=now-timedelta(hours=19)+timedelta(seconds=1)
+        c=engine();c.meter_overrun(row,datetime.utcnow());e.db.session.commit()
+        over=[p for p in c.segments(row) if p.is_overrun]
+        assert over and all(p.ends_at<=row.reserved_until+c.OFFLINE_GRACE+timedelta(seconds=1) for p in over)
+        # During paid time the poll still counts as the kiosk being there.
+        row.reserved_until=datetime.utcnow()+timedelta(minutes=20);e.db.session.commit()
+        client.get('/api/cafe/agent/session',headers=auth('agent-secret'));e.db.session.refresh(row)
+        assert row.last_seen_at>now-timedelta(minutes=1)
