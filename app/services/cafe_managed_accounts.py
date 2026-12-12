@@ -18,9 +18,9 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from app.extension.extensions import db
 from app.models.cafe_managed_account import CafeManagedAccount, CafeManagedLoginAttempt
 from app.services.cafe_wallet_service import CafeError, audit
+from app.services import form_validation as fv
 
 USERNAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{2,23}$')
-PHONE_RE = re.compile(r'^\+?[0-9 ()-]{7,20}$')
 PASSWORD_MIN, PASSWORD_MAX = 6, 64
 # Reserved, never-routable TLD (RFC 2606): no mail can ever reach a real inbox.
 PLACEHOLDER_EMAIL_DOMAIN = 'managed.hashforgamers.invalid'
@@ -89,10 +89,23 @@ def _text(value, name, maximum, required=False):
 
 
 def _phone(value):
+    """Guardian mobile as 10 digits (Indian mobile, +91 / 0 prefix allowed), or None."""
     value = _text(value, 'Guardian phone', 20)
-    if value and not PHONE_RE.fullmatch(value):
-        raise ManagedError('Enter a valid guardian phone number', 400, 'invalid_request')
-    return value
+    try:
+        return fv.indian_mobile(value, label='Guardian phone')
+    except fv.FieldInvalid as err:
+        raise ManagedError(str(err), 400, 'invalid_request')
+
+
+def _person(value, name, maximum, required=False):
+    """A person's name: letters required, single-spaced, no junk (see form_validation.name)."""
+    value = _text(value, name, maximum, required=required)
+    if value is None:
+        return None
+    try:
+        return fv.name(value, label=name, max_len=maximum)
+    except fv.FieldInvalid as err:
+        raise ManagedError(str(err), 400, 'invalid_request')
 
 
 def _bool(value, name, default):
@@ -141,7 +154,7 @@ def create_account(vendor_id, body, actor):
     if not isinstance(body, dict):
         raise ManagedError('Invalid request body')
     username, username_key = normalize_username(body.get('username'))
-    display_name = _text(body.get('display_name'), 'Name', 80, required=True)
+    display_name = _person(body.get('display_name'), 'Name', 80, required=True)
     supplied = body.get('password')
     password = validate_password(supplied) if supplied not in (None, '') else generate_password()
     _vendor_lock(vendor_id)
@@ -157,7 +170,7 @@ def create_account(vendor_id, body, actor):
         display_name=display_name, password_hash=generate_password_hash(password),
         must_change_password=_bool(body.get('require_password_change'), 'require_password_change', False),
         password_changed_at=now, is_minor=_bool(body.get('is_minor'), 'is_minor', True),
-        guardian_name=_text(body.get('guardian_name'), 'Guardian name', 120),
+        guardian_name=_person(body.get('guardian_name'), 'Guardian name', 120),
         guardian_phone=_phone(body.get('guardian_phone')), notes=_text(body.get('notes'), 'Notes', 500),
         status='active', failed_attempts=0, created_by_id=actor['id'], created_by_name=actor['name'],
         created_at=now, updated_at=now)
@@ -185,9 +198,9 @@ def update_account(vendor_id, user_id, body, actor):
     row = get_account(vendor_id, user_id, lock=True)
     changes = {}
     if 'display_name' in body:
-        changes['display_name'] = _text(body['display_name'], 'Name', 80, required=True)
+        changes['display_name'] = _person(body['display_name'], 'Name', 80, required=True)
     if 'guardian_name' in body:
-        changes['guardian_name'] = _text(body['guardian_name'], 'Guardian name', 120)
+        changes['guardian_name'] = _person(body['guardian_name'], 'Guardian name', 120)
     if 'guardian_phone' in body:
         changes['guardian_phone'] = _phone(body['guardian_phone'])
     if 'notes' in body:

@@ -329,11 +329,22 @@ def get_wallet(vendor_id, user_id):
                    ledger=[serialize(e) for e in entries])
 
 
+# One desk top-up or correction moves at most ₹1,00,000 (the dashboard form has the same cap).
+DESK_MAX_PAISE = 10_000_000
+
+
+def _desk_amount_cap(amount):
+    if type(amount) is int and abs(amount) > DESK_MAX_PAISE:
+        raise CafeError('Amount must be at most ₹1,00,000 at a time')
+
+
 @bp_cafe.post('/<int:vendor_id>/wallets/<int:user_id>/topups')
 @jwt_required()
 def desk_topup(vendor_id, user_id):
     actor = staff_actor(vendor_id, 'wallet.topup')
-    entry = topup(vendor_id, user_id, request.get_json(silent=True) or {}, actor)
+    body = request.get_json(silent=True) or {}
+    _desk_amount_cap(body.get('amount'))
+    entry = topup(vendor_id, user_id, body, actor)
     db.session.commit()
     return jsonify(serialize(entry))
 
@@ -864,6 +875,7 @@ def adjust_wallet(vendor_id, user_id):
     actor = staff_actor(vendor_id, 'wallet.adjust')
     body = request.get_json(silent=True) or {}
     amount = integer(body.get('amount'), -100000000, 100000000)
+    _desk_amount_cap(amount)
     reason = str(body.get('reason') or '').strip()
     if not amount or not 3 <= len(reason) <= 500:
         raise CafeError('A nonzero amount and adjustment reason are required')

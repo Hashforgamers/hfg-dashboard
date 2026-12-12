@@ -8,6 +8,7 @@ from app.services.cloudinary_services import CloudinaryMenuImageService
 
 from flask import current_app
 from sqlalchemy.orm import joinedload
+from app.services import form_validation as fv
 
 class ExtraServiceService:
 
@@ -204,6 +205,11 @@ class ExtraServiceService:
 
             if not name:
                 return {'error': 'Category name is required'}, 400
+            try:
+                name = fv.name(name, label='Category name', max_len=50)
+                fv.text(description, label='Description', max_len=200)
+            except fv.FieldInvalid as err:
+                return {'error': str(err)}, 400
 
             # Check if category name already exists for this vendor
             existing = db.session.query(ExtraServiceCategory).filter(
@@ -291,6 +297,12 @@ class ExtraServiceService:
 
             if not name:
                return {'error': 'Menu item name is required'}, 400
+            try:
+                name = fv.name(name, label='Item name', max_len=80)
+                fv.money(price, label='Price')
+                fv.text(description, label='Description', max_len=500)
+            except fv.FieldInvalid as err:
+                return {'error': str(err)}, 400
 
             try:
                 price = float(price)
@@ -583,8 +595,10 @@ class ExtraServiceService:
                 name = str(data.get('name')).strip()
                 if not name:
                     return {'success': False, 'error': 'Menu item name is required'}, 400
-                if len(name) > 255:
-                    return {'success': False, 'error': 'Menu item name must be 255 characters or fewer'}, 400
+                try:
+                    name = fv.name(name, label='Item name', max_len=80)
+                except fv.FieldInvalid as err:
+                    return {'success': False, 'error': str(err)}, 400
                 duplicate = db.session.query(ExtraServiceMenu.id).filter(
                     ExtraServiceMenu.category_id == category_id,
                     ExtraServiceMenu.id != menu_item.id,
@@ -596,6 +610,10 @@ class ExtraServiceService:
                 menu_item.name = name
 
             if 'price' in data and data.get('price') not in (None, ''):
+                try:
+                    fv.money(data.get('price'), label='Price')
+                except fv.FieldInvalid as err:
+                    return {'success': False, 'error': str(err)}, 400
                 try:
                     price = float(data.get('price'))
                 except (TypeError, ValueError):

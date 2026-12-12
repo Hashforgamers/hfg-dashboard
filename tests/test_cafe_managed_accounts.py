@@ -39,7 +39,7 @@ def m(env, monkeypatch):
 
 def create(client, headers, **body):
     payload = dict(display_name='Aarav Kid', username='Aarav_07', password='rocket42',
-                   guardian_name='Priya', guardian_phone='+91 98765 43210')
+                   guardian_name='Priya', guardian_phone='+91 98123 45678')
     payload.update(body)
     return client.post('/api/cafe/1/managed-accounts', headers=headers, json=payload)
 
@@ -172,6 +172,12 @@ def test_generated_password_and_validation(m):
     assert create(client, headers, username='kid three').json['code'] == 'invalid_username'
     assert create(client, headers, username='kid3', password='12345').json['code'] == 'weak_password'
     assert create(client, headers, username='kid4', guardian_phone='call me').status_code == 400
+    too_long = create(client, headers, username='kid5', guardian_phone='98547586558998555')
+    assert too_long.status_code == 400 and '10-digit Indian mobile' in too_long.json['error']
+    assert create(client, headers, username='kid6', display_name='12345').status_code == 400
+    assert create(client, headers, username='kid7', guardian_name='!!!!').status_code == 400
+    ok = create(client, headers, username='kid8', guardian_phone='098123 45678').json['account']
+    assert ok['guardian_phone'] == '9812345678'
 
 
 def test_managed_kid_pays_from_cafe_wallet_at_pc(m):

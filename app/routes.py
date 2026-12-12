@@ -16,6 +16,7 @@ from app.extension.extensions import db
 from sqlalchemy import cast, Date, text, func
 from sqlalchemy import case
 from app.services.console_service import ConsoleService
+from app.services import form_validation as fv
 
 from .models.console import Console
 from .models.availableGame import AvailableGame, available_game_console
@@ -5167,6 +5168,24 @@ def update_business_details(vendor_id):
         if not vendor:
             return jsonify({'success': False, 'message': 'Vendor not found'}), 404
 
+        # Reject junk before anything is written (same rules as the Settings form).
+        try:
+            if data.get("phone"):
+                fv.phone_or_landline(data.get("phone"), label="Phone")
+            if data.get("email"):
+                fv.email(data.get("email"))
+            if data.get("website"):
+                fv.website(data.get("website"))
+            if data.get("address"):
+                fv.text(data.get("address"), label="Address", min_len=10, max_len=300)
+            if data.get("businessName"):
+                fv.name(data.get("businessName"), label="Business name", max_len=120)
+            if data.get("pincode"):
+                if not re.match(r"^[1-9]\d{5}$", str(data.get("pincode")).strip()):
+                    raise fv.FieldInvalid("PIN code must be 6 digits")
+        except fv.FieldInvalid as err:
+            return jsonify(success=False, message=str(err)), 400
+
         # Public branding is independent of the registered business name.
         if "displayName" in data:
             raw_name = data["displayName"]
@@ -6422,6 +6441,26 @@ def _normalize_pass_type_id(value):
     return value
 
 
+def _pass_field_problem(data, hour_based):
+    """The first invalid pass field in data (only the keys present), or None. Same rules as the dashboard form."""
+    try:
+        if 'name' in data:
+            fv.name(data.get('name'), label='Pass name', max_len=80)
+        if 'price' in data:
+            fv.money(data.get('price'), label='Price', allow_zero=False)
+        if 'days_valid' in data:
+            fv.whole(data.get('days_valid'), label='Validity (days)', minimum=1, maximum=3650)
+        if 'description' in data and data.get('description') is not None:
+            fv.text(data.get('description'), label='Description', max_len=300)
+        if hour_based and 'total_hours' in data:
+            hours = fv.money(data.get('total_hours'), label='Total hours', allow_zero=False, maximum=fv.Decimal('2000'))
+            if hours is None:
+                raise fv.FieldInvalid('Total hours is required')
+    except fv.FieldInvalid as err:
+        return str(err)
+    return None
+
+
 @dashboard_service.route('/vendor/<int:vendor_id>/passes', methods=['POST'])  # ✅ FIXED: Removed /create
 def create_vendor_pass(vendor_id):
     """Create new pass (date-based or hour-based)"""
@@ -6438,6 +6477,9 @@ def create_vendor_pass(vendor_id):
         pass_mode = data['pass_mode']
         if pass_mode not in ['date_based', 'hour_based']:
             return jsonify({'error': 'Invalid pass_mode. Must be date_based or hour_based'}), 400
+        problem = _pass_field_problem(data, pass_mode == 'hour_based')
+        if problem:
+            return jsonify({'error': problem}), 400
         
         # Validate hour-based specific fields
         hour_calculation_mode = None
@@ -6506,11 +6548,14 @@ def update_vendor_pass(vendor_id, pass_id):
         if not cafe_pass:
             return jsonify({'error': 'Pass not found'}), 404
         
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
+        problem = _pass_field_problem(data, cafe_pass.pass_mode == 'hour_based')
+        if problem:
+            return jsonify({'error': problem}), 400
         
         # Update common fields
         if 'name' in data:
-            cafe_pass.name = data['name']
+            cafe_pass.name = " ".join(str(data['name']).split())
         if 'price' in data:
             cafe_pass.price = float(data['price'])
         if 'description' in data:
