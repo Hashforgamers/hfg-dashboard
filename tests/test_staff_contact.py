@@ -32,23 +32,23 @@ def test_create_requires_phone_or_email(security):
 
 def test_two_employees_with_same_name_are_allowed_when_contacts_differ(security):
     client, headers = security.test_client(), _headers()
-    first = _create(client, headers, name='Akash', phone='98765 43210')
+    first = _create(client, headers, name='Akash', phone='98123 45678')
     second = _create(client, headers, name='Akash', email='Akash.K@Example.com')
     assert first.status_code == 201 and second.status_code == 201
-    assert first.get_json()['phone'] == '9876543210'
+    assert first.get_json()['phone'] == '9812345678'
     assert second.get_json()['email'] == 'akash.k@example.com'
 
     listed = client.get('/api/vendor/1/access/staff', headers=headers).get_json()
     assert [(s['name'], s['phone'], s['email']) for s in listed] == [
-        ('Akash', '9876543210', None),
+        ('Akash', '9812345678', None),
         ('Akash', None, 'akash.k@example.com'),
     ]
 
 
 def test_phone_and_email_are_unique_per_cafe(security):
     client, headers = security.test_client(), _headers()
-    assert _create(client, headers, name='Akash', phone='9876543210', email='a@example.com').status_code == 201
-    clash_phone = _create(client, headers, name='Ravi', phone='98765-43210')
+    assert _create(client, headers, name='Akash', phone='9812345678', email='a@example.com').status_code == 201
+    clash_phone = _create(client, headers, name='Ravi', phone='98123-45678')
     assert clash_phone.status_code == 409
     assert clash_phone.get_json()['error'] == 'Akash already uses this phone'
     assert _create(client, headers, name='Ravi', email='A@Example.com').status_code == 409
@@ -56,7 +56,10 @@ def test_phone_and_email_are_unique_per_cafe(security):
 
 def test_invalid_contact_is_rejected(security):
     client, headers = security.test_client(), _headers()
-    assert _create(client, headers, name='Akash', phone='12345').get_json()['error'] == 'phone must have 10 to 15 digits'
+    assert _create(client, headers, name='Akash', phone='12345').get_json()['error'] == 'phone must be a valid 10-digit Indian mobile number'
+    assert _create(client, headers, name='Akash', phone='98547586558998555').status_code == 400
+    assert _create(client, headers, name='Akash', phone='9999999999').status_code == 400
+    assert _create(client, headers, name='12345', phone='9812345678').get_json()['error'] == 'name must contain letters and no special characters like < >'
     assert _create(client, headers, name='Akash', email='not-an-email').get_json()['error'] == 'email is not valid'
 
 

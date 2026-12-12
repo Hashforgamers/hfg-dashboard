@@ -145,17 +145,36 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def normalize_staff_phone(value) -> Optional[str]:
-    """Return a phone number as digits (with an optional leading +), or None when blank.
+    """Return an Indian mobile as 10 digits, or None when blank.
 
-    Raises ValueError when the value is not 10 to 15 digits.
+    Accepts +91 / 91 / 0 in front and spaces or dashes (same rule as hash-dashboard lib/validation.ts).
+    Raises ValueError for anything else, such as 17 digits or a placeholder like 9999999999.
     """
     raw = str(value or "").strip()
     if not raw:
         return None
     digits = re.sub(r"\D", "", raw)
-    if not 10 <= len(digits) <= 15:
-        raise ValueError("phone must have 10 to 15 digits")
-    return f"+{digits}" if raw.startswith("+") else digits
+    if re.fullmatch(r"[+\d\s()-]+", raw):
+        if len(digits) == 12 and digits.startswith("91"):
+            digits = digits[2:]
+        elif len(digits) == 11 and digits.startswith("0"):
+            digits = digits[1:]
+        if (re.fullmatch(r"[6-9]\d{9}", digits) and not re.fullmatch(r"(\d)\1+", digits)
+                and digits not in {"1234567890", "9876543210"}):
+            return digits
+    raise ValueError("phone must be a valid 10-digit Indian mobile number")
+
+
+def normalize_staff_name(value) -> str:
+    """Single-spaced name with letters, 2-60 characters. Raises ValueError otherwise."""
+    name = " ".join(str(value or "").split())
+    if not name:
+        raise ValueError("name is required")
+    if not 2 <= len(name) <= 60:
+        raise ValueError("name must be 2 to 60 characters")
+    if not any(ch.isalpha() for ch in name) or re.search(r"[\x00-\x1f<>]", name):
+        raise ValueError("name must contain letters and no special characters like < >")
+    return name
 
 
 def normalize_staff_email(value) -> Optional[str]:

@@ -21,6 +21,7 @@ from app.services.rbac_service import (
     is_pin_in_use,
     is_valid_pin_format,
     normalize_staff_email,
+    normalize_staff_name,
     normalize_staff_phone,
     reset_role_permissions,
     set_role_permissions,
@@ -227,11 +228,11 @@ def create_staff_member(vendor_id: int):
         return gate
 
     body = request.get_json(silent=True) or {}
-    name = str(body.get("name", "")).strip()
     role = str(body.get("role", "staff")).strip().lower()
-
-    if not name:
-        return jsonify({"error": "name is required"}), 400
+    try:
+        name = normalize_staff_name(body.get("name"))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     if role not in VALID_ROLES or role == "owner":
         return jsonify({"error": "role must be staff or manager"}), 400
 
@@ -280,10 +281,11 @@ def update_staff_member(vendor_id: int, staff_id: int):
         return jsonify({"error": "Staff not found"}), 404
 
     if "name" in body:
-        name = str(body.get("name", "")).strip()
-        if not name:
+        try:
+            name = normalize_staff_name(body.get("name"))
+        except ValueError as e:
             _auth_debug("staff_update_invalid_name", vendor_id=vendor_id, staff_id=staff_id)
-            return jsonify({"error": "name cannot be empty"}), 400
+            return jsonify({"error": "name cannot be empty" if str(e) == "name is required" else str(e)}), 400
         staff.name = name
 
     if "phone" in body or "email" in body:
