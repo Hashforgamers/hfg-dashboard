@@ -27,3 +27,6 @@ firebase-admin
 
 # Cross-worker delivery of private kiosk/dashboard session events.
 redis>=5,<6
+
+# Encrypts cafe Instagram tokens at rest.
+cryptography

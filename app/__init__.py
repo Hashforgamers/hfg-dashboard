@@ -195,6 +195,8 @@ def create_app():
     install_kiosk_errors(app)
     from app.controllers.console_tv_controller import bp_console_tv
     app.register_blueprint(bp_console_tv)
+    from app.controllers.instagram_controller import register_instagram
+    register_instagram(app)
     from app.controllers.session_extensions_controller import bp_extensions
     app.register_blueprint(bp_extensions)
     from app.controllers.delay_strikes_controller import bp_delay_strikes
