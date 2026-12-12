@@ -86,10 +86,30 @@ def current_session():
             timer=state['session'],display=state['display'],station=state['station'],pending_commands=state['pendingCommands'])
     row=RuntimeSession.query.filter_by(link_id=link.id,ended_at=None).order_by(RuntimeSession.started_at.desc()).first()
     if not row:
-        return jsonify(session=None,capabilities=kiosk_capabilities(link.vendor_id),server_time=service.stamp(service.datetime.utcnow()))
+        return jsonify(session=None,capabilities=pc_capabilities(link.vendor_id),server_time=service.stamp(service.datetime.utcnow()),
+            **pc_settings_marker(link.vendor_id))
     service.seen(row)
     result=service.snapshot(row);db.session.commit();service.dispatch()
-    return jsonify(session=result,capabilities=kiosk_capabilities(link.vendor_id))
+    return jsonify(session=result,capabilities=pc_capabilities(link.vendor_id),**pc_settings_marker(link.vendor_id))
+
+def pc_capabilities(vendor_id):
+    # Additive, PC kiosks only: kiosk_settings_v1 means GET /api/kiosk/settings and
+    # the kiosk.settings.updated / kiosk.troubleshoot.requested events are live.
+    caps=kiosk_capabilities(vendor_id)
+    try:
+        from app.services import kiosk_pc_settings
+        if kiosk_pc_settings.ready(): caps.append('kiosk_settings_v1')
+    except ImportError: pass
+    return caps
+
+def pc_settings_marker(vendor_id):
+    """kiosk_settings_version on every heartbeat, so a kiosk that missed the socket event re-reads settings."""
+    try:
+        from app.services import kiosk_pc_settings
+        if not kiosk_pc_settings.ready(): return {}
+        return {'kiosk_settings_version':kiosk_pc_settings.current_version(vendor_id)}
+    except Exception:
+        db.session.rollback();return {}
 
 @bp_extensions.post('/api/kiosk/session/extension/quote')
 def extension_quote():

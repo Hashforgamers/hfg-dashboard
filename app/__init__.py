@@ -199,6 +199,8 @@ def create_app():
     app.register_blueprint(bp_extensions)
     from app.controllers.delay_strikes_controller import bp_delay_strikes
     app.register_blueprint(bp_delay_strikes)
+    from app.controllers.kiosk_pc_settings_controller import bp_kiosk_pc_settings
+    app.register_blueprint(bp_kiosk_pc_settings)
     from app.services.session_realtime import register_gamer_realtime
     register_gamer_realtime(app,socketio)
     from app.services.session_extensions import start_worker as start_extension_worker
