@@ -362,16 +362,22 @@ def init_rbac_tables_command():
             id SERIAL PRIMARY KEY,
             vendor_id INTEGER NOT NULL REFERENCES vendors(id) ON DELETE CASCADE,
             name VARCHAR(120) NOT NULL,
+            phone VARCHAR(20) NULL,
+            email VARCHAR(255) NULL,
             role VARCHAR(32) NOT NULL DEFAULT 'staff',
             pin_code VARCHAR(6) NULL,
             pin_hash VARCHAR(255) NOT NULL,
             is_active BOOLEAN NOT NULL DEFAULT TRUE,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            CONSTRAINT uq_vendor_staff_name UNIQUE (vendor_id, name)
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         """,
         "ALTER TABLE vendor_staff ADD COLUMN IF NOT EXISTS pin_code VARCHAR(6);",
+        "ALTER TABLE vendor_staff ADD COLUMN IF NOT EXISTS phone VARCHAR(20);",
+        "ALTER TABLE vendor_staff ADD COLUMN IF NOT EXISTS email VARCHAR(255);",
+        "ALTER TABLE vendor_staff DROP CONSTRAINT IF EXISTS uq_vendor_staff_name;",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_vendor_staff_phone ON vendor_staff (vendor_id, phone) WHERE phone IS NOT NULL;",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_vendor_staff_email ON vendor_staff (vendor_id, lower(email)) WHERE email IS NOT NULL;",
         "CREATE INDEX IF NOT EXISTS ix_vendor_staff_vendor_id ON vendor_staff (vendor_id);",
         "CREATE INDEX IF NOT EXISTS ix_vendor_staff_role ON vendor_staff (role);",
         """

@@ -1,7 +1,9 @@
 import random
+import re
 from typing import Dict, List, Optional
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_jwt_extended import create_access_token
+from sqlalchemy import func
 
 from app.extension.extensions import db
 from app.models.vendorStaff import VendorStaff
@@ -139,7 +141,60 @@ def generate_unique_pin(vendor_id: int) -> str:
     return str(random.randint(1000, 9999))
 
 
-def create_staff(vendor_id: int, name: str, role: str) -> dict:
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def normalize_staff_phone(value) -> Optional[str]:
+    """Return a phone number as digits (with an optional leading +), or None when blank.
+
+    Raises ValueError when the value is not 10 to 15 digits.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    digits = re.sub(r"\D", "", raw)
+    if not 10 <= len(digits) <= 15:
+        raise ValueError("phone must have 10 to 15 digits")
+    return f"+{digits}" if raw.startswith("+") else digits
+
+
+def normalize_staff_email(value) -> Optional[str]:
+    """Return a lower-cased email, or None when blank. Raises ValueError when invalid."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    if len(raw) > 255 or not _EMAIL_RE.match(raw):
+        raise ValueError("email is not valid")
+    return raw
+
+
+def find_staff_contact_conflict(
+    vendor_id: int,
+    phone: Optional[str],
+    email: Optional[str],
+    exclude_staff_id: Optional[int] = None,
+) -> Optional[str]:
+    """Return an error message when another employee of this cafe already uses the phone or email."""
+    checks = (("phone", phone, VendorStaff.phone), ("email", email, func.lower(VendorStaff.email)))
+    for label, value, column in checks:
+        if not value:
+            continue
+        query = VendorStaff.query.filter(VendorStaff.vendor_id == vendor_id, column == value)
+        if exclude_staff_id is not None:
+            query = query.filter(VendorStaff.id != exclude_staff_id)
+        other = query.first()
+        if other:
+            return f"{other.name} already uses this {label}"
+    return None
+
+
+def create_staff(
+    vendor_id: int,
+    name: str,
+    role: str,
+    phone: Optional[str] = None,
+    email: Optional[str] = None,
+) -> dict:
     if role not in VALID_ROLES or role == "owner":
         raise ValueError("role must be manager or staff")
 
@@ -148,6 +203,8 @@ def create_staff(vendor_id: int, name: str, role: str) -> dict:
         vendor_id=vendor_id,
         name=name.strip(),
         role=role,
+        phone=phone,
+        email=email,
         pin_code=pin,
         pin_hash=generate_password_hash(pin),
         is_active=True,

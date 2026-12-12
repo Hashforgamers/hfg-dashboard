@@ -15,10 +15,13 @@ from app.services.rbac_service import (
     claims_permissions,
     create_access_token_payload,
     create_staff,
+    find_staff_contact_conflict,
     generate_unique_pin,
     get_role_permissions,
     is_pin_in_use,
     is_valid_pin_format,
+    normalize_staff_email,
+    normalize_staff_phone,
     reset_role_permissions,
     set_role_permissions,
     verify_staff_pin,
@@ -233,11 +236,23 @@ def create_staff_member(vendor_id: int):
         return jsonify({"error": "role must be staff or manager"}), 400
 
     try:
-        created = create_staff(vendor_id, name, role)
+        phone = normalize_staff_phone(body.get("phone"))
+        email = normalize_staff_email(body.get("email"))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if not phone and not email:
+        return jsonify({"error": "phone or email is required"}), 400
+
+    conflict = find_staff_contact_conflict(vendor_id, phone, email)
+    if conflict:
+        return jsonify({"error": conflict}), 409
+
+    try:
+        created = create_staff(vendor_id, name, role, phone=phone, email=email)
         return jsonify(created), 201
     except IntegrityError:
         db.session.rollback()
-        return jsonify({"error": "Employee with same name already exists"}), 409
+        return jsonify({"error": "Another employee already uses this phone or email"}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -270,6 +285,20 @@ def update_staff_member(vendor_id: int, staff_id: int):
             _auth_debug("staff_update_invalid_name", vendor_id=vendor_id, staff_id=staff_id)
             return jsonify({"error": "name cannot be empty"}), 400
         staff.name = name
+
+    if "phone" in body or "email" in body:
+        try:
+            phone = normalize_staff_phone(body["phone"]) if "phone" in body else staff.phone
+            email = normalize_staff_email(body["email"]) if "email" in body else staff.email
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        if not phone and not email and staff.role != "owner":
+            return jsonify({"error": "phone or email is required"}), 400
+        conflict = find_staff_contact_conflict(vendor_id, phone, email, exclude_staff_id=staff.id)
+        if conflict:
+            return jsonify({"error": conflict}), 409
+        staff.phone = phone
+        staff.email = email
 
     if "role" in body:
         role = str(body.get("role", "")).strip().lower()
