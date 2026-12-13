@@ -21,7 +21,8 @@ def m(env, monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
         spec.loader.exec_module(module)
         return module
-    models = load('app.models.cafe_managed_account', 'app/models/cafe_managed_account.py')
+    # The wallet fixture already maps the model (kid credit needs it); reuse it.
+    models = sys.modules.get('app.models.cafe_managed_account') or load('app.models.cafe_managed_account', 'app/models/cafe_managed_account.py')
     service = load('app.services.cafe_managed_accounts', 'app/services/cafe_managed_accounts.py')
     controller = load('app.controllers.cafe_managed_accounts_controller',
                       'app/controllers/cafe_managed_accounts_controller.py')

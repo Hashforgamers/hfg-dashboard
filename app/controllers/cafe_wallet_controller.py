@@ -997,7 +997,12 @@ def staff_end_qr_session(vendor_id,session_id):
     row=end_session(session_id,actor);db.session.commit()
     from app.services.cafe_slot_reservations import notify_slot_changes
     notify_slot_changes(row)
-    return jsonify(snapshot(row))
+    payload=snapshot(row)
+    # Kid accounts: say where the unpaid due went (Gamer credit), for the End dialog.
+    from app.models.kid_credit import KidSessionCreditLink
+    link=KidSessionCreditLink.query.filter_by(vendor_id=vendor_id,session_id=row.id).first()
+    payload['kid_credit']={'open_paise':link.open_paise,'over_limit':bool(link.over_limit)} if link and link.open_paise else None
+    return jsonify(payload)
 
 
 @bp_cafe.post('/agent/session/end')

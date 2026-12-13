@@ -76,9 +76,35 @@ def create_account(vendor_id):
 def get_account(vendor_id, user_id):
     _staff(vendor_id)
     from app.models.cafe_wallet import CafeWallet
+    from app.services.kid_credit import dues_by_user
     row = managed.get_account(vendor_id, user_id)
     return _private(dict(account=managed.staff_view(row, CafeWallet.query.filter_by(
-        vendor_id=vendor_id, user_id=user_id).first())))
+        vendor_id=vendor_id, user_id=user_id).first(), dues_by_user(vendor_id, [user_id]).get(user_id, 0))))
+
+
+@bp_managed.get('/<int:vendor_id>/managed-accounts/<int:user_id>/dues')
+@jwt_required()
+def account_dues(vendor_id, user_id):
+    """Unpaid kid PC sessions on this kid's Gamer credit account, newest first."""
+    _staff(vendor_id)
+    from app.services.kid_credit import history
+    managed.get_account(vendor_id, user_id)
+    return _private(history(vendor_id, user_id))
+
+
+@bp_managed.get('/<int:vendor_id>/kid-session-dues')
+@jwt_required()
+def kid_session_dues(vendor_id):
+    """Open kid-session dues per gamer, for the Gamer credit page (cafe-scoped)."""
+    from app.controllers.cafe_wallet_controller import staff_actor
+    staff_actor(vendor_id, ('credit.manage', 'wallet.topup', 'account.manage'))
+    from app.services.kid_credit import KidSessionCreditLink, serialize
+    rows = KidSessionCreditLink.query.filter_by(vendor_id=vendor_id).filter(
+        KidSessionCreditLink.status == 'open').order_by(KidSessionCreditLink.created_at.desc()).limit(500).all()
+    user_id = request.args.get('user_id')
+    if user_id and user_id.isdecimal():
+        rows = [r for r in rows if r.user_id == int(user_id)]
+    return _private(dict(items=[dict(serialize(r), user_id=r.user_id) for r in rows]))
 
 
 @bp_managed.patch('/<int:vendor_id>/managed-accounts/<int:user_id>')

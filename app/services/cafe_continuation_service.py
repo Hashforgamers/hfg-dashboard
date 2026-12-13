@@ -196,6 +196,8 @@ def decide(vendor_id, request_id, body, actor):
             parent.due_amount=(parent.amount if parent.kind=='owner_credit' else 0)+overtime_charge(parent,now)
             parent.state='completed'
             release_console(parent)
+            from app.services.kid_credit import sync_safely
+            sync_safely(parent,parent.due_amount,actor=actor)
         if parent.state != 'completed': raise CafeError('Source session is unavailable',409)
         amount = integer(body.get('expected_amount'),0)
         if amount != row.amount: raise CafeError('Review the requested price before approval',409)
@@ -229,6 +231,8 @@ def end_session(session_id, actor):
         session.state='completed'
         release_console(session)
         audit(session.vendor_id,actor,'session.ended',{'session_id':session.id,'due_amount':session.due_amount})
+        from app.services.kid_credit import sync_safely
+        sync_safely(session,session.due_amount,actor=actor)
     return session
 
 
@@ -257,6 +261,8 @@ def settle(vendor_id,session_id,body,actor):
     ledger(w,'session_collection',amount,actor,idem,fp,session_id=row.id,method=method,
            shift_id=shift.id if shift else None,reason='Gaming duration and overtime collected at desk')
     row.settled_at=datetime.utcnow()
+    from app.services.kid_credit import sync
+    sync(row,0,actor=actor,method=method)
     audit(vendor_id,actor,'session.settled',{'session_id':row.id,'amount':amount,'method':method})
     return row
 
