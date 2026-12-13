@@ -472,6 +472,12 @@ def reprice_ended(row):
         row.ended_at=ended;row.stop_at=stop
     row.reason=None
     row.status='ended_unsettled' if snapshot(row)['billing']['amount_due_paise']>0 else 'settled'
+    if row.source_kind=='self_qr':
+        qr=db.session.get(CafePlaySession,row.source_id)
+        if qr:
+            due=sum(p.credit_due-p.credit_paid for p in segments(row));qr.due_amount=due
+            from app.services.kid_credit import sync_safely
+            sync_safely(qr,due,runtime=row)
     changed(row)
 
 def finish(row,at=None,count_offline=False):
@@ -492,6 +498,10 @@ def finish(row,at=None,count_offline=False):
         if qr and qr.state=='active':
             from app.services.cafe_wallet_service import release_console
             qr.state='completed';qr.ended_at=row.ended_at;qr.due_amount=sum(p.credit_due-p.credit_paid for p in segments(row));release_console(qr)
+        if qr:
+            # Unpaid kid-account time goes onto the kid's Gamer credit account.
+            from app.services.kid_credit import sync_safely
+            sync_safely(qr,sum(p.credit_due-p.credit_paid for p in segments(row)),runtime=row)
     else:
         from app.services.kiosk_runtime import assigned_consoles
         from app.models.booking import Booking
@@ -591,7 +601,10 @@ def receipt(row,body,actor):
     if due==amount: row.status='settled'
     if row.source_kind=='self_qr':
         qr=db.session.get(CafePlaySession,row.source_id)
-        if qr: qr.due_amount=due-amount;qr.settled_at=datetime.utcnow() if due==amount else None
+        if qr:
+            qr.due_amount=due-amount;qr.settled_at=datetime.utcnow() if due==amount else None
+            from app.services.kid_credit import sync
+            sync(qr,due-amount,actor=actor,method=method,runtime=row,reason=reason)
     changed(row);audit(row.vendor_id,actor,'extension.settled',{'runtime_id':row.id,'amount':amount})
     return result
 
@@ -807,6 +820,8 @@ def repay_from_topup(w,amount,actor,idem):
             if qr and qr.state=='completed':
                 qr.due_amount=sum(p.credit_due-p.credit_paid for p in segments(row))
                 if not qr.due_amount: qr.settled_at=datetime.utcnow()
+                from app.services.kid_credit import sync
+                sync(qr,qr.due_amount,actor=actor,method='topup',runtime=row)
             changed(row)
         if not remaining: break
     return paid

@@ -301,8 +301,13 @@ def list_page(vendor_id, q=None, status=None, sort=None, limit=50, offset=0):
         locked,
         func.coalesce(func.sum(CafeWallet.balance - CafeWallet.reserved), 0),
     ).outerjoin(CafeWallet, joined).filter(CafeManagedAccount.vendor_id == vendor_id).one()
+    from app.services.kid_credit import dues_by_user, KidSessionCreditLink
+    dues = dues_by_user(vendor_id, [account.user_id for account, _ in rows])
+    open_links = KidSessionCreditLink.query.filter_by(vendor_id=vendor_id, status='open').all()
     return dict(
-        items=[staff_view(account, wallet) for account, wallet in rows], total=total, limit=limit, offset=offset,
+        items=[staff_view(account, wallet, dues.get(account.user_id, 0)) for account, wallet in rows],
+        total=total, limit=limit, offset=offset,
+        total_credit_due=sum(link.open_paise for link in open_links),
         counts=dict(all=int(counts[0] or 0), active=int(counts[1] or 0), disabled=int(counts[2] or 0),
                     locked=int(counts[3] or 0)),
         total_balance=int(counts[4] or 0))
@@ -345,7 +350,7 @@ def _iso(value):
     return value.replace(tzinfo=timezone.utc).isoformat().replace('+00:00', 'Z') if value else None
 
 
-def staff_view(row, wallet=None):
+def staff_view(row, wallet=None, credit_due=None):
     now = datetime.utcnow()
     return dict(
         user_id=row.user_id, vendor_id=row.vendor_id, username=row.username, display_name=row.display_name,
@@ -355,7 +360,9 @@ def staff_view(row, wallet=None):
         password_changed_at=_iso(row.password_changed_at), last_login_at=_iso(row.last_login_at),
         created_by=row.created_by_name, created_at=_iso(row.created_at),
         balance=wallet.balance if wallet else 0, reserved=wallet.reserved if wallet else 0,
-        available_balance=(wallet.balance - wallet.reserved) if wallet else 0)
+        available_balance=(wallet.balance - wallet.reserved) if wallet else 0,
+        # Paise still owed for kid PC sessions ended without payment (on Gamer credit too).
+        credit_due=int(credit_due or 0) if credit_due is not None else None)
 
 
 # ----------------------------------------------------------------- kiosk side
