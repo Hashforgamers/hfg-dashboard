@@ -61,10 +61,22 @@ def post_connect_url(vendor_id):
     return _ok({'url': ig.connect_url(vendor_id, actor)})
 
 
+def _state_purpose(state):
+    try:
+        return jwt.decode(state or '', current_app.config['JWT_SECRET_KEY'], algorithms=['HS256'],
+                          options={'verify_exp': False}).get('purpose')
+    except jwt.InvalidTokenError:
+        return None
+
+
 @bp_instagram.post('/connect')
 def post_connect(vendor_id):
     actor = _actor(vendor_id)
     body = _body()
+    # Meta ads sign in with Facebook but come back to the same Instagram page.
+    if _state_purpose(body.get('state')) == 'meta_ads_connect':
+        from app.services import meta_ads_service
+        return _ok({'ads': meta_ads_service.connect(vendor_id, actor, body.get('code'), body.get('state'))})
     return _ok(ig.connect(vendor_id, actor, body.get('code'), body.get('state')))
 
 
@@ -85,6 +97,24 @@ def get_insights(vendor_id):
 def get_media(vendor_id):
     _actor(vendor_id)
     return _ok(ig.media(vendor_id, request.args.get('after'), request.args.get('limit', 24, type=int)))
+
+
+@bp_instagram.get('/media/<media_id>/insights')
+def get_media_insights(vendor_id, media_id):
+    _actor(vendor_id)
+    return _ok(ig.media_insights(vendor_id, media_id))
+
+
+@bp_instagram.get('/content')
+def get_content(vendor_id):
+    _actor(vendor_id)
+    return _ok({'items': ig.content_performance(vendor_id, request.args.get('limit', 12, type=int))})
+
+
+@bp_instagram.get('/stories')
+def get_stories(vendor_id):
+    _actor(vendor_id)
+    return _ok({'items': ig.stories(vendor_id)})
 
 
 @bp_instagram.get('/media/<media_id>/comments')
