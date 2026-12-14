@@ -262,13 +262,20 @@ def account_token(vendor_id):
 
 
 def refresh_due_tokens(limit=200):
-    """Renew tokens that would otherwise lapse. Run daily (flask instagram-refresh-tokens)."""
-    rows = db.session.execute(text('''SELECT * FROM instagram_accounts
-        WHERE token_expires_at > now() AND token_refreshed_at < now() - interval '24 hours'
-          AND token_expires_at < now() + interval '30 days'
-        ORDER BY token_expires_at LIMIT :n'''), {'n': limit}).mappings().all()
+    """Renew tokens that would otherwise lapse. Runs inside the service every few hours
+    (start_refresh_worker); `flask instagram-refresh-tokens` does the same on demand.
+    Each row is claimed with SKIP LOCKED, so several web workers can run this at once."""
     done = failed = 0
-    for row in rows:
+    seen = [0]
+    for _ in range(limit):
+        row = db.session.execute(text('''SELECT * FROM instagram_accounts
+            WHERE token_expires_at > now() AND token_refreshed_at < now() - interval '24 hours'
+              AND token_expires_at < now() + interval '30 days' AND vendor_id <> ALL(:seen)
+            ORDER BY token_expires_at LIMIT 1 FOR UPDATE SKIP LOCKED'''), {'seen': seen}).mappings().first()
+        if not row:
+            db.session.commit()
+            break
+        seen.append(row['vendor_id'])
         try:
             _refresh(row)
             done += 1
@@ -279,6 +286,35 @@ def refresh_due_tokens(limit=200):
             db.session.commit()
             failed += 1
     return {'refreshed': done, 'failed': failed}
+
+
+REFRESH_EVERY_SECONDS = 6 * 3600
+
+
+def start_refresh_worker(app):
+    """Keep every cafe's 60-day Instagram login alive without an external cron job.
+    Set INSTAGRAM_REFRESH_WORKER=false to turn it off (for example if a cron runs the command)."""
+    if app.config.get('TESTING') or os.getenv('INSTAGRAM_REFRESH_WORKER', 'true').strip().lower() == 'false':
+        return
+    import threading
+
+    def run():
+        stop = threading.Event()
+        stop.wait(120)  # let the service finish starting first
+        while True:
+            with app.app_context():
+                try:
+                    if configured():
+                        result = refresh_due_tokens()
+                        if result['refreshed'] or result['failed']:
+                            app.logger.info('Instagram token refresh: %s', result)
+                except Exception:
+                    db.session.rollback()
+                    app.logger.exception('Instagram token refresh failed')
+                finally:
+                    db.session.remove()
+            stop.wait(REFRESH_EVERY_SECONDS)
+    threading.Thread(target=run, name='instagram-token-refresh', daemon=True).start()
 
 
 def _mark_error(vendor_id, error):
