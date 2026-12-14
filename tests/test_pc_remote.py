@@ -303,3 +303,28 @@ def test_rename_station_and_windows_name(api):
             assert client.post('/api/cafe/1/pc-commands', headers=owner, json={
                 'action': 'rename_pc', 'console_ids': [1], 'params': {'name': bad}}).status_code == 400
         assert e.service.windows_name('08') == 'PC-08' and e.service.windows_name('Gaming PC #12 (VIP)') == 'Gaming-PC-12-VI'
+
+
+def test_fleet_hides_stale_links_and_uses_the_live_link(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        # PC 1 reports through its link 1, then an extra active link 3 appears for it (never seen);
+        # PC 2 gets a newer unseen link 4; link 5 points at a console that no longer exists.
+        assert client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL)).json['stored'] is True
+        e.db.session.execute(text("""INSERT INTO console_link_sessions (id, vendor_id, console_id, status, session_token)
+            VALUES (3, 1, 1, 'active', 'agent-stale'), (4, 1, 2, 'active', 'agent-newer'),
+                   (5, 1, 99, 'active', 'agent-ghost')"""))
+        e.db.session.commit()
+        assert e.service._links(1) == {1: 1, 2: 4, 99: 5}
+        fleet = client.get('/api/cafe/1/pc-fleet', headers=owner).json['items']
+        assert [pc['console_id'] for pc in fleet] == [1, 2]
+        pc1 = fleet[0]
+        assert pc1['online'] and pc1['summary']['hardware']['gpu'] == 'RTX 3060'
+        # The live link wins once it is seen; nothing was closed or deleted.
+        e.db.session.execute(text("""INSERT INTO kiosk_pc_presence (link_id, vendor_id, console_id, last_seen_at)
+            VALUES (3, 1, 1, now() AT TIME ZONE 'utc' + interval '1 minute')"""))
+        e.db.session.commit()
+        assert e.service._links(1)[1] == 3
+        assert e.db.session.execute(text(
+            "SELECT count(*) FROM console_link_sessions WHERE status='active'")).scalar() == 5
