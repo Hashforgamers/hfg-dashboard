@@ -157,6 +157,7 @@ def env(monkeypatch):
         db.session.execute(text(f'CREATE SCHEMA {schema}'))
         db.session.execute(text('CREATE TABLE vendors(id integer primary key); INSERT INTO vendors VALUES (1),(2)'))
         db.session.execute(text((ROOT / 'sql/20261212_instagram.sql').read_text()))
+        db.session.execute(text((ROOT / 'sql/20261214_instagram_post_steps.sql').read_text()))
         db.session.commit()
         yield SimpleNamespace(app=app, db=db, client=app.test_client(), meta=meta, service=service, uploads=uploads)
         db.session.rollback()
@@ -258,31 +259,91 @@ def test_insights_degrade_when_meta_has_no_data(env):
     assert body['reach_daily'] == [{'date': '2026-12-10', 'value': 10}]
 
 
-def test_photo_post_publishes_once(env):
+def post(env, kind='image', files=None, client_id=None, caption='Open till 2am #gaming', vendor_id=1):
+    data = {'kind': kind, 'caption': caption,
+            'files': files or [(io.BytesIO(b'jpg'), 'a.jpg', 'image/jpeg')]}
+    if client_id:
+        data['client_id'] = client_id
+    return env.client.post(f'/api/vendors/{vendor_id}/instagram/posts', data=data, headers=owner(vendor_id),
+                           content_type='multipart/form-data')
+
+
+def poll(env, post_id, times=1):
+    body = None
+    for _ in range(times):
+        body = env.client.get(f'/api/vendors/1/instagram/posts/{post_id}', headers=owner()).get_json()
+    return body
+
+
+def publishes(env):
+    return sum(1 for c in env.meta.calls if c[1].endswith('/media_publish'))
+
+
+def test_photo_post_returns_quickly_then_publishes_once(env):
     connect(env)
-    res = env.client.post('/api/vendors/1/instagram/posts', data={'kind': 'image', 'caption': 'Open till 2am #gaming',
-                                                                 'files': [(io.BytesIO(b'jpg'), 'a.jpg', 'image/jpeg')]},
-                          headers=owner(), content_type='multipart/form-data')
+    calls_before = len(env.meta.calls)
+    res = post(env)
     body = res.get_json()
-    assert res.status_code == 201, body
-    assert body['status'] == 'published' and body['permalink'] == 'https://www.instagram.com/p/abc/'
-    again = env.client.get(f"/api/vendors/1/instagram/posts/{body['id']}", headers=owner()).get_json()
-    assert again['status'] == 'published'
-    assert sum(1 for c in env.meta.calls if c[1].endswith('/media_publish')) == 1
+    assert res.status_code == 202 and body['status'] == 'processing', body
+    # The request itself only uploads: no Instagram calls beyond the account check.
+    assert not any(c[1].endswith('/media') or c[1].endswith('/media_publish') for c in env.meta.calls[calls_before:])
+    assert poll(env, body['id'])['status'] == 'processing'  # container created
     create = next(c for c in env.meta.calls if c[1].endswith('1789/media'))
     assert create[3] == {'image_url': 'https://res.cloudinary.com/c/1.jpg', 'caption': 'Open till 2am #gaming'}
+    done = poll(env, body['id'])
+    assert done['status'] == 'published' and done['permalink'] == 'https://www.instagram.com/p/abc/'
+    assert poll(env, body['id'], times=3)['status'] == 'published'
+    assert publishes(env) == 1
     # Another cafe cannot read it.
     assert env.client.get(f"/api/vendors/2/instagram/posts/{body['id']}", headers=owner(2)).status_code == 404
 
 
+def test_retry_with_same_client_id_never_posts_twice(env):
+    connect(env)
+    key = str(uuid.uuid4())
+    first = post(env, client_id=key).get_json()
+    again = post(env, client_id=key).get_json()  # e.g. the browser lost the first reply and retried
+    assert first['id'] == again['id'] == key and len(env.uploads) == 1
+    assert env.db.session.execute(text('SELECT count(*) FROM instagram_posts')).scalar() == 1
+    poll(env, key, times=4)
+    assert publishes(env) == 1
+    assert post(env, client_id='not-a-uuid').status_code == 400
+
+
+def test_lost_publish_reply_is_not_published_again(env):
+    connect(env)
+    body = post(env).get_json()
+    poll(env, body['id'])  # container created
+    container = env.db.session.execute(text('SELECT container_id FROM instagram_posts WHERE id=:id'), {'id': body['id']}).scalar()
+    env.meta.container_status = {container: 'PUBLISHED'}
+    done = poll(env, body['id'])
+    assert done['status'] == 'published' and publishes(env) == 0
+
+
+def test_instagram_hiccup_is_retried_not_failed(env):
+    connect(env)
+    body = post(env).get_json()
+    env.meta.fail = {'1789/media': {'error': {'message': 'busy', 'code': 4}}}
+    assert poll(env, body['id'])['status'] == 'processing'
+    env.meta.fail = {}
+    assert poll(env, body['id'], times=2)['status'] == 'published'
+
+
+def test_bad_file_fails_with_reason(env):
+    connect(env)
+    body = post(env).get_json()
+    env.meta.fail = {'1789/media': {'error': {'message': 'Only photo or video can be accepted as media type.', 'code': 9004}}}
+    failed = poll(env, body['id'])
+    assert failed['status'] == 'failed' and 'photo or video' in failed['error']
+
+
 def test_reel_is_sent_as_reels(env):
     connect(env)
-    res = env.client.post('/api/vendors/1/instagram/posts', data={'kind': 'reel', 'caption': 'Clip',
-                                                                 'files': [(io.BytesIO(b'mp4'), 'a.mp4', 'video/mp4')]},
-                          headers=owner(), content_type='multipart/form-data')
+    body = post(env, kind='reel', caption='Clip', files=[(io.BytesIO(b'mp4'), 'a.mp4', 'video/mp4')]).get_json()
+    poll(env, body['id'])
     create = next(c for c in env.meta.calls if c[1].endswith('1789/media'))
     assert create[3]['media_type'] == 'REELS' and create[3]['video_url'].endswith('.mp4') and env.uploads[-1][2] is True
-    assert res.get_json()['status'] == 'published'
+    assert poll(env, body['id'])['status'] == 'published'
 
 
 def test_reel_in_progress_is_polled(env):
@@ -291,13 +352,11 @@ def test_reel_in_progress_is_polled(env):
     class Pending(dict):
         def get(self, key, default=None):
             return 'IN_PROGRESS'
+    body = post(env, kind='reel', files=[(io.BytesIO(b'mp4'), 'a.mp4', 'video/mp4')]).get_json()
     env.meta.container_status = Pending()
-    res = env.client.post('/api/vendors/1/instagram/posts', data={'kind': 'reel', 'files': [(io.BytesIO(b'mp4'), 'a.mp4', 'video/mp4')]},
-                          headers=owner(), content_type='multipart/form-data')
-    assert res.status_code == 202 and res.get_json()['status'] == 'processing'
-    post_id = res.get_json()['id']
+    assert poll(env, body['id'], times=3)['status'] == 'processing'
     env.meta.container_status = {}
-    assert env.client.get(f'/api/vendors/1/instagram/posts/{post_id}', headers=owner()).get_json()['status'] == 'published'
+    assert poll(env, body['id'])['status'] == 'published'
 
 
 def test_bad_uploads_are_refused_before_upload(env):
