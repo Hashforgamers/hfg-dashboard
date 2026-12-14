@@ -115,7 +115,7 @@ def env(monkeypatch):
     url = os.environ['CAFE_TEST_DATABASE_URL']
     schema = 'ig_test_' + uuid.uuid4().hex
     app = Flask(__name__)
-    app.config.update(SQLALCHEMY_DATABASE_URI=url, JWT_SECRET_KEY=SECRET,
+    app.config.update(SQLALCHEMY_DATABASE_URI=url, JWT_SECRET_KEY=SECRET, TESTING=True,
                       SQLALCHEMY_ENGINE_OPTIONS={'connect_args': {'options': f'-csearch_path={schema}'}},
                       CLOUDINARY_CLOUD_NAME='c', CLOUDINARY_API_KEY='k', CLOUDINARY_API_SECRET='s')
     db = SQLAlchemy(app)
@@ -343,6 +343,13 @@ def test_tokens_renew_quietly_and_in_daily_job(env):
     env.db.session.execute(text("UPDATE instagram_accounts SET token_refreshed_at=now()-interval '40 days', token_expires_at=now()+interval '20 days'"))
     env.db.session.commit()
     assert env.service.refresh_due_tokens() == {'refreshed': 1, 'failed': 0}
+    assert env.service.refresh_due_tokens() == {'refreshed': 0, 'failed': 0}  # just renewed, nothing due
+    env.db.session.execute(text("UPDATE instagram_accounts SET token_refreshed_at=now()-interval '40 days', token_expires_at=now()+interval '20 days'"))
+    env.db.session.commit()
+    env.meta.fail = {'refresh_access_token': {'error': {'message': 'Invalid', 'code': 190}}}
+    assert env.service.refresh_due_tokens() == {'refreshed': 0, 'failed': 1}  # a failure is recorded once, no retry loop
+    assert env.db.session.execute(text('SELECT last_error FROM instagram_accounts WHERE vendor_id=1')).scalar()
+    env.meta.fail = {}
     env.db.session.execute(text("UPDATE instagram_accounts SET token_expires_at=now()-interval '1 day'"))
     env.db.session.commit()
     assert env.client.get('/api/vendors/1/instagram/media', headers=owner()).get_json()['code'] == 'reconnect'

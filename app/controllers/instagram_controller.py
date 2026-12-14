@@ -173,10 +173,11 @@ def get_quota(vendor_id):
 @click.command('instagram-refresh-tokens')
 @with_appcontext
 def refresh_tokens_command():
-    """Renew cafe Instagram tokens before they lapse. Schedule daily."""
+    """Renew cafe Instagram tokens now. The service also does this by itself every 6 hours."""
     click.echo(ig.refresh_due_tokens())
 
 
 def register_instagram(app):
     app.register_blueprint(bp_instagram)
     app.cli.add_command(refresh_tokens_command)
+    ig.start_refresh_worker(app)
