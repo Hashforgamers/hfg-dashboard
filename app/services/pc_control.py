@@ -744,9 +744,8 @@ def kiosk_transfer_status(link, transfer_id, data):
 # ----------------------------------------------------------------- installs from other launchers
 
 def launcher_catalog(store, query=None):
-    """Suggestions for "Install game" on non-Steam launchers (any launcher id can be typed too)."""
+    """Game search for "Install game" on non-Steam launchers: {items, elsewhere}."""
     if store not in LAUNCHER_CATALOG:
         raise CafeError('Pick a launcher')
-    q = (query or '').strip().lower()
-    return {'items': [{'store': store, 'game_id': gid, 'name': name, 'image_url': None}
-                      for gid, name in LAUNCHER_CATALOG[store] if not q or q in name.lower() or q in gid.lower()]}
+    from app.services import launcher_catalog as catalog
+    return catalog.search(store, query)
