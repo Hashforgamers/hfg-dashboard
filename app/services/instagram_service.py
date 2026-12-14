@@ -18,6 +18,7 @@ Environment (dashboard service):
                                           (python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())").
   INSTAGRAM_API_VERSION                   Optional, default v25.0.
 """
+import json
 import os
 import secrets
 import time
@@ -661,91 +662,124 @@ def _caption(value):
     return caption
 
 
-def create_post(vendor_id, actor, kind, caption, files):
+def _client_id(value):
+    if not value:
+        return str(uuid.uuid4())
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError as error:
+        raise InstagramError('Refresh the page and try posting again.', 400, 'bad_client_id') from error
+
+
+def create_post(vendor_id, actor, kind, caption, files, client_id=None):
+    """Upload the files and record the post; publishing happens in advance_post, which the
+    dashboard polls. The request stays short, and the browser's client_id makes a retry of the
+    same post return the first one instead of posting twice."""
+    post_id = _client_id(client_id)
+    existing = db.session.execute(text('SELECT * FROM instagram_posts WHERE id=:id'), {'id': post_id}).mappings().first()
+    if existing:
+        if existing['vendor_id'] != vendor_id:
+            raise InstagramError('Refresh the page and try posting again.', 409, 'bad_client_id')
+        return _post_out(existing)
     caption = _caption(caption)
     files = check_files(kind, files)
-    token, row = account_token(vendor_id)
-    ig = row['ig_user_id']
+    account_token(vendor_id)
     urls = [_upload(vendor_id, f, kind == 'reel') for f in files]
-    try:
-        if kind == 'image':
-            container = graph('POST', f'{ig}/media', token, data={'image_url': urls[0], 'caption': caption})
-        elif kind == 'reel':
-            container = graph('POST', f'{ig}/media', token, data={'media_type': 'REELS', 'video_url': urls[0],
-                                                                   'caption': caption, 'share_to_feed': 'true'})
-        else:
-            children = [graph('POST', f'{ig}/media', token, data={'image_url': url, 'is_carousel_item': 'true'})['id']
-                        for url in urls]
-            container = graph('POST', f'{ig}/media', token, data={'media_type': 'CAROUSEL', 'children': ','.join(children),
-                                                                   'caption': caption})
-    except InstagramError as error:
-        _mark_error(vendor_id, error)
-        raise
-    post_id = str(uuid.uuid4())
-    db.session.execute(text('''INSERT INTO instagram_posts(id, vendor_id, kind, caption, container_id, status, created_by)
-        VALUES(:id, :v, :k, :c, :container, 'processing', :actor)'''),
-        {'id': post_id, 'v': vendor_id, 'k': kind, 'c': caption, 'container': str(container['id']), 'actor': actor[:80]})
+    db.session.execute(text('''INSERT INTO instagram_posts(id, vendor_id, kind, caption, media_urls, status, created_by)
+        VALUES(:id, :v, :k, :c, CAST(:urls AS jsonb), 'uploaded', :actor) ON CONFLICT(id) DO NOTHING'''),
+        {'id': post_id, 'v': vendor_id, 'k': kind, 'c': caption, 'urls': json.dumps(urls), 'actor': actor[:80]})
     db.session.commit()
-    # Photos are usually ready at once; reels take a while and the dashboard polls.
-    deadline = time.monotonic() + (8 if kind != 'reel' else 0)
-    result = advance_post(vendor_id, post_id)
-    while result['status'] == 'processing' and time.monotonic() < deadline:
-        time.sleep(1.5)
-        result = advance_post(vendor_id, post_id)
-    return result
+    return _post_out(_post_row(vendor_id, post_id))
 
 
 def _post_row(vendor_id, post_id, lock=False):
+    try:
+        post_id = str(uuid.UUID(str(post_id)))
+    except ValueError as error:
+        raise InstagramError('Unknown post.', 404, 'not_found') from error
     query = 'SELECT * FROM instagram_posts WHERE id=:id AND vendor_id=:v' + (' FOR UPDATE' if lock else '')
-    row = db.session.execute(text(query), {'id': str(post_id), 'v': vendor_id}).mappings().first()
+    row = db.session.execute(text(query), {'id': post_id, 'v': vendor_id}).mappings().first()
     if not row:
         raise InstagramError('Unknown post.', 404, 'not_found')
     return row
 
 
 def _post_out(row):
-    return {'id': row['id'], 'kind': row['kind'], 'status': row['status'], 'media_id': row['media_id'],
+    # 'uploaded' (files hosted, Instagram not asked yet) is still "processing" to the dashboard.
+    status = 'processing' if row['status'] == 'uploaded' else row['status']
+    return {'id': row['id'], 'kind': row['kind'], 'status': status, 'media_id': row['media_id'],
             'permalink': row['permalink'], 'error': row['error'], 'created_at': row['created_at'].isoformat()}
 
 
+RETRYABLE = ('meta_unavailable', 'rate_limited')
+
+
+def _set_post(post_id, **values):
+    sets = ', '.join(f'{key}=:{key}' for key in values)
+    db.session.execute(text(f'UPDATE instagram_posts SET {sets}, updated_at=now() WHERE id=:id'), dict(values, id=post_id))
+    db.session.commit()
+
+
+def _create_container(token, ig, kind, caption, urls):
+    if kind == 'image':
+        return graph('POST', f'{ig}/media', token, data={'image_url': urls[0], 'caption': caption})['id']
+    if kind == 'reel':
+        return graph('POST', f'{ig}/media', token, data={'media_type': 'REELS', 'video_url': urls[0],
+                                                          'caption': caption, 'share_to_feed': 'true'})['id']
+    children = [graph('POST', f'{ig}/media', token, data={'image_url': url, 'is_carousel_item': 'true'})['id'] for url in urls]
+    return graph('POST', f'{ig}/media', token, data={'media_type': 'CAROUSEL', 'children': ','.join(children),
+                                                      'caption': caption})['id']
+
+
 def advance_post(vendor_id, post_id):
-    """Publish the container once Instagram has finished processing it. Safe to call repeatedly."""
+    """Move a post one step: ask Instagram to fetch the files, then publish once it has processed
+    them. Safe to call repeatedly and from several tabs: the row lock lets one caller act at a time,
+    and a container is never published twice."""
     row = _post_row(vendor_id, post_id)
-    if row['status'] != 'processing':
+    if row['status'] in ('published', 'failed'):
         return _post_out(row)
     token, account = account_token(vendor_id)
+    row = _post_row(vendor_id, post_id, lock=True)
+    post_id = row['id']
     try:
-        state = graph('GET', row['container_id'], token, params={'fields': 'status_code,status'})
+        if row['status'] == 'uploaded':
+            container = _create_container(token, account['ig_user_id'], row['kind'], row['caption'], row['media_urls'] or [])
+            _set_post(post_id, container_id=str(container), status='processing')
+        elif row['status'] == 'processing':
+            state = graph('GET', row['container_id'], token, params={'fields': 'status_code,status'})
+            code = state.get('status_code')
+            if code in ('ERROR', 'EXPIRED'):
+                _set_post(post_id, status='failed', error=('Instagram could not process this file. ' + str(state.get('status') or ''))[:255])
+            elif code == 'PUBLISHED':
+                # Published by an earlier call whose reply was lost: never publish again.
+                _set_post(post_id, status='published', error=None)
+            elif code == 'FINISHED':
+                published = graph('POST', f"{account['ig_user_id']}/media_publish", token, data={'creation_id': row['container_id']})
+                _set_post(post_id, status='published', media_id=str(published['id']), error=None)
+            else:
+                db.session.commit()
+        else:
+            db.session.commit()
     except InstagramError as error:
-        _mark_error(vendor_id, error)
-        raise
-    code = state.get('status_code')
-    if code in ('ERROR', 'EXPIRED'):
-        db.session.execute(text('''UPDATE instagram_posts SET status='failed', error=:e, updated_at=now()
-            WHERE id=:id AND status='processing' '''),
-            {'id': row['id'], 'e': ('Instagram could not process this file. ' + str(state.get('status') or ''))[:255]})
-        db.session.commit()
-        return _post_out(_post_row(vendor_id, post_id))
-    if code not in ('FINISHED', 'PUBLISHED'):
-        return _post_out(row)
-    row = _post_row(vendor_id, post_id, lock=True)  # one publisher per post
-    if row['status'] != 'processing':
-        db.session.commit()
-        return _post_out(row)
-    try:
-        published = graph('POST', f"{account['ig_user_id']}/media_publish", token, data={'creation_id': row['container_id']})
-        media_id = str(published['id'])
-        link = graph('GET', media_id, token, params={'fields': 'permalink'}).get('permalink')
-    except InstagramError as error:
-        db.session.execute(text('''UPDATE instagram_posts SET status='failed', error=:e, updated_at=now() WHERE id=:id'''),
-                           {'id': row['id'], 'e': error.message[:255]})
-        db.session.commit()
-        _mark_error(vendor_id, error)
-        raise
-    db.session.execute(text('''UPDATE instagram_posts SET status='published', media_id=:m, permalink=:p, error=NULL,
-        updated_at=now() WHERE id=:id'''), {'id': row['id'], 'm': media_id, 'p': (link or '')[:255] or None})
-    db.session.commit()
-    return _post_out(_post_row(vendor_id, post_id))
+        db.session.rollback()
+        if error.code not in RETRYABLE:
+            _set_post(post_id, status='failed', error=error.message[:255])
+            _mark_error(vendor_id, error)
+    row = _post_row(vendor_id, post_id)
+    if row['status'] == 'published' and not row['permalink']:
+        try:
+            media_id = row['media_id']
+            if not media_id:
+                latest = graph('GET', 'me/media', token, params={'fields': 'id,permalink', 'limit': 1}).get('data') or [{}]
+                media_id, link = latest[0].get('id'), latest[0].get('permalink')
+            else:
+                link = graph('GET', media_id, token, params={'fields': 'permalink'}).get('permalink')
+            if link:
+                _set_post(post_id, media_id=media_id and str(media_id), permalink=link[:255])
+                row = _post_row(vendor_id, post_id)
+        except InstagramError:
+            db.session.rollback()  # the post is live; the link is only a convenience
+    return _post_out(row)
 
 
 def recent_posts(vendor_id):

@@ -154,7 +154,7 @@ def post_create(vendor_id):
     if (request.content_length or 0) > UPLOAD_LIMIT:
         raise ig.InstagramError('Keep the upload under 100 MB.', 413, 'too_big')
     result = ig.create_post(vendor_id, actor, request.form.get('kind', 'image'), request.form.get('caption', ''),
-                            request.files.getlist('files'))
+                            request.files.getlist('files'), request.form.get('client_id'))
     return _ok(result, 201 if result['status'] == 'published' else 202)
 
 
