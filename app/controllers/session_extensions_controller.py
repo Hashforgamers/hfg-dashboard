@@ -105,6 +105,11 @@ def pc_capabilities(vendor_id):
         from app.services import pc_remote
         if pc_remote.ready(): caps.append(pc_remote.CAPABILITY)
     except ImportError: pass
+    try:
+        # pc_control_v1: POST /api/kiosk/activity, remote desktop sessions and file transfers.
+        from app.services import pc_control
+        if pc_control.ready(): caps.append(pc_control.CAPABILITY)
+    except ImportError: pass
     return caps
 
 def pc_settings_marker(vendor_id,link=None):
@@ -123,6 +128,13 @@ def pc_settings_marker(vendor_id,link=None):
                 pc_remote.touch(link)
                 marker['pc_commands_pending']=pc_remote.pending_count(link)
                 marker['console_name']=pc_remote.station_name(link)
+        except Exception:
+            db.session.rollback()
+        try:
+            from app.services import pc_control
+            if pc_control.ready():
+                # Open remote desktop requests for this PC (pull GET /api/kiosk/remote-sessions when > 0).
+                marker['remote_sessions_pending']=len(pc_control.kiosk_sessions(link)['items'])
         except Exception:
             db.session.rollback()
     return marker

@@ -219,6 +219,9 @@ ACTIONS = {
     'sync_time':          ('Sync clock', 'pc', 'staff', 'allow', _no_params, 10),
     'wake_pc':            ('Turn on (Wake-on-LAN)', 'power', 'staff', 'allow', _no_params, 5),
     'restart_kiosk_app':  ('Restart kiosk app', 'power', 'manager', 'refuse', _no_params, 10),
+    # Admin full access without a remote session (e.g. staff at the PC): kiosk steps aside, no PIN/QR.
+    'unlock_pc':          ('Unlock whole PC for admin', 'pc', 'manager', 'refuse', _no_params, 5),
+    'lock_pc':            ('Lock PC back into kiosk', 'pc', 'staff', 'allow', _no_params, 5),
     'restart_pc':         ('Restart PC', 'power', 'manager', 'refuse', _no_params, 10),
     'shutdown_pc':        ('Shut down PC', 'power', 'manager', 'refuse', _no_params, 10),
     'update_kiosk_app':   ('Update kiosk app', 'power', 'owner', 'idle', _no_params, 24 * 60),
@@ -234,6 +237,7 @@ ACTIONS = {
     'restart_launcher':   ('Restart launcher', 'launchers', 'staff', 'refuse', _p_launcher, 10),
     'sign_out_launchers': ('Sign out of launchers', 'launchers', 'manager', 'refuse', _no_params, 10),
     # Games
+    'close_game':         ('Close the running game', 'games', 'staff', 'refuse', _no_params, 5),
     'rescan_games':       ('Rescan games', 'games', 'staff', 'allow', _no_params, 30),
     'clear_game_cache':   ('Clear game list cache', 'games', 'staff', 'allow', _no_params, 30),
     'check_game_updates': ('Check for game updates', 'games', 'staff', 'allow', _no_params, 30),
@@ -915,6 +919,22 @@ def fleet(vendor_id, role):
     for row in open_rows:
         open_by_pc.setdefault(row['console_id'], []).append(_public(row, names))
     now = utcnow()
+    playing, open_sessions = {}, {}
+    try:
+        from app.services import pc_control
+        playing = pc_control.now_playing(vendor_id)
+        if pc_control.ready():
+            pc_control._expire(vendor_id=vendor_id)
+            db.session.commit()
+            for row in db.session.execute(text("""
+                    SELECT * FROM pc_remote_sessions WHERE vendor_id=:v AND status IN ('requested','active')
+                    ORDER BY created_at"""), {'v': vendor_id}).mappings().all():
+                open_sessions.setdefault(row['console_id'], []).append(pc_control._session_public(row, names))
+    except ImportError:
+        pass
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('PC now playing failed vendor=%s', vendor_id)
     items = []
     for console_id in sorted(set(names) | set(links)):
         link_id = links.get(console_id)
@@ -939,6 +959,8 @@ def fleet(vendor_id, role):
             'kiosk_update_needed': supported is None,
             'screen_at': stamp(screens.get(console_id)),
             'open_commands': open_by_pc.get(console_id, [])[:5],
+            'now_playing': playing.get(console_id),
+            'remote_sessions': open_sessions.get(console_id, []),
         })
     return {'items': items, 'catalog': catalog(role), 'server_time': stamp(now),
             'online_seconds': ONLINE_SECONDS}
@@ -1002,8 +1024,12 @@ def games(vendor_id):
             'stores': list(STORES), 'server_time': stamp(utcnow())}
 
 
-def search_catalog(query):
-    """Steam store search for "Install game" (public store API; other stores take a store id)."""
+def search_catalog(query, store='steam'):
+    """Steam store search for "Install game" (public store API); other launchers get Hash's
+    list of known launcher ids (staff can also type any id)."""
+    if store and store != 'steam':
+        from app.services import pc_control
+        return pc_control.launcher_catalog(store, query)
     query = _text(query, 'q', 80)
     import requests
     try:
