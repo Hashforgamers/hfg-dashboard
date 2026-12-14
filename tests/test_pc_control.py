@@ -34,6 +34,8 @@ def _load(monkeypatch, name, path):
 def api(env, monkeypatch):
     remote = _load(monkeypatch, 'app.services.pc_remote', 'app/services/pc_remote.py')
     monkeypatch.setattr(sys.modules['app.services'], 'pc_remote', remote, raising=False)
+    catalog = _load(monkeypatch, 'app.services.launcher_catalog', 'app/services/launcher_catalog.py')
+    monkeypatch.setattr(sys.modules['app.services'], 'launcher_catalog', catalog, raising=False)
     control = _load(monkeypatch, 'app.services.pc_control', 'app/services/pc_control.py')
     monkeypatch.setattr(sys.modules['app.services'], 'pc_control', control, raising=False)
     controller = _load(monkeypatch, 'app.controllers.pc_remote_controller', 'app/controllers/pc_remote_controller.py')
@@ -244,8 +246,9 @@ def test_install_from_other_launchers_and_close_game(api):
     with e.app.app_context():
         client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
         client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL + ['install_game']))
-        riot = client.get('/api/cafe/1/pc-games/catalog?store=riot&q=val', headers=owner).json['items']
-        assert riot == [{'store': 'riot', 'game_id': 'valorant', 'name': 'VALORANT', 'image_url': None}]
+        riot = client.get('/api/cafe/1/pc-games/catalog?store=riot&q=val', headers=owner).json
+        assert riot == {'items': [{'store': 'riot', 'game_id': 'valorant', 'name': 'VALORANT', 'image_url': None}],
+                        'elsewhere': []}
         made = client.post('/api/cafe/1/pc-commands', headers=owner, json={
             'action': 'install_game', 'console_ids': [1], 'params': {'store': 'riot', 'game_id': 'valorant', 'name': 'VALORANT'}})
         assert made.status_code == 201 and made.json['commands'][0]['params']['store'] == 'riot'

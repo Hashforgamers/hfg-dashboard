@@ -317,10 +317,26 @@ def _pcs(vendor_id):
 
 
 def _links(vendor_id):
-    rows = db.session.execute(text(
-        "SELECT id, console_id FROM console_link_sessions WHERE vendor_id=:v AND status='active' ORDER BY id"),
-        {'v': vendor_id}).mappings().all()
-    return {row['console_id']: row['id'] for row in rows}
+    """{console_id: link_id} of the link each PC is really using.
+
+    A PC can be left with more than one active link (e.g. rows from before the one-link check).
+    The live one is the most recently seen by kiosk presence; with no presence, the newest link."""
+    presence = db.engine.dialect.name == 'postgresql' and bool(
+        db.session.execute(text("SELECT to_regclass('kiosk_pc_presence')")).scalar())
+    if presence:
+        rows = db.session.execute(text("""
+            SELECT l.id, l.console_id FROM console_link_sessions l
+            LEFT JOIN kiosk_pc_presence p ON p.link_id = l.id
+            WHERE l.vendor_id=:v AND l.status='active'
+            ORDER BY l.console_id, p.last_seen_at DESC NULLS LAST, l.id DESC"""), {'v': vendor_id}).mappings().all()
+    else:
+        rows = db.session.execute(text(
+            "SELECT id, console_id FROM console_link_sessions WHERE vendor_id=:v AND status='active' "
+            "ORDER BY console_id, id DESC"), {'v': vendor_id}).mappings().all()
+    links = {}
+    for row in rows:
+        links.setdefault(row['console_id'], row['id'])
+    return links
 
 
 def _busy(vendor_id, console_id):
@@ -936,7 +952,7 @@ def fleet(vendor_id, role):
         db.session.rollback()
         current_app.logger.exception('PC now playing failed vendor=%s', vendor_id)
     items = []
-    for console_id in sorted(set(names) | set(links)):
+    for console_id in sorted(names):  # links to deleted or non-PC consoles are not PCs of this cafe
         link_id = links.get(console_id)
         inv_row = inventories.get(link_id) if link_id else None
         inventory = inv_row['inventory'] if inv_row else None
