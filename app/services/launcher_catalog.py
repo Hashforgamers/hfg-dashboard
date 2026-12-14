@@ -5,8 +5,11 @@ Battle.net game codes, Ubisoft Connect ids, Microsoft Store product ids, GOG pro
 EA app and Rockstar have no install deep link, so the kiosk opens the launcher and any name works.
 
 Search order per launcher:
-  1. Hash's curated list of popular cafe titles with their launcher ids (always available),
-  2. a live store lookup where the store has a public, keyless API (GOG, Microsoft Store),
+  1. a live store lookup where the store has a public, keyless API that returns the id the
+     launcher installs from: GOG (catalog.gog.com, falling back to embed.gog.com) and Microsoft Store,
+  2. Hash's curated list of popular cafe titles with their launcher ids (always available, so
+     search still works when a store is down; it is the only source for Riot, Epic, Battle.net
+     and Ubisoft, which have no public search that returns their launcher's install id),
   3. for EA app and Rockstar, the typed name itself (the kiosk only opens the launcher).
 When the picked launcher has nothing, `elsewhere` lists the same game on other launchers so
 staff can switch (e.g. Fortnite searched on Xbox -> it is on Epic).
@@ -87,7 +90,9 @@ LIMIT = 24
 
 
 def _norm(s):
-    return re.sub(r'[^a-z0-9]+', ' ', (s or '').lower()).strip()
+    """Lowercase words only: "Sid Meier's Colonization" -> "sid meiers colonization"."""
+    s = re.sub(r"['\u2019\u2018`]", '', (s or '').lower())
+    return re.sub(r'[^a-z0-9]+', ' ', s).strip()
 
 
 def _item(store, gid, name, steam=None, image=None):
@@ -108,36 +113,67 @@ def _slug(text):
     return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')[:80]
 
 
-def _gog(q):
+def _https(url):
+    url = (url or '').strip()
+    if url.startswith('//'):
+        url = 'https:' + url
+    return url if url.startswith('https://') else None
+
+
+def _get(url, params):
+    """GET a store API; on a bad status, log status + host (never query values) and raise."""
     import requests
-    r = requests.get('https://embed.gog.com/games/ajax/filtered',
-                     params={'mediaType': 'game', 'search': q, 'limit': LIMIT}, timeout=6)
-    r.raise_for_status()
+    from urllib.parse import urlsplit
+    r = requests.get(url, params=params, timeout=6, headers={'Accept': 'application/json'})
+    if r.status_code != 200:
+        current_app.logger.warning('Launcher store search HTTP %s host=%s', r.status_code, urlsplit(url).netloc)
+        r.raise_for_status()
+        raise RuntimeError(f'HTTP {r.status_code}')
+    return r.json() or {}
+
+
+def _gog_catalog(q):
+    """GOG's current store search (catalog.gog.com v1)."""
+    data = _get('https://catalog.gog.com/v1/catalog', {
+        'query': f'like:{q}', 'limit': LIMIT, 'productType': 'in:game,pack', 'order': 'desc:score'})
     out = []
-    for p in (r.json() or {}).get('products') or []:
-        gid, title, img = str(p.get('id') or ''), (p.get('title') or '').strip(), p.get('image') or ''
+    for p in data.get('products') or []:
+        gid, title = str(p.get('id') or ''), (p.get('title') or '').strip()
         if gid and title and ID_OK.match(gid):
-            if img.startswith('//'):
-                img = 'https:' + img
-            out.append(_item('gog', gid, title, image=(img + '_392.jpg') if img.startswith('https://') else None))
+            out.append(_item('gog', gid, title, image=_https(p.get('coverHorizontal') or p.get('coverVertical'))))
     return out
 
 
-def _xbox(q):
-    import requests
-    r = requests.get('https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest',
-                     params={'market': 'IN', 'languages': 'en-IN', 'query': q,
-                             'productFamilyNames': 'Games', 'platformDependencyName': 'Windows.Desktop'},
-                     timeout=6)
-    r.raise_for_status()
+def _gog_embed(q):
+    """GOG's older search (embed.gog.com); kept as the fallback."""
+    data = _get('https://embed.gog.com/games/ajax/filtered', {'mediaType': 'game', 'search': q, 'limit': LIMIT})
     out = []
-    for fam in (r.json() or {}).get('Results') or []:
+    for p in data.get('products') or []:
+        gid, title, img = str(p.get('id') or ''), (p.get('title') or '').strip(), _https(p.get('image'))
+        if gid and title and ID_OK.match(gid):
+            out.append(_item('gog', gid, title, image=(img + '_392.jpg') if img else None))
+    return out
+
+
+def _gog(q):
+    try:
+        found = _gog_catalog(q)
+    except Exception:
+        current_app.logger.warning('GOG catalog search failed, trying embed.gog.com', exc_info=True)
+        found = []
+    return found or _gog_embed(q)
+
+
+def _xbox(q):
+    data = _get('https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest', {
+        'market': 'IN', 'languages': 'en-IN', 'query': q,
+        'productFamilyNames': 'Games', 'platformDependencyName': 'Windows.Desktop'})
+    out = []
+    for fam in data.get('Results') or []:
         for p in fam.get('Products') or []:
-            gid, title, img = str(p.get('ProductId') or ''), (p.get('Title') or '').strip(), p.get('Icon') or ''
+            gid, title = str(p.get('ProductId') or ''), (p.get('Title') or '').strip()
             if gid and title and ID_OK.match(gid):
-                if img.startswith('//'):
-                    img = 'https:' + img
-                out.append(_item('xbox', gid, title, image=img if img.startswith('https://') else None))
+                out.append(_item('xbox', gid, title, image=_https(p.get('Icon'))))
     return out
 
 
@@ -146,8 +182,8 @@ def _live(store, q):
         return []
     try:
         return (_gog if store == 'gog' else _xbox)(q)
-    except Exception:
-        current_app.logger.warning('Launcher store search failed store=%s', store, exc_info=True)
+    except Exception as exc:
+        current_app.logger.warning('Launcher store search failed store=%s error=%s', store, type(exc).__name__)
         return []
 
 
@@ -155,7 +191,7 @@ def search(store, query=None):
     """{'items': [...], 'elsewhere': [...]} for the install dialog. Same item shape as Steam search."""
     q = _norm((query or '')[:80])
     items, seen = [], set()
-    for it in _curated(store, q) + _live(store, q):
+    for it in _live(store, q) + _curated(store, q):  # live store first; curated fills in / covers outages
         key = it['game_id'].lower()
         if key not in seen:
             seen.add(key)
