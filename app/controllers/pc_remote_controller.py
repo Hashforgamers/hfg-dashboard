@@ -108,7 +108,7 @@ def games(vendor_id):
 @jwt_required()
 def game_catalog(vendor_id):
     _cafe(vendor_id)
-    return jsonify(service.search_catalog(request.args.get('q')))
+    return jsonify(service.search_catalog(request.args.get('q'), request.args.get('store') or 'steam'))
 
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-screens')
@@ -162,3 +162,87 @@ def kiosk_screen():
     width = request.headers.get('X-Image-Width', type=int)
     height = request.headers.get('X-Image-Height', type=int)
     return jsonify(service.save_screen(link, request.get_data(cache=False), width, height))
+
+
+# ---- admin PC control: now playing, remote desktop sessions, file transfers
+
+class _Control:
+    """app.services.pc_control, imported on first use."""
+    def __getattr__(self, name):
+        from app.services import pc_control as module
+        return getattr(module, name)
+
+
+pc_control = _Control()
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-remote-sessions')
+@jwt_required()
+def start_remote_session(vendor_id):
+    actor, role = _cafe(vendor_id)
+    return jsonify(pc_control.start_session(vendor_id, actor, role, _body())), 201
+
+
+@bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-remote-sessions')
+@jwt_required()
+def list_remote_sessions(vendor_id):
+    _cafe(vendor_id)
+    return jsonify(pc_control.list_sessions(vendor_id, console_id=request.args.get('console_id', type=int),
+                                            active=request.args.get('active') == '1',
+                                            limit=request.args.get('limit', 50, type=int)))
+
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-remote-sessions/<session_id>/signal')
+@jwt_required()
+def remote_session_signal(vendor_id, session_id):
+    actor, role = _cafe(vendor_id)
+    return jsonify(pc_control.dashboard_signal(vendor_id, actor, role, session_id, _body()))
+
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-remote-sessions/<session_id>/end')
+@jwt_required()
+def end_remote_session(vendor_id, session_id):
+    actor, role = _cafe(vendor_id)
+    return jsonify(pc_control.end_session(vendor_id, actor, role, session_id, request.get_json(silent=True) or {}))
+
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-file-transfers')
+@jwt_required()
+def create_file_transfer(vendor_id):
+    actor, role = _cafe(vendor_id)
+    return jsonify(pc_control.create_transfer(vendor_id, actor, role, _body())), 201
+
+
+@bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-file-transfers')
+@jwt_required()
+def list_file_transfers(vendor_id):
+    _cafe(vendor_id)
+    return jsonify(pc_control.list_transfers(vendor_id, console_id=request.args.get('console_id', type=int),
+                                             session_id=request.args.get('session_id'),
+                                             limit=request.args.get('limit', 50, type=int)))
+
+
+@bp_pc_remote.post('/api/kiosk/activity')
+def kiosk_activity():
+    return jsonify(pc_control.save_activity(agent_link(), _body()))
+
+
+@bp_pc_remote.get('/api/kiosk/remote-sessions')
+def kiosk_remote_sessions():
+    return jsonify(pc_control.kiosk_sessions(agent_link()))
+
+
+@bp_pc_remote.post('/api/kiosk/remote-sessions/<session_id>/signal')
+def kiosk_remote_signal(session_id):
+    link = agent_link()
+    return jsonify(pc_control.kiosk_signal(link, session_id, _body()))
+
+
+@bp_pc_remote.get('/api/kiosk/file-transfers/<transfer_id>')
+def kiosk_file_transfer(transfer_id):
+    return jsonify(pc_control.kiosk_transfer(agent_link(), transfer_id))
+
+
+@bp_pc_remote.post('/api/kiosk/file-transfers/<transfer_id>/status')
+def kiosk_file_transfer_status(transfer_id):
+    link = agent_link()
+    return jsonify(pc_control.kiosk_transfer_status(link, transfer_id, _body()))
