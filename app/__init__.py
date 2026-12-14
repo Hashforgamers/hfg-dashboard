@@ -197,6 +197,8 @@ def create_app():
     app.register_blueprint(bp_console_tv)
     from app.controllers.instagram_controller import register_instagram
     register_instagram(app)
+    from app.controllers.meta_ads_controller import register_meta_ads
+    register_meta_ads(app)
     from app.controllers.session_extensions_controller import bp_extensions
     app.register_blueprint(bp_extensions)
     from app.controllers.delay_strikes_controller import bp_delay_strikes

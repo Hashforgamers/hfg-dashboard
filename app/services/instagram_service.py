@@ -36,7 +36,8 @@ GRAPH_HOST = 'https://graph.instagram.com'
 AUTHORIZE_URL = 'https://www.instagram.com/oauth/authorize'
 TOKEN_URL = 'https://api.instagram.com/oauth/access_token'
 SCOPES = ('instagram_business_basic', 'instagram_business_manage_comments',
-          'instagram_business_content_publish', 'instagram_business_manage_messages')
+          'instagram_business_content_publish', 'instagram_business_manage_messages',
+          'instagram_business_manage_insights')
 STATE_PURPOSE = 'instagram_connect'
 TIMEOUT = 20
 CAPTION_LIMIT = 2200
@@ -349,7 +350,8 @@ def status(vendor_id):
     if not row:
         return base
     base.update(username=row['username'], connected_at=row['connected_at'].isoformat(),
-                token_expires_at=row['token_expires_at'].isoformat(), last_error=row['last_error'])
+                token_expires_at=row['token_expires_at'].isoformat(), last_error=row['last_error'],
+                missing_scopes=missing_scopes(row))
     if not configured():
         return base
     try:
@@ -364,6 +366,13 @@ def status(vendor_id):
     base['profile'] = {k: profile.get(k) for k in ('username', 'name', 'profile_picture_url', 'followers_count',
                                                    'follows_count', 'media_count', 'biography', 'website')}
     return base
+
+
+def missing_scopes(row):
+    """Permissions this version asks for that the cafe's current login did not grant
+    (connected before a feature was added). Unknown when Meta did not report them."""
+    granted = {s.strip() for s in str(row['scopes'] or '').split(',') if s.strip()}
+    return [s for s in SCOPES if s not in granted] if granted else []
 
 
 def _total(item):
@@ -603,24 +612,26 @@ def _file_size(storage):
 
 
 def check_files(kind, files):
-    if kind not in ('image', 'carousel', 'reel'):
-        raise InstagramError('Choose a photo, carousel or reel.', 400, 'bad_kind')
+    if kind not in ('image', 'carousel', 'reel', 'story'):
+        raise InstagramError('Choose a photo, carousel, reel or story.', 400, 'bad_kind')
     files = [f for f in files if f and f.filename]
-    wanted = {'image': (1, 1), 'carousel': (2, 10), 'reel': (1, 1)}[kind]
+    wanted = {'image': (1, 1), 'carousel': (2, 10), 'reel': (1, 1), 'story': (1, 1)}[kind]
     if not wanted[0] <= len(files) <= wanted[1]:
         raise InstagramError({'image': 'Add one photo.', 'carousel': 'Add 2 to 10 photos for a carousel.',
-                              'reel': 'Add one video for a reel.'}[kind], 400, 'bad_files')
+                              'reel': 'Add one video for a reel.', 'story': 'Add one photo or video for the story.'}[kind],
+                             400, 'bad_files')
     for f in files:
         mimetype = (f.mimetype or '').lower()
         size = _file_size(f)
-        if kind == 'reel':
+        if kind == 'reel' or (kind == 'story' and mimetype in VIDEO_TYPES):
             if mimetype not in VIDEO_TYPES:
-                raise InstagramError('Reels must be an MP4 or MOV video.', 400, 'bad_type')
+                raise InstagramError('Videos must be MP4 or MOV.', 400, 'bad_type')
             if size > VIDEO_MAX:
                 raise InstagramError('Keep the video under 100 MB.', 400, 'too_big')
         else:
             if mimetype not in IMAGE_TYPES:
-                raise InstagramError('Photos must be JPG, PNG, WEBP or HEIC.', 400, 'bad_type')
+                raise InstagramError('Stories must be a photo (JPG, PNG, WEBP, HEIC) or a video (MP4, MOV).' if kind == 'story'
+                                     else 'Photos must be JPG, PNG, WEBP or HEIC.', 400, 'bad_type')
             if size > IMAGE_MAX:
                 raise InstagramError('Keep each photo under 8 MB.', 400, 'too_big')
     return files
@@ -653,6 +664,10 @@ def _upload(vendor_id, storage, video):
     return result['secure_url']
 
 
+def _is_video(kind, storage):
+    return kind == 'reel' or (kind == 'story' and (storage.mimetype or '').lower() in VIDEO_TYPES)
+
+
 def _caption(value):
     caption = str(value or '').strip()
     if len(caption) > CAPTION_LIMIT:
@@ -681,10 +696,10 @@ def create_post(vendor_id, actor, kind, caption, files, client_id=None):
         if existing['vendor_id'] != vendor_id:
             raise InstagramError('Refresh the page and try posting again.', 409, 'bad_client_id')
         return _post_out(existing)
-    caption = _caption(caption)
+    caption = '' if kind == 'story' else _caption(caption)
     files = check_files(kind, files)
     account_token(vendor_id)
-    urls = [_upload(vendor_id, f, kind == 'reel') for f in files]
+    urls = [_upload(vendor_id, f, _is_video(kind, f)) for f in files]
     db.session.execute(text('''INSERT INTO instagram_posts(id, vendor_id, kind, caption, media_urls, status, created_by)
         VALUES(:id, :v, :k, :c, CAST(:urls AS jsonb), 'uploaded', :actor) ON CONFLICT(id) DO NOTHING'''),
         {'id': post_id, 'v': vendor_id, 'k': kind, 'c': caption, 'urls': json.dumps(urls), 'actor': actor[:80]})
@@ -726,6 +741,10 @@ def _create_container(token, ig, kind, caption, urls):
     if kind == 'reel':
         return graph('POST', f'{ig}/media', token, data={'media_type': 'REELS', 'video_url': urls[0],
                                                           'caption': caption, 'share_to_feed': 'true'})['id']
+    if kind == 'story':
+        # Stories take no caption. Videos were stored as .mp4 by _upload.
+        source = 'video_url' if urls[0].lower().endswith('.mp4') else 'image_url'
+        return graph('POST', f'{ig}/media', token, data={'media_type': 'STORIES', source: urls[0]})['id']
     children = [graph('POST', f'{ig}/media', token, data={'image_url': url, 'is_carousel_item': 'true'})['id'] for url in urls]
     return graph('POST', f'{ig}/media', token, data={'media_type': 'CAROUSEL', 'children': ','.join(children),
                                                       'caption': caption})['id']
@@ -793,3 +812,87 @@ def publishing_quota(vendor_id):
     item = (data.get('data') or [{}])[0]
     return {'used': item.get('quota_usage'), 'total': (item.get('config') or {}).get('quota_total')}
 
+
+
+# --------------------------------------------------------------------- stories and post insights
+
+# What Instagram reports per kind of media (Instagram Media Insights reference). `impressions`
+# and the old video metrics are gone for new media; `views` replaced them.
+MEDIA_METRICS = {
+    'FEED': ('reach', 'views', 'likes', 'comments', 'saved', 'shares', 'total_interactions', 'profile_visits', 'follows'),
+    'REELS': ('reach', 'views', 'likes', 'comments', 'saved', 'shares', 'total_interactions', 'ig_reels_avg_watch_time'),
+    'STORY': ('reach', 'views', 'replies', 'shares', 'total_interactions', 'profile_visits', 'follows', 'navigation'),
+}
+BASIC_METRICS = ('reach', 'views', 'total_interactions')
+STORY_FIELDS = 'id,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp'
+
+
+def _metric_values(payload):
+    out = {}
+    for item in payload.get('data', []):
+        value = _total(item)
+        if value is None:
+            values = item.get('values') or []
+            value = values[0].get('value') if values and isinstance(values[0].get('value'), (int, float)) else None
+        out[item.get('name')] = value
+    return out
+
+
+def _media_insights(token, media_id, product_type):
+    """One media's numbers. Falls back to the basic set when Instagram refuses a metric for this
+    media (older posts, carousels), and to None when it has no numbers at all (a story with fewer
+    than 5 views, or one older than 24 hours)."""
+    metrics = MEDIA_METRICS.get(product_type or 'FEED', MEDIA_METRICS['FEED'])
+    for wanted in (metrics, BASIC_METRICS):
+        try:
+            return _metric_values(graph('GET', f'{media_id}/insights', token, params={'metric': ','.join(wanted)}))
+        except InstagramError as error:
+            if error.code in ('reconnect', 'rate_limited'):
+                raise
+    return None
+
+
+def media_insights(vendor_id, media_id):
+    media_id = _id(media_id)
+    token, _ = account_token(vendor_id)
+    try:
+        info = graph('GET', media_id, token, params={'fields': 'id,media_type,media_product_type,timestamp'})
+        product = info.get('media_product_type') or 'FEED'
+        return {'id': media_id, 'media_product_type': product, 'metrics': _media_insights(token, media_id, product)}
+    except InstagramError as error:
+        _mark_error(vendor_id, error)
+        raise
+
+
+def _many_insights(token, items):
+    """Insights for several media at once; each is a separate Meta call, so run a few in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda m: _safe(lambda: _media_insights(token, m['id'], m.get('media_product_type'))), items))
+    for item, metrics in zip(items, results):
+        item['metrics'] = metrics
+    return items
+
+
+def stories(vendor_id):
+    """Stories live right now (the last 24 hours), each with its views, replies and taps."""
+    token, row = account_token(vendor_id)
+    try:
+        data = graph('GET', f"{row['ig_user_id']}/stories", token, params={'fields': STORY_FIELDS, 'limit': 50})
+        items = [dict(item, media_product_type='STORY') for item in data.get('data', [])]
+        items.sort(key=lambda s: s.get('timestamp') or '', reverse=True)
+        return _many_insights(token, items)
+    except InstagramError as error:
+        _mark_error(vendor_id, error)
+        raise
+
+
+def content_performance(vendor_id, limit=12):
+    """The latest posts with reach, views, saves and shares, so the cafe can see what works."""
+    token, _ = account_token(vendor_id)
+    try:
+        data = graph('GET', 'me/media', token, params={'fields': MEDIA_FIELDS, 'limit': max(1, min(int(limit or 12), 25))})
+        return _many_insights(token, data.get('data', []))
+    except InstagramError as error:
+        _mark_error(vendor_id, error)
+        raise
