@@ -834,6 +834,70 @@ def touch(link):
         current_app.logger.exception('PC presence update failed link=%s', link.id)
 
 
+# ----------------------------------------------------------------- LAN heartbeat
+
+LAN_CAPABILITY = 'pc_lan_presence_v1'
+LAN_MAX_PEERS = 64
+LAN_MAX_AGE_SECONDS = 120
+
+
+def lan_ready():
+    try:
+        return db.engine.dialect.name == 'postgresql' and bool(
+            db.session.execute(text("SELECT to_regclass('kiosk_pc_lan_presence')")).scalar())
+    except Exception:
+        db.session.rollback()
+        return False
+
+
+def save_lan_peers(link, data):
+    """A kiosk reports the PCs of its cafe it heard on the LAN: {"peers": [{"console_id": 7, "age_seconds": 4}]}.
+
+    Only PCs of the reporter's own cafe count; the reporter itself is online by this call."""
+    if not isinstance(data, dict) or not isinstance(data.get('peers', []), list):
+        raise CafeError('Supply {"peers": [...]}')
+    touch(link)
+    if not lan_ready():
+        return {'ok': True, 'stored': False, 'accepted': 0}
+    now = utcnow()
+    heard = {}
+    for peer in (data.get('peers') or [])[:LAN_MAX_PEERS]:
+        if not isinstance(peer, dict):
+            continue
+        console_id, age = peer.get('console_id'), peer.get('age_seconds', 0)
+        if type(console_id) is not int or console_id == link.console_id:
+            continue
+        if not isinstance(age, (int, float)) or isinstance(age, bool) or age < 0 or age > LAN_MAX_AGE_SECONDS:
+            continue
+        seen = now - timedelta(seconds=age)
+        if console_id not in heard or seen > heard[console_id]:
+            heard[console_id] = seen
+    mine = set(_pcs(link.vendor_id)) if heard else set()
+    accepted = 0
+    for console_id, seen in heard.items():
+        if console_id not in mine:
+            continue
+        db.session.execute(text("""
+            INSERT INTO kiosk_pc_lan_presence (vendor_id, console_id, seen_at, seen_by_console_id)
+            VALUES (:v, :c, :at, :by)
+            ON CONFLICT (vendor_id, console_id) DO UPDATE SET seen_at = EXCLUDED.seen_at,
+                seen_by_console_id = EXCLUDED.seen_by_console_id
+            WHERE kiosk_pc_lan_presence.seen_at < EXCLUDED.seen_at"""),
+            {'v': link.vendor_id, 'c': console_id, 'at': seen, 'by': link.console_id})
+        accepted += 1
+    db.session.commit()
+    return {'ok': True, 'stored': True, 'accepted': accepted}
+
+
+def _lan_presence(vendor_id):
+    if not lan_ready():
+        return {}
+    rows = db.session.execute(text(
+        'SELECT console_id, seen_at, seen_by_console_id FROM kiosk_pc_lan_presence WHERE vendor_id=:v'),
+        {'v': vendor_id}).mappings().all()
+    return {row['console_id']: row for row in rows}
+
+
 def _presence(vendor_id):
     rows = db.session.execute(text('SELECT link_id, last_seen_at FROM kiosk_pc_presence WHERE vendor_id=:v'),
                               {'v': vendor_id}).mappings().all()
@@ -919,6 +983,7 @@ def fleet(vendor_id, role):
     links = _links(vendor_id)
     inventories = _inventories(vendor_id)
     presence = _presence(vendor_id)
+    lan = _lan_presence(vendor_id)
     reports = {row['console_id']: row for row in db.session.execute(text("""
         SELECT DISTINCT ON (console_id) console_id, app_version, report, reported_at FROM kiosk_pc_reports
         WHERE vendor_id=:v ORDER BY console_id, reported_at DESC"""), {'v': vendor_id}).mappings().all()} \
@@ -960,11 +1025,18 @@ def fleet(vendor_id, role):
         report_row = reports.get(console_id)
         report = _json(report_row['report']) if report_row else None
         supported = _supported(inventory)
+        lan_row = lan.get(console_id)
+        lan_seen = lan_row['seen_at'] if lan_row else None
         items.append({
             'console_id': console_id, 'console_name': names.get(console_id) or f'PC {console_id}',
             'linked': link_id is not None,
             'online': bool(seen and (now - seen).total_seconds() <= ONLINE_SECONDS),
             'last_seen_at': stamp(seen),
+            # LAN heartbeat: another PC of the cafe heard this one on the LAN. Online here but
+            # Offline above means the PC is on and lost its link to the server (not asleep or off).
+            'lan_online': bool(lan_seen and (now - lan_seen).total_seconds() <= ONLINE_SECONDS),
+            'lan_seen_at': stamp(lan_seen),
+            'lan_seen_by': lan_row['seen_by_console_id'] if lan_row else None,
             'busy': _busy(vendor_id, console_id) if link_id else False,
             'kiosk_state': (report or {}).get('kiosk_state'),
             'app_version': (inventory or {}).get('app_version') or (report_row['app_version'] if report_row else None),

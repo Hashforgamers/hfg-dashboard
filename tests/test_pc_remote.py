@@ -328,3 +328,73 @@ def test_fleet_hides_stale_links_and_uses_the_live_link(api):
         assert e.service._links(1)[1] == 3
         assert e.db.session.execute(text(
             "SELECT count(*) FROM console_link_sessions WHERE status='active'")).scalar() == 5
+
+
+def test_an_idle_kiosk_polling_the_lock_screen_stays_online(api):
+    # An idle PC at the lock screen never posts activity or a session heartbeat: it polls
+    # /api/cafe/agent/session (5 s), /api/cafe/agent/qr and /api/kiosk/lan-shares (60 s).
+    # Each of those must keep it Online, or the PC Kiosk page shows it Offline after 90 s.
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        assert client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL)).json['stored'] is True
+
+        def age_presence():
+            e.db.session.execute(text("UPDATE kiosk_pc_presence SET last_seen_at = last_seen_at - interval '1 hour'"))
+            e.db.session.commit()
+            pc1 = client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]
+            assert pc1['console_id'] == 1 and pc1['online'] is False
+
+        for poll in (lambda: client.get('/api/cafe/agent/session', headers=PC1),
+                     lambda: client.post('/api/cafe/agent/qr', headers=PC1),
+                     lambda: client.get('/api/kiosk/lan-shares', headers=PC1),
+                     lambda: client.get('/api/kiosk/commands', headers=PC1)):
+            age_presence()
+            assert poll().status_code == 200
+            pc1 = client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]
+            assert pc1['online'] is True
+        # A rejected token proves nothing.
+        age_presence()
+        assert client.get('/api/cafe/agent/session', headers={'Authorization': 'Bearer nope'}).status_code == 401
+        assert client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]['online'] is False
+
+
+def test_dashboard_session_attaches_to_the_live_link_not_a_stale_one(api):
+    e = api
+    with e.app.app_context():
+        from app.services.kiosk_unlock_redelivery import live_link
+        assert live_link(1, 1).id == 1
+        e.db.session.execute(text("""INSERT INTO console_link_sessions (id, vendor_id, console_id, status, session_token)
+            VALUES (3, 1, 1, 'active', 'agent-stale'), (4, 1, 2, 'active', 'agent-newer')"""))
+        e.db.session.commit()
+        assert live_link(1, 1).id == 3  # nobody seen yet: the newest
+        client = e.app.test_client()
+        assert client.get('/api/kiosk/lan-shares', headers=PC1).status_code == 200  # the kiosk on link 1 polls
+        assert live_link(1, 1).id == 1 and live_link(1, 2).id == 4 and live_link(1, 99) is None
+
+
+def test_lan_heartbeat_tells_asleep_from_lost_server_link(api):
+    e = api
+    with e.app.app_context():
+        raw = e.db.engine.raw_connection()
+        try:
+            raw.cursor().execute((ROOT / 'sql' / '20261215_kiosk_lan_presence.sql').read_text()); raw.commit()
+        finally:
+            raw.close()
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        # PC 1 heard PC 2 on the LAN 5 s ago; itself, a PC of another cafe and junk are ignored.
+        got = client.post('/api/kiosk/lan-peers', headers=PC1, json={'peers': [
+            {'console_id': 2, 'age_seconds': 5}, {'console_id': 1}, {'console_id': 999},
+            {'console_id': '2'}, {'console_id': 2, 'age_seconds': 9999}, 'x']})
+        assert got.status_code == 200 and got.json == {'ok': True, 'stored': True, 'accepted': 1}
+        assert client.post('/api/kiosk/lan-peers', headers=PC1, json={'peers': 'nope'}).status_code == 400
+        assert client.post('/api/kiosk/lan-peers', json={'peers': []}).status_code == 401
+        fleet = {pc['console_id']: pc for pc in client.get('/api/cafe/1/pc-fleet', headers=owner).json['items']}
+        assert fleet[1]['online'] is True  # reporting proves the reporter is on
+        assert fleet[2]['online'] is False and fleet[2]['lan_online'] is True and fleet[2]['lan_seen_by'] == 1
+        # An older report never moves the time back.
+        client.post('/api/kiosk/lan-peers', headers=PC1, json={'peers': [{'console_id': 2, 'age_seconds': 100}]})
+        e.db.session.execute(text("UPDATE kiosk_pc_lan_presence SET seen_at = seen_at - interval '10 minutes'"))
+        e.db.session.commit()
+        fleet = {pc['console_id']: pc for pc in client.get('/api/cafe/1/pc-fleet', headers=owner).json['items']}
+        assert fleet[2]['lan_online'] is False and fleet[2]['lan_seen_at']

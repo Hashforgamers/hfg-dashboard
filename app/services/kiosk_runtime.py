@@ -156,8 +156,8 @@ def notify_console_runtime(vendor_id, console_ids, ended_booking_id=None, unlock
             if active:
                 from app.services.session_extensions import ready,attach
                 if ready():
-                    from app.models.console_link_session import ConsoleLinkSession
-                    link=ConsoleLinkSession.query.filter_by(vendor_id=vendor_id,console_id=cid,status='active').first()
+                    from app.services.kiosk_unlock_redelivery import live_link
+                    link=live_link(vendor_id,cid)  # not a stale second link
                     if link:
                         attach(link,{'kind':'booking','id':str(active['booking_id'])})
                         active=booking_window(vendor_id,active['booking_id'],cid)
@@ -378,8 +378,8 @@ def secure_start(fn=None, *, verify_only=False, phone=False):
             from app.services.pc_commands import issue
             from app.services.session_extensions import ready,attach
             if ready():
-                from app.models.console_link_session import ConsoleLinkSession
-                link=ConsoleLinkSession.query.filter_by(vendor_id=vendor_id,console_id=console_id,status='active').first()
+                from app.services.kiosk_unlock_redelivery import live_link
+                link=live_link(vendor_id,console_id)  # not a stale second link
                 if link:
                     attach(link,{'kind':'booking','id':str(target['id'])})
                     window=booking_window(vendor_id,target['id'],console_id)

@@ -130,6 +130,7 @@ def env(monkeypatch):
     load('app.services.kiosk_security','app/services/kiosk_security.py')
     load('app.services.pc_commands','app/services/pc_commands.py')
     load('app.services.kiosk_runtime','app/services/kiosk_runtime.py')
+    load('app.services.kiosk_unlock_redelivery','app/services/kiosk_unlock_redelivery.py')
     load('app.services.session_realtime','app/services/session_realtime.py')
     load('app.services.kid_credit','app/services/kid_credit.py')
     extensions=load('app.services.session_extensions','app/services/session_extensions.py')
