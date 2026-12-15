@@ -999,6 +999,13 @@ def fleet(vendor_id, role):
     open_by_pc = {}
     for row in open_rows:
         open_by_pc.setdefault(row['console_id'], []).append(_public(row, names))
+    # The last finished download per PC (a day back), so a failed Steam install says why.
+    last_download = {row['console_id']: _download_view(_public(row, names)) for row in db.session.execute(text("""
+        SELECT DISTINCT ON (console_id) * FROM pc_remote_commands
+        WHERE vendor_id=:v AND action = ANY(:a) AND status IN ('succeeded','failed','rejected','expired','cancelled')
+          AND COALESCE(finished_at, created_at) > :since
+        ORDER BY console_id, COALESCE(finished_at, created_at) DESC"""),
+        {'v': vendor_id, 'a': list(DOWNLOAD_ACTIONS), 'since': utcnow() - timedelta(days=1)}).mappings().all()}
     now = utcnow()
     playing, open_sessions = {}, {}
     try:
@@ -1047,11 +1054,34 @@ def fleet(vendor_id, role):
             'kiosk_update_needed': supported is None,
             'screen_at': stamp(screens.get(console_id)),
             'open_commands': open_by_pc.get(console_id, [])[:5],
+            'downloads': _downloads(open_by_pc.get(console_id, [])),
+            'last_download': last_download.get(console_id),
             'now_playing': playing.get(console_id),
             'remote_sessions': open_sessions.get(console_id, []),
         })
     return {'items': items, 'catalog': catalog(role), 'server_time': stamp(now),
             'online_seconds': ONLINE_SECONDS}
+
+
+DOWNLOAD_ACTIONS = ('install_game', 'update_game', 'update_all_games', 'copy_game_lan', 'verify_game')
+
+
+def _downloads(commands):
+    """Game downloads on one PC (install, update, LAN copy, verify) for the PC Kiosk page:
+    waiting (queued, or sent and waiting for the PC to be free) or running with progress."""
+    return [_download_view(c) for c in commands if c.get('action') in DOWNLOAD_ACTIONS]
+
+
+def _download_view(c):
+    params = c.get('params') or {}
+    state = {'running': 'downloading', 'succeeded': 'done', 'queued': 'waiting', 'sent': 'waiting',
+             'accepted': 'waiting'}.get(c.get('status'), 'failed')
+    return {'command_id': c.get('command_id'), 'action': c.get('action'), 'label': c.get('label'),
+            'store': params.get('store'), 'game_id': params.get('game_id'),
+            'name': params.get('name') or params.get('game_id') or c.get('label'),
+            'state': state, 'status': c.get('status'), 'progress': c.get('progress'), 'message': c.get('message'),
+            'when': params.get('when'), 'created_at': c.get('created_at'), 'started_at': c.get('started_at'),
+            'finished_at': c.get('finished_at')}
 
 
 def games(vendor_id):

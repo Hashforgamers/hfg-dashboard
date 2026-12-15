@@ -120,3 +120,21 @@ def test_migration_is_repeatable(env):
     e = env
     with e.app.app_context():
         migrate(e, '20261210_kiosk_pc_settings.sql', '20261210_kiosk_pc_settings.sql')
+
+
+def test_power_idle_sleep_is_off_by_default_and_can_be_set(env):
+    e = env
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        # Before the migration and after it: PCs stay awake unless the cafe turns sleep on.
+        assert client.get('/api/kiosk/settings', headers=PC).json['settings']['power'] == {
+            'sleep_when_idle': False, 'idle_sleep_minutes': 30}
+        e.db.session.rollback()
+        migrate(e, '20261207_session_end_staff_decision.sql', '20261210_kiosk_pc_settings.sql')
+        assert client.get('/api/kiosk/settings', headers=PC).json['settings']['power']['sleep_when_idle'] is False
+        put = client.put('/api/cafe/1/kiosk-settings', headers=owner, json={'settings': {
+            'power': {'sleep_when_idle': True, 'idle_sleep_minutes': 45}}})
+        assert put.status_code == 200 and put.json['settings']['power'] == {'sleep_when_idle': True, 'idle_sleep_minutes': 45}
+        assert client.get('/api/kiosk/settings', headers=PC).json['settings']['power']['idle_sleep_minutes'] == 45
+        for bad in ({'idle_sleep_minutes': 1}, {'idle_sleep_minutes': '30'}, {'sleep_when_idle': 'yes'}, {'deep_sleep': True}):
+            assert client.put('/api/cafe/1/kiosk-settings', headers=owner, json={'settings': {'power': bad}}).status_code == 400

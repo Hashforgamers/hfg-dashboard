@@ -398,3 +398,26 @@ def test_lan_heartbeat_tells_asleep_from_lost_server_link(api):
         e.db.session.commit()
         fleet = {pc['console_id']: pc for pc in client.get('/api/cafe/1/pc-fleet', headers=owner).json['items']}
         assert fleet[2]['lan_online'] is False and fleet[2]['lan_seen_at']
+
+
+def test_fleet_shows_game_downloads_and_the_last_result(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        made = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'install_game', 'console_ids': [1], 'params': {'store': 'steam', 'game_id': '730', 'name': 'Counter-Strike 2'}})
+        assert made.status_code == 201, made.json
+        cid = made.json['commands'][0]['command_id']
+        pc = client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]
+        assert pc['downloads'][0]['name'] == 'Counter-Strike 2' and pc['downloads'][0]['state'] == 'waiting'
+        assert pc['last_download'] is None
+        assert client.post(f'/api/kiosk/commands/{cid}/status', headers=PC1,
+                           json={'status': 'running', 'progress': 42, 'message': 'Downloading 42%'}).status_code == 200
+        d = client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]['downloads'][0]
+        assert d['state'] == 'downloading' and d['progress'] == 42 and d['store'] == 'steam' and d['message'] == 'Downloading 42%'
+        assert client.post(f'/api/kiosk/commands/{cid}/status', headers=PC1, json={
+            'status': 'failed', 'message': "The Steam account on this PC doesn't own Counter-Strike 2"}).status_code == 200
+        pc = client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]
+        assert pc['downloads'] == []
+        assert pc['last_download']['state'] == 'failed' and 'own' in pc['last_download']['message']
