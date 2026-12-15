@@ -35,15 +35,37 @@ from app.services.kiosk_security import KioskError, bearer_token, positive_id
 PC_KIOSK = 'PC_KIOSK'
 CONSOLE_TV = 'CONSOLE_TV'
 TV_PLATFORMS = ('ANDROID_TV', 'GOOGLE_TV', 'TIZEN', 'WEBOS')
-CAPABILITIES = ('switchToApp', 'switchToHdmi', 'lockEnforcement')
+CAPABILITIES = ('switchToApp', 'switchToHdmi', 'lockEnforcement',
+                # PS TV v2 (sql/20261215_ps_tv.sql): what the TV app says it can also do.
+                'showMessage', 'volumeControl', 'consolePower', 'screenPower', 'appRestart', 'tvReboot', 'appUpdate')
 LIFECYCLE = ('IDLE', 'ACTIVE', 'EXPIRING', 'EXPIRED', 'ENDED')
 DISPLAY_STATUSES = ('NOT_REQUESTED', 'PENDING', 'SUCCEEDED', 'FAILED', 'UNSUPPORTED', 'UNVERIFIED')
 RESULT_STATUSES = ('SUCCEEDED', 'FAILED', 'UNSUPPORTED', 'UNVERIFIED')
-COMMAND_TYPES = ('LOCK', 'UNLOCK', 'HDMI_TEST')
+DISPLAY_COMMANDS = ('LOCK', 'UNLOCK', 'HDMI_TEST')
+V2_COMMANDS = ('SHOW_MESSAGE', 'SET_VOLUME', 'CONSOLE_STANDBY', 'CONSOLE_WAKE', 'SCREEN_OFF', 'SCREEN_ON',
+               'RESTART_APP', 'REBOOT_TV', 'UPDATE_APP')
+COMMAND_TYPES = DISPLAY_COMMANDS + V2_COMMANDS
 COMMAND_EVENTS = {'LOCK': 'device.lock.requested', 'UNLOCK': 'device.unlock.requested',
-                  'HDMI_TEST': 'device.hdmi_test.requested'}
-# Which capability a command result is evidence for.
-COMMAND_CAPABILITY = {'LOCK': 'lockEnforcement', 'UNLOCK': 'switchToHdmi', 'HDMI_TEST': 'switchToHdmi'}
+                  'HDMI_TEST': 'device.hdmi_test.requested',
+                  'SHOW_MESSAGE': 'device.message.requested', 'SET_VOLUME': 'device.volume.requested',
+                  'CONSOLE_STANDBY': 'device.console_standby.requested', 'CONSOLE_WAKE': 'device.console_wake.requested',
+                  'SCREEN_OFF': 'device.screen_off.requested', 'SCREEN_ON': 'device.screen_on.requested',
+                  'RESTART_APP': 'device.app_restart.requested', 'REBOOT_TV': 'device.reboot.requested',
+                  'UPDATE_APP': 'device.app_update.requested'}
+# Which capability a command result is evidence for (and, for v2 commands,
+# which capability the TV must claim before the dashboard may send it).
+COMMAND_CAPABILITY = {'LOCK': 'lockEnforcement', 'UNLOCK': 'switchToHdmi', 'HDMI_TEST': 'switchToHdmi',
+                      'SHOW_MESSAGE': 'showMessage', 'SET_VOLUME': 'volumeControl',
+                      'CONSOLE_STANDBY': 'consolePower', 'CONSOLE_WAKE': 'consolePower',
+                      'SCREEN_OFF': 'screenPower', 'SCREEN_ON': 'screenPower',
+                      'RESTART_APP': 'appRestart', 'REBOOT_TV': 'tvReboot', 'UPDATE_APP': 'appUpdate'}
+# Minimum staff role per admin action (owner > manager > staff), like PC Kiosk.
+ROLE_RANK = {'staff': 1, 'manager': 2, 'owner': 3}
+COMMAND_ROLE = {'REBOOT_TV': 'manager', 'UPDATE_APP': 'manager'}
+MAINTENANCE_ROLE = 'manager'
+# Result window per command (seconds); others use CONSOLE_TV_COMMAND_TTL_SECONDS.
+COMMAND_TTL = {'REBOOT_TV': 300, 'UPDATE_APP': 900, 'RESTART_APP': 120}
+CONSOLE_POWER = ('ON', 'STANDBY', 'OFF', 'UNKNOWN')
 REPORTED = {'SUCCEEDED': 'DEVICE_REPORTED_SUCCESS', 'FAILED': 'DEVICE_REPORTED_FAILURE',
             'UNSUPPORTED': 'UNSUPPORTED', 'UNVERIFIED': 'UNVERIFIED'}
 CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'  # no 0/O, 1/I/L
@@ -92,6 +114,21 @@ def ready():
         return bool(db.session.execute(text("SELECT to_regclass('device_commands')")).scalar())
     except Exception:
         return False
+
+
+def v2_ready():
+    """True once sql/20261215_ps_tv.sql ran (settings, v2 commands, maintenance)."""
+    if not ready():
+        return False
+    try:
+        return bool(db.session.execute(text("SELECT to_regclass('console_tv_settings')")).scalar())
+    except Exception:
+        return False
+
+
+def require_v2():
+    if not v2_ready():
+        raise KioskError('ps_tv_migration_required', 503)
 
 
 def _digest(kind, value):
@@ -583,30 +620,35 @@ def command_payload(cmd, link=None, runtime=None):
             'serverTime': iso(utcnow())}
     if cmd['command_type'] in ('UNLOCK', 'HDMI_TEST'):
         data['hdmiInput'] = (link or {}).get('configured_input_id')
+    if cmd.get('params'):
+        data['params'] = cmd['params']
     if runtime is None and cmd['runtime_id']:
         runtime = db.session.get(runtime_model(), cmd['runtime_id'])
     data['session'] = session_contract(runtime) if runtime is not None else None
     return data
 
 
-def issue_command(link, command_type, runtime=None, reason=None, actor=None, dedupe_key=None):
+def issue_command(link, command_type, runtime=None, reason=None, actor=None, dedupe_key=None, params=None):
     """Record a display command. Newer LOCK/UNLOCK supersedes older pending
     ones, so a delayed result can never apply an outdated decision."""
-    if command_type not in COMMAND_TYPES:
+    if command_type not in COMMAND_TYPES or (command_type in V2_COMMANDS and not v2_ready()):
         raise KioskError('invalid_command_type', 400)
     if command_type in ('LOCK', 'UNLOCK'):
         db.session.execute(text("""UPDATE device_commands SET command_status='SUPERSEDED', completed_at=CURRENT_TIMESTAMP
             WHERE link_id=:lid AND command_type IN ('LOCK','UNLOCK') AND command_status='PENDING'
               AND dedupe_key IS DISTINCT FROM :key"""), {'lid': link['id'], 'key': dedupe_key})
     command_id = str(uuid.uuid4())
-    inserted = db.session.execute(text('''INSERT INTO device_commands
-        (id, vendor_id, console_id, link_id, runtime_id, session_version, command_type, reason, issued_by, dedupe_key, expires_at)
-        VALUES (:id, :vid, :cid, :lid, :rid, :ver, :type, :reason, :by, :key, CURRENT_TIMESTAMP + make_interval(secs => :ttl))
+    with_params = params is not None and v2_ready()
+    inserted = db.session.execute(text(f'''INSERT INTO device_commands
+        (id, vendor_id, console_id, link_id, runtime_id, session_version, command_type, reason, issued_by, dedupe_key, expires_at
+         {', params' if with_params else ''})
+        VALUES (:id, :vid, :cid, :lid, :rid, :ver, :type, :reason, :by, :key, CURRENT_TIMESTAMP + make_interval(secs => :ttl)
+         {', CAST(:params AS jsonb)' if with_params else ''})
         ON CONFLICT (dedupe_key) DO NOTHING RETURNING id'''),
         {'id': command_id, 'vid': link['vendor_id'], 'cid': link['console_id'], 'lid': link['id'],
          'rid': getattr(runtime, 'id', None), 'ver': getattr(runtime, 'revision', None), 'type': command_type,
          'reason': (reason or '')[:48] or None, 'by': (actor or {}).get('id'), 'key': dedupe_key,
-         'ttl': command_ttl()}).scalar()
+         'ttl': COMMAND_TTL.get(command_type, command_ttl()), 'params': json.dumps(params) if with_params else None}).scalar()
     if not inserted:
         return None  # already issued for this session transition
     cmd = _command(command_id)
@@ -697,7 +739,7 @@ def record_result(link, body):
     if cmd['command_type'] == 'UNLOCK' and status != 'FAILED':
         # A late UNLOCK must never reopen a station whose session has ended.
         runtime = active_runtime(link['id'])
-        if runtime is None or lifecycle(runtime) not in ('ACTIVE', 'EXPIRING'):
+        if (runtime is None or lifecycle(runtime) not in ('ACTIVE', 'EXPIRING')) and not maintenance(link)['active']:
             lock = issue_command(link, 'LOCK', runtime=current_runtime(link['id']), reason='stale_unlock')
             if lock:
                 follow_up.append(lock)
@@ -724,10 +766,13 @@ def display_state(link, runtime=None, now=None):
         status = 'FAILED' if status == 'EXPIRED' else status
     state = lifecycle(runtime, now)
     authorized = state in ('ACTIVE', 'EXPIRING')
+    service = maintenance(link, now)
     lock_capable = (link.get('reported_capabilities') or {}).get('lockEnforcement') is True
     locked = bool(latest and latest['command_type'] == 'LOCK' and status == 'SUCCEEDED')
     if authorized:
         security, warning = 'SESSION_ACTIVE', None
+    elif service['active']:
+        security, warning = 'MAINTENANCE', 'Unlocked by staff for maintenance until ' + service['until']
     elif locked and lock_capable:
         security, warning = 'SECURE', None
     else:
@@ -745,7 +790,8 @@ def display_state(link, runtime=None, now=None):
             'lastHdmiTest': ({'commandId': str(test['id']), 'commandStatus': test['command_status'],
                               'issuedAt': iso(test['issued_at']), 'completedAt': iso(test['completed_at']),
                               'staffVerification': test['staff_verification'], 'result': test['result']} if test else None),
-            'securelyLocked': security == 'SECURE', 'security': security, 'warning': warning}
+            'securelyLocked': security == 'SECURE', 'security': security, 'warning': warning,
+            'maintenance': service}
 
 
 # ---------------------------------------------------------------- events
@@ -805,6 +851,7 @@ def on_runtime_event(row, outbox):
         command = issue_command(link, 'LOCK', runtime=row, reason='session_' + contract['status'].lower(),
                                 dedupe_key=f"{link['id']}:LOCK:{row.id}:end")
     else:
+        end_maintenance(link, reason='session_started')
         command = issue_command(link, 'UNLOCK', runtime=row, reason='session_started',
                                 dedupe_key=f"{link['id']}:UNLOCK:{row.id}:start")
     if command:
@@ -853,7 +900,7 @@ def bridge_legacy_event(console_id, name, data):
         emits = []
         for link_id in ids:
             link = link_by_id(link_id)
-            if not link or active_runtime(link_id):
+            if not link or active_runtime(link_id) or maintenance(link)['active']:
                 continue
             minute = utcnow().strftime('%Y%m%d%H%M')
             command = issue_command(link, 'LOCK', runtime=current_runtime(link_id), reason=(data or {}).get('reason') or 'session_ended',
@@ -904,6 +951,7 @@ def send_to_device(link, name, payload):
 def device_state(link):
     """REST reconciliation: everything the TV needs after (re)connecting."""
     ensure_runtime(link)
+    sweep(link_id=link['id'])
     now = utcnow()
     runtime = current_runtime(link['id'], now)
     commands = pending_commands(link)
@@ -911,6 +959,10 @@ def device_state(link):
              'session': session_contract(runtime, now), 'display': display_state(link, runtime, now),
              'pendingCommands': commands, 'heartbeatIntervalSeconds': heartbeat_interval(),
              'eventVersion': EVENT_VERSION}
+    if v2_ready():
+        from app.services import console_tv_settings
+        state['settingsVersion'] = console_tv_settings.version(link['vendor_id'])
+        state['app'] = app_info(link)
     db.session.commit()
     return state
 
@@ -933,6 +985,7 @@ def heartbeat(link, body):
         if type(body['uptimeSeconds']) is not int or body['uptimeSeconds'] < 0:
             raise KioskError('invalid_uptimeSeconds', 400)
         beat['uptimeSeconds'] = body['uptimeSeconds']
+    beat.update(_v2_heartbeat(body))
     capabilities = normalize_capabilities(body.get('controlCapabilities'))
     was_online = is_online(link)
     beat['receivedAt'] = iso(utcnow())
@@ -988,6 +1041,7 @@ def vendor_tv_link(vendor_id, link_id):
 def stations(vendor_id):
     require_ready()
     vendor_id = positive_id(vendor_id)
+    sweep(vendor_id=vendor_id)
     now = utcnow()
     consoles = db.session.execute(text('''SELECT id, console_number, model_number, console_type, configured_input_id
         FROM consoles WHERE vendor_id=:vid ORDER BY console_number, id'''), {'vid': vendor_id}).mappings().all()
@@ -1013,28 +1067,144 @@ def stations(vendor_id):
                 item['display'] = display_state(link, runtime, now)
         item['session'] = session_contract(runtime, now)
         items.append(item)
+    result = {'serverTime': iso(now), 'stations': items, 'tvPlatforms': list(TV_PLATFORMS),
+              'offlineAfterSeconds': offline_after(), 'features': {'psTvV2': v2_ready()}}
+    if v2_ready():
+        result['commandTypes'] = list(COMMAND_TYPES)
+        result['commandCapability'] = COMMAND_CAPABILITY
+        result['commandRoles'] = dict(COMMAND_ROLE, MAINTENANCE_UNLOCK=MAINTENANCE_ROLE)
+        result['app'] = app_info()
     db.session.rollback()
-    return {'serverTime': iso(now), 'stations': items, 'tvPlatforms': list(TV_PLATFORMS),
-            'offlineAfterSeconds': offline_after()}
+    return result
 
 
-def admin_command(vendor_id, link_id, body, actor):
+def role_allows(role, minimum):
+    return ROLE_RANK.get(role or 'staff', 1) >= ROLE_RANK[minimum]
+
+
+def _command_params(kind, params, link):
+    """Validate dashboard parameters per command; the TV receives them as `params`."""
+    params = params if isinstance(params, dict) else {}
+    if kind == 'SHOW_MESSAGE':
+        message = params.get('text')
+        if not isinstance(message, str) or not message.strip() or len(message) > 200:
+            raise KioskError('invalid_message_text', 400)
+        seconds = params.get('seconds', 15)
+        if type(seconds) is not int or not 5 <= seconds <= 120:
+            raise KioskError('invalid_message_seconds', 400)
+        return {'text': message.strip(), 'seconds': seconds}
+    if kind == 'SET_VOLUME':
+        out = {}
+        if 'level' in params:
+            if type(params['level']) is not int or not 0 <= params['level'] <= 100:
+                raise KioskError('invalid_volume_level', 400)
+            out['level'] = params['level']
+        if 'muted' in params:
+            if type(params['muted']) is not bool:
+                raise KioskError('invalid_volume_muted', 400)
+            out['muted'] = params['muted']
+        if not out:
+            raise KioskError('invalid_volume', 400)
+        return out
+    if kind == 'UPDATE_APP':
+        info = app_info(link)
+        if not info.get('downloadUrl') or not info.get('latestVersion'):
+            raise KioskError('tv_app_release_not_configured', 409)
+        return {'version': info['latestVersion'], 'url': info['downloadUrl'], 'sha256': info.get('sha256')}
+    return None
+
+
+def _check_capability(link, kind):
+    """v2 commands are only sent to a TV that says it can do them."""
+    name = COMMAND_CAPABILITY[kind]
+    claimed = (link.get('reported_capabilities') or {}).get(name)
+    if claimed is not True:
+        raise KioskError('capability_not_supported', 409)
+
+
+def _send_command(link, kind, body, actor, role='owner'):
+    """One admin command to one TV; returns (command, emits) without committing."""
+    body = body if isinstance(body, dict) else {}
+    runtime = current_runtime(link['id'])
+    minimum = COMMAND_ROLE.get(kind)
+    if minimum and not role_allows(role, minimum):
+        raise KioskError('role_not_allowed', 403)
+    params = None
+    reason = 'admin_' + kind.lower()
+    if kind == 'UNLOCK':
+        minutes = body.get('maintenanceMinutes')
+        if minutes is not None:
+            # Staff maintenance unlock: no paid session needed, ends on its own.
+            require_v2()
+            if not role_allows(role, MAINTENANCE_ROLE):
+                raise KioskError('role_not_allowed', 403)
+            if active_runtime(link['id']) is not None and lifecycle(runtime) in ('ACTIVE', 'EXPIRING'):
+                raise KioskError('session_running', 409)
+            from app.services import console_tv_settings
+            limit = console_tv_settings.read(link['vendor_id'])['settings']['maintenance']['max_minutes']
+            if type(minutes) is not int or not 1 <= minutes <= limit:
+                raise KioskError('invalid_maintenance_minutes', 400)
+            until = start_maintenance(link, minutes, actor)
+            params, reason = {'maintenance': True, 'until': iso(until), 'minutes': minutes}, 'maintenance'
+        elif lifecycle(runtime) not in ('ACTIVE', 'EXPIRING'):
+            # Only a genuinely authorized session may return the TV to the console.
+            raise KioskError('session_not_authorized', 409)
+    elif kind == 'LOCK':
+        end_maintenance(link, reason='admin_lock', actor=actor)
+    elif kind in V2_COMMANDS:
+        require_v2()
+        _check_capability(link, kind)
+        params = _command_params(kind, body.get('params'), link)
+    # HDMI_TEST is allowed on an idle station: the TV switches, reports, then
+    # returns to the lock screen on its own (documented in the TV contract).
+    command = issue_command(link, kind, runtime=runtime, reason=reason, actor=actor, params=params)
+    cafe_audit(link['vendor_id'], actor, 'console_tv.command', {'deviceId': link['id'], 'commandId': command['commandId'],
+                                                                'commandType': kind, 'params': params})
+    event(link, 'admin', 'device.command.requested', {'commandId': command['commandId'], 'commandType': kind, 'params': params},
+          runtime=runtime, actor=actor)
+    return command
+
+
+def admin_command(vendor_id, link_id, body, actor, role='owner'):
     link = vendor_tv_link(vendor_id, link_id)
     kind = (body or {}).get('commandType') if isinstance(body, dict) else None
     if kind not in COMMAND_TYPES:
         raise KioskError('invalid_command_type', 400)
-    runtime = current_runtime(link['id'])
-    if kind == 'UNLOCK' and lifecycle(runtime) not in ('ACTIVE', 'EXPIRING'):
-        # Only a genuinely authorized session may return the TV to the console.
-        raise KioskError('session_not_authorized', 409)
-    # HDMI_TEST is allowed on an idle station: the TV switches, reports, then
-    # returns to the lock screen on its own (documented in the TV contract).
-    command = issue_command(link, kind, runtime=runtime, reason='admin_' + kind.lower(), actor=actor)
-    cafe_audit(link['vendor_id'], actor, 'console_tv.command', {'deviceId': link['id'], 'commandId': command['commandId'], 'commandType': kind})
-    event(link, 'admin', 'device.command.requested', {'commandId': command['commandId'], 'commandType': kind}, runtime=runtime, actor=actor)
+    command = _send_command(link, kind, body, actor, role)
     db.session.commit()
     publish([(link, [(command['type'], command)])])
     return command
+
+
+def bulk_command(vendor_id, body, actor, role='owner'):
+    """Same command to several TVs of one cafe (e.g. lock every idle TV at closing).
+    Each TV succeeds or fails on its own; nothing is sent for a refused TV."""
+    require_ready()
+    vendor_id = positive_id(vendor_id)
+    body = body if isinstance(body, dict) else {}
+    kind = body.get('commandType')
+    if kind not in COMMAND_TYPES or kind == 'HDMI_TEST':
+        raise KioskError('invalid_command_type', 400)
+    ids = body.get('deviceIds')
+    if ids == 'all':
+        ids = db.session.execute(text("""SELECT id FROM console_link_sessions WHERE vendor_id=:v AND status='active'
+            AND device_type='CONSOLE_TV' ORDER BY id"""), {'v': vendor_id}).scalars().all()
+    if not isinstance(ids, list) or not ids or len(ids) > 100:
+        raise KioskError('invalid_device_ids', 400)
+    results, emits = [], []
+    for raw in ids:
+        try:
+            link = vendor_tv_link(vendor_id, raw)
+            with db.session.begin_nested():
+                command = _send_command(link, kind, body, actor, role)
+            emits.append((link, [(command['type'], command)]))
+            results.append({'deviceId': link['id'], 'ok': True, 'commandId': command['commandId']})
+        except KioskError as exc:
+            results.append({'deviceId': raw, 'ok': False, 'code': exc.error_code})
+    db.session.commit()
+    publish(emits)
+    return {'commandType': kind, 'results': results,
+            'sent': sum(1 for r in results if r['ok']), 'refused': sum(1 for r in results if not r['ok'])}
 
 
 def confirm_command(vendor_id, link_id, command_id, body, actor):
@@ -1168,3 +1338,168 @@ def count_pc_links(vendor_id):
     """PC kiosk licences in use; paired TVs do not consume PC seats."""
     return db.session.execute(text("""SELECT count(*) FROM console_link_sessions WHERE vendor_id=:vid AND status='active'
         AND device_type='PC_KIOSK'"""), {'vid': vendor_id}).scalar()
+
+
+# ---------------------------------------------------------------- PS TV v2
+
+def _v2_heartbeat(body):
+    """Extra TV health a v2 app reports (all optional)."""
+    beat = {}
+    power = body.get('consolePower')
+    if power is not None:
+        if power not in CONSOLE_POWER:
+            raise KioskError('invalid_consolePower', 400)
+        beat['consolePower'] = power
+    name = _text(body.get('consoleName'), 'consoleName', 40)
+    if name is not None:
+        beat['consoleName'] = name
+    for flag in ('hdmiSignal', 'screenOn', 'muted', 'warningOverlayVisible'):
+        if body.get(flag) is not None:
+            if type(body[flag]) is not bool:
+                raise KioskError('invalid_' + flag, 400)
+            beat[flag] = body[flag]
+    for field, high in (('volume', 100), ('settingsVersion', 2 ** 31 - 1), ('freeStorageMb', 2 ** 31 - 1)):
+        if body.get(field) is not None:
+            if type(body[field]) is not int or not 0 <= body[field] <= high:
+                raise KioskError('invalid_' + field, 400)
+            beat[field] = body[field]
+    return beat
+
+
+def maintenance(link, now=None):
+    """Staff maintenance unlock state for one TV (inactive before the v2 migration)."""
+    off = {'active': False, 'until': None, 'by': None}
+    if not link or not v2_ready():
+        return off
+    row = db.session.execute(text('SELECT maintenance_until, maintenance_by FROM console_link_sessions WHERE id=:id'),
+                             {'id': link['id']}).mappings().first()
+    if not row or not row['maintenance_until'] or aware(row['maintenance_until']) <= (now or utcnow()):
+        return off
+    return {'active': True, 'until': iso(row['maintenance_until']), 'by': row['maintenance_by']}
+
+
+def start_maintenance(link, minutes, actor):
+    until = utcnow() + timedelta(minutes=minutes)
+    db.session.execute(text('UPDATE console_link_sessions SET maintenance_until=:u, maintenance_by=:by WHERE id=:id'),
+                       {'u': until, 'by': (actor or {}).get('id'), 'id': link['id']})
+    event(link, 'admin', 'device.maintenance.started', {'until': iso(until), 'minutes': minutes}, actor=actor)
+    cafe_audit(link['vendor_id'], actor, 'console_tv.maintenance_unlock', {'deviceId': link['id'], 'until': iso(until)})
+    return until
+
+
+def end_maintenance(link, reason, actor=None):
+    if not v2_ready():
+        return False
+    ended = db.session.execute(text('''UPDATE console_link_sessions SET maintenance_until=NULL, maintenance_by=NULL
+        WHERE id=:id AND maintenance_until IS NOT NULL RETURNING id'''), {'id': link['id']}).scalar()
+    if ended:
+        event(link, 'admin' if actor else 'system', 'device.maintenance.ended', {'reason': reason}, actor=actor)
+    return bool(ended)
+
+
+def sweep(vendor_id=None, link_id=None):
+    """Lock TVs whose maintenance unlock ran out. Called by the extension worker
+    tick and lazily from TV state / dashboard reads, so it works with the worker off."""
+    if not v2_ready():
+        return 0
+    where, params = 'maintenance_until <= CURRENT_TIMESTAMP', {}
+    if vendor_id is not None:
+        where += ' AND vendor_id=:v'; params['v'] = int(vendor_id)
+    if link_id is not None:
+        where += ' AND id=:l'; params['l'] = int(link_id)
+    ids = db.session.execute(text(f"""SELECT id FROM console_link_sessions WHERE {where} AND status='active'
+        AND device_type='CONSOLE_TV' FOR UPDATE SKIP LOCKED"""), params).scalars().all()
+    emits = []
+    for lid in ids:
+        link = link_by_id(lid)
+        end_maintenance(link, reason='maintenance_ended')
+        runtime = active_runtime(lid)
+        if runtime is not None and lifecycle(runtime) in ('ACTIVE', 'EXPIRING'):
+            continue  # a paid session started meanwhile; it owns the screen
+        command = issue_command(link, 'LOCK', runtime=current_runtime(lid), reason='maintenance_ended',
+                                dedupe_key=f"{lid}:LOCK:maintenance:{utcnow().strftime('%Y%m%d%H%M%S')}")
+        if command:
+            emits.append((link, [(command['type'], command)]))
+    db.session.commit()
+    publish(emits)
+    return len(ids)
+
+
+def app_info(link=None):
+    """Latest PS TV app release (from env), and whether this TV should update."""
+    cfg = current_app.config
+    latest = str(cfg.get('CONSOLE_TV_APP_VERSION') or '').strip() or None
+    minimum = str(cfg.get('CONSOLE_TV_APP_MIN_VERSION') or '').strip() or None
+    info = {'latestVersion': latest, 'minVersion': minimum,
+            'downloadUrl': str(cfg.get('CONSOLE_TV_APK_URL') or '').strip() or None,
+            'sha256': str(cfg.get('CONSOLE_TV_APK_SHA256') or '').strip().lower() or None,
+            'packageName': str(cfg.get('CONSOLE_TV_PACKAGE') or 'com.hashforgamers.pstv')}
+    if link is not None:
+        current = (link.get('last_heartbeat') or {}).get('appVersion') or (link.get('device_metadata') or {}).get('appVersion')
+        info['currentVersion'] = current
+        info['updateAvailable'] = bool(latest and current and _version(current) < _version(latest))
+        info['updateRequired'] = bool(minimum and current and _version(current) < _version(minimum))
+    return info
+
+
+def _version(value):
+    parts = []
+    for piece in re.split(r'[.+-]', str(value or '')):
+        parts.append(int(piece) if piece.isdigit() else 0)
+    return tuple(parts + [0] * (4 - len(parts)))[:4]
+
+
+def settings_for_device(link):
+    from app.services import console_tv_settings
+    doc = console_tv_settings.read(link['vendor_id'])
+    db.session.rollback()
+    return {'settingsVersion': doc['settingsVersion'], 'schemaVersion': doc['schemaVersion'],
+            'updatedAt': doc['updatedAt'], 'settings': doc['settings'], 'serverTime': iso(utcnow())}
+
+
+def save_settings(vendor_id, body, actor):
+    from app.services import console_tv_settings
+    require_v2()
+    vendor_id = positive_id(vendor_id)
+    changed = console_tv_settings.save(vendor_id, body, actor)
+    db.session.execute(text('''INSERT INTO device_events (vendor_id, direction, event_type, payload, actor)
+        VALUES (:v, 'admin', 'settings.updated', CAST(:p AS jsonb), :a)'''),
+        {'v': vendor_id, 'p': json.dumps({'changed': changed}), 'a': (actor or {}).get('id')})
+    cafe_audit(vendor_id, actor, 'console_tv.settings_updated', {'changed': changed})
+    db.session.commit()
+    doc = console_tv_settings.read(vendor_id)
+    db.session.rollback()
+    ids = db.session.execute(text("""SELECT id FROM console_link_sessions WHERE vendor_id=:v AND status='active'
+        AND device_type='CONSOLE_TV'"""), {'v': vendor_id}).scalars().all()
+    db.session.rollback()
+    for lid in ids:
+        link = link_by_id(lid)
+        send_to_device(link, console_tv_settings.SETTINGS_EVENT,
+                       envelope(console_tv_settings.SETTINGS_EVENT, link, settingsVersion=doc['settingsVersion']))
+    db.session.rollback()
+    return doc
+
+
+def cafe_events(vendor_id, limit=100, before=None, link_id=None):
+    """Activity across every TV of the cafe, newest first."""
+    require_ready()
+    params = {'vid': positive_id(vendor_id), 'limit': max(1, min(int(limit), 200))}
+    where = 'e.vendor_id=:vid'
+    if before is not None:
+        where += ' AND e.id < :before'; params['before'] = positive_id(before)
+    if link_id is not None:
+        where += ' AND e.link_id = :lid'; params['lid'] = positive_id(link_id)
+    rows = db.session.execute(text(f'''SELECT e.id, e.link_id, e.console_id, e.direction, e.event_type, e.payload, e.actor,
+        e.runtime_id, e.created_at, c.console_number, c.model_number, c.console_type
+        FROM device_events e LEFT JOIN consoles c ON c.id = e.console_id
+        WHERE {where} AND e.event_type NOT IN ('session.updated') ORDER BY e.id DESC LIMIT :limit'''), params).mappings().all()
+    db.session.rollback()
+    items = []
+    for r in rows:
+        payload = {k: v for k, v in (r['payload'] or {}).items() if k != 'session'}
+        items.append({'id': r['id'], 'deviceId': r['link_id'], 'stationId': r['console_id'],
+                      'stationName': ((r['model_number'] or '').strip() or (f"Station {r['console_number']}" if r['console_number'] else None)),
+                      'consoleType': station_type(r['console_type']) if r['console_type'] else None,
+                      'direction': r['direction'], 'type': r['event_type'], 'actor': r['actor'],
+                      'sessionId': r['runtime_id'], 'createdAt': iso(r['created_at']), 'payload': payload})
+    return {'events': items, 'nextBefore': items[-1]['id'] if len(items) == params['limit'] else None}

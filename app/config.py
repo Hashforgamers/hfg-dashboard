@@ -13,6 +13,12 @@ class Config:
     CONSOLE_TV_COMMAND_TTL_SECONDS = int(os.getenv("CONSOLE_TV_COMMAND_TTL_SECONDS", "60"))
     CONSOLE_TV_HEARTBEAT_SECONDS = int(os.getenv("CONSOLE_TV_HEARTBEAT_SECONDS", "15"))
     CONSOLE_TV_OFFLINE_AFTER_SECONDS = int(os.getenv("CONSOLE_TV_OFFLINE_AFTER_SECONDS", "45"))
+    # PS TV app release offered to cafes (dashboard "Get the TV app") and to TVs (UPDATE_APP).
+    CONSOLE_TV_APP_VERSION = os.getenv("CONSOLE_TV_APP_VERSION", "")
+    CONSOLE_TV_APP_MIN_VERSION = os.getenv("CONSOLE_TV_APP_MIN_VERSION", "")
+    CONSOLE_TV_APK_URL = os.getenv("CONSOLE_TV_APK_URL", "")
+    CONSOLE_TV_APK_SHA256 = os.getenv("CONSOLE_TV_APK_SHA256", "")
+    CONSOLE_TV_PACKAGE = os.getenv("CONSOLE_TV_PACKAGE", "com.hashforgamers.pstv")
     MAIL_SERVER = os.getenv('MAIL_SERVER', '')
     MAIL_PORT = int(os.getenv('MAIL_PORT', '587'))
     MAIL_USE_TLS = os.getenv('MAIL_USE_TLS', 'true').lower() == 'true'
