@@ -613,6 +613,7 @@ def tick():
     from app.services.session_realtime import expire_gamer_connections
     expire_gamer_connections()
     if not ready(): db.session.rollback();return
+    _console_tv_sweep()
     ids=[r.id for r in RuntimeSession.query.filter_by(ended_at=None).all()];db.session.rollback()
     for rid in ids:
         try:
@@ -737,6 +738,15 @@ def _console_tv_stop_due(row,now):
         with db.session.begin_nested(): return expiry_due(row,now)
     except Exception:
         current_app.logger.exception('Console TV expiry check failed runtime=%s',row.id);return False
+
+
+def _console_tv_sweep():
+    """PS TV maintenance unlocks that ran out get a LOCK; no-op before sql/20261215_ps_tv.sql."""
+    try:
+        from app.services.console_tv import sweep
+        sweep()
+    except Exception:
+        db.session.rollback();current_app.logger.exception('Console TV maintenance sweep failed')
 
 
 def _console_tv_events(row,event):
