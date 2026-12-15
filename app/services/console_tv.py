@@ -1008,6 +1008,7 @@ def heartbeat(link, body):
     if not was_online:
         notify_vendor(link, 'online')
     fresh = link_by_id(link['id'])
+    auto_update(fresh)
     return dict(device_state(fresh), ok=True)
 
 
@@ -1425,21 +1426,80 @@ def sweep(vendor_id=None, link_id=None):
     return len(ids)
 
 
+def _release():
+    """Current PS TV release published in the super admin console (console_tv_releases,
+    same database), or None. Falls back to the CONSOLE_TV_* settings when absent."""
+    try:
+        with db.session.begin_nested():
+            if not db.session.execute(text("SELECT to_regclass('console_tv_releases')")).scalar():
+                return None
+            rows = db.session.execute(text("""SELECT version, download_url, sha256, size_bytes, notes, required, auto_update,
+                is_current, status, published_at FROM console_tv_releases WHERE status='published'""")).mappings().all()
+    except Exception:
+        current_app.logger.warning('Console TV release lookup failed', exc_info=True)
+        return None
+    current = next((dict(r) for r in rows if r['is_current']), None)
+    if not current or not current.get('sha256'):
+        return None
+    required = [r['version'] for r in rows if r['required'] and _version(r['version']) <= _version(current['version'])]
+    current['minVersion'] = max(required, key=_version) if required else None
+    return current
+
+
 def app_info(link=None):
-    """Latest PS TV app release (from env), and whether this TV should update."""
+    """Latest PS TV app release, and whether this TV should update. Published from
+    super admin > TV app releases; CONSOLE_TV_* settings are only a fallback."""
     cfg = current_app.config
-    latest = str(cfg.get('CONSOLE_TV_APP_VERSION') or '').strip() or None
-    minimum = str(cfg.get('CONSOLE_TV_APP_MIN_VERSION') or '').strip() or None
-    info = {'latestVersion': latest, 'minVersion': minimum,
-            'downloadUrl': str(cfg.get('CONSOLE_TV_APK_URL') or '').strip() or None,
-            'sha256': str(cfg.get('CONSOLE_TV_APK_SHA256') or '').strip().lower() or None,
-            'packageName': str(cfg.get('CONSOLE_TV_PACKAGE') or 'com.hashforgamers.pstv')}
+    release = _release()
+    if release:
+        latest, minimum = release['version'], release['minVersion']
+        info = {'latestVersion': latest, 'minVersion': minimum, 'downloadUrl': release['download_url'],
+                'sha256': (release['sha256'] or '').strip().lower() or None, 'sizeBytes': release['size_bytes'],
+                'notes': release['notes'] or '', 'publishedAt': iso(release['published_at']),
+                'autoUpdate': bool(release['auto_update']), 'source': 'super_admin'}
+    else:
+        latest = str(cfg.get('CONSOLE_TV_APP_VERSION') or '').strip() or None
+        minimum = str(cfg.get('CONSOLE_TV_APP_MIN_VERSION') or '').strip() or None
+        info = {'latestVersion': latest, 'minVersion': minimum,
+                'downloadUrl': str(cfg.get('CONSOLE_TV_APK_URL') or '').strip() or None,
+                'sha256': str(cfg.get('CONSOLE_TV_APK_SHA256') or '').strip().lower() or None,
+                'sizeBytes': None, 'notes': '', 'publishedAt': None, 'autoUpdate': False,
+                'source': 'settings' if latest else None}
+    info['packageName'] = str(cfg.get('CONSOLE_TV_PACKAGE') or 'com.hashforgamers.pstv')
     if link is not None:
         current = (link.get('last_heartbeat') or {}).get('appVersion') or (link.get('device_metadata') or {}).get('appVersion')
         info['currentVersion'] = current
         info['updateAvailable'] = bool(latest and current and _version(current) < _version(latest))
         info['updateRequired'] = bool(minimum and current and _version(current) < _version(minimum))
     return info
+
+
+def auto_update(link):
+    """Send UPDATE_APP to an idle TV that is behind the published release, when that
+    release is set to auto update or the TV is below the minimum version. At most one
+    attempt per TV, version and day; never during a session or maintenance."""
+    try:
+        if not v2_ready() or (link.get('reported_capabilities') or {}).get('appUpdate') is not True:
+            return None
+        info = app_info(link)
+        if not info.get('updateAvailable') or not info.get('downloadUrl') or not info.get('sha256'):
+            return None
+        if not (info.get('autoUpdate') or info.get('updateRequired')):
+            return None
+        runtime = active_runtime(link['id'])
+        if (runtime is not None and lifecycle(runtime) in ('ACTIVE', 'EXPIRING')) or maintenance(link)['active']:
+            return None
+        command = issue_command(link, 'UPDATE_APP', runtime=None, reason='auto_update',
+                                params={'version': info['latestVersion'], 'url': info['downloadUrl'], 'sha256': info['sha256']},
+                                dedupe_key=f"{link['id']}:UPDATE_APP:{info['latestVersion']}:{utcnow().strftime('%Y%m%d')}")
+        db.session.commit()
+        if command:
+            publish([(link, [(command['type'], command)])])
+        return command
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('Console TV auto update failed link=%s', link.get('id'))
+        return None
 
 
 def _version(value):

@@ -247,3 +247,53 @@ def test_heartbeat_v2_health_and_cafe_activity(tv):
         assert all(x['id'] < page['nextBefore'] for x in older['events'])
         assert e.client.get('/api/vendors/1/console-devices/events?deviceId=x', headers=owner(e)).status_code == 400
         assert e.client.get('/api/vendors/1/console-devices/events', headers=auth(vendor_token(e, 2))).status_code == 403
+
+
+RELEASES = '''CREATE TABLE IF NOT EXISTS console_tv_releases (id bigserial PRIMARY KEY, version varchar(40) UNIQUE NOT NULL,
+  download_url text NOT NULL, sha256 char(64), size_bytes bigint, notes text NOT NULL DEFAULT '', status varchar(12) NOT NULL DEFAULT 'draft',
+  is_current boolean NOT NULL DEFAULT false, required boolean NOT NULL DEFAULT false, auto_update boolean NOT NULL DEFAULT true,
+  published_at timestamptz)'''
+
+
+def test_super_admin_release_drives_app_info_and_idle_auto_update(tv):
+    e = tv
+    with e.app.app_context():
+        try:
+            e.db.session.execute(text(RELEASES))
+            e.db.session.execute(text("""INSERT INTO console_tv_releases (version, download_url, sha256, size_bytes, notes, status, is_current, required, auto_update, published_at)
+                VALUES ('1.0.0','https://cdn.example/pstv-1.0.0.apk',repeat('a',64),10,'','published',false,true,true,now()),
+                       ('1.3.0','https://cdn.example/pstv-1.3.0.apk',repeat('b',64),20,'Faster lock','published',true,false,true,now()),
+                       ('1.4.0','https://cdn.example/pstv-1.4.0.apk',repeat('c',64),20,'','draft',false,true,true,NULL)"""))
+            e.db.session.commit()
+            e.app.config.update(CONSOLE_TV_APP_VERSION='9.9.9', CONSOLE_TV_APK_URL='https://env.example/old.apk')
+            info = e.client.get('/api/vendors/1/console-devices/app', headers=owner(e)).json
+            assert info['source'] == 'super_admin' and info['latestVersion'] == '1.3.0' and info['minVersion'] == '1.0.0'
+            assert info['notes'] == 'Faster lock' and info['sha256'] == 'b' * 64 and info['downloadUrl'].endswith('1.3.0.apk')
+            # A TV that can update, idle and behind: it is told to update once.
+            beat = claim(e, appUpdate=True)
+            assert beat['app']['updateAvailable'] is True and beat['app']['updateRequired'] is False
+            sent = emitted(e, 'device.app_update.requested', 'device_1')
+            assert len(sent) == 1 and sent[0]['reason'] == 'auto_update'
+            assert sent[0]['params'] == {'version': '1.3.0', 'url': 'https://cdn.example/pstv-1.3.0.apk', 'sha256': 'b' * 64}
+            claim(e, appUpdate=True)
+            assert len(emitted(e, 'device.app_update.requested', 'device_1')) == 1  # once per version per day
+            # Auto update off and not required: nothing is pushed, staff can still send it.
+            e.db.session.execute(text("UPDATE console_tv_releases SET auto_update=false"))
+            e.db.session.execute(text("DELETE FROM device_commands WHERE command_type='UPDATE_APP'"))
+            e.db.session.commit()
+            claim(e, appUpdate=True)
+            assert len(emitted(e, 'device.app_update.requested', 'device_1')) == 1
+            # Below the minimum: pushed even with auto update off, but never during a paid session.
+            e.db.session.execute(text("UPDATE console_tv_releases SET required=true WHERE version='1.3.0'"))
+            e.db.session.commit()
+            row, qr = running_tv_session(e)
+            e.engine.dispatch()
+            assert claim(e, appUpdate=True)['app']['updateRequired'] is True
+            assert len(emitted(e, 'device.app_update.requested', 'device_1')) == 1
+            e.engine.finish(e.engine.lock_row(row.id)); e.db.session.commit()
+            claim(e, appUpdate=True)
+            assert len(emitted(e, 'device.app_update.requested', 'device_1')) == 2
+        finally:
+            e.db.session.rollback()
+            e.db.session.execute(text('DROP TABLE IF EXISTS console_tv_releases'))
+            e.db.session.commit()
