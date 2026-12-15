@@ -418,3 +418,10 @@ def test_disconnect(env):
     connect(env)
     assert env.client.delete('/api/vendors/1/instagram', headers=owner()).get_json() == {'connected': False}
     assert env.client.get('/api/vendors/1/instagram/media', headers=owner()).get_json()['code'] == 'not_connected'
+
+
+def test_account_meta_has_not_approved_gets_a_clear_message(env):
+    env.meta.fail = {'/me': {'error': {'message': 'Application does not have permission for this action', 'code': 10}}}
+    res = connect(env)
+    assert res.status_code == 403 and res.get_json()['code'] == 'app_not_approved'
+    assert env.db.session.execute(text('SELECT count(*) FROM instagram_accounts')).scalar() == 0
