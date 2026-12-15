@@ -1,6 +1,6 @@
 """Real PostgreSQL transactions: no money or slot updates are mocked."""
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import text
 from test_cafe_wallet import env, fund, auth, staff_token
@@ -899,3 +899,43 @@ def test_lock_screen_poll_after_paid_end_is_not_play(env):
         row.reserved_until=datetime.utcnow()+timedelta(minutes=20);e.db.session.commit()
         client.get('/api/cafe/agent/session',headers=auth('agent-secret'));e.db.session.refresh(row)
         assert row.last_seen_at>now-timedelta(minutes=1)
+
+
+def test_missed_unlock_is_sent_again_until_the_kiosk_picks_it_up(env, monkeypatch):
+    # Staff start a session while the PC's socket is reconnecting: the unlock_request is lost.
+    # The kiosk's next socket join or lock-screen poll gets the same event again, only for a
+    # recently started active booking the kiosk has not enrolled yet.
+    e=env
+    with e.app.app_context():
+        from pathlib import Path
+        from app.services.cafe_slot_reservations import local_window
+        from app.services import pc_commands, websocket_service
+        import app.services.kiosk_unlock_redelivery as redelivery
+        conn=e.db.engine.raw_connection()
+        try:conn.cursor().execute((Path(__file__).parents[1]/'sql/20261013_pc_command_ack.sql').read_text());conn.commit()
+        finally:conn.close()
+        for name,kind in [('user_id','integer'),('game_id','integer'),('username','varchar')]:
+            e.db.session.execute(text(f'ALTER TABLE vendor_1_dashboard ADD COLUMN {name} {kind}'))
+        now=datetime.utcnow();local,_=local_window(now,now)
+        start=local.replace(minute=30*(local.minute//30),second=0,microsecond=0);end=start+timedelta(minutes=30)
+        e.db.session.execute(text("INSERT INTO bookings(id,user_id,game_id,slot_id,status,squad_details) VALUES(999,1,100,100,'checked_in',CAST(:details AS json))"),{'details':'{"assigned_console_ids":[1],"slot_units":1}'})
+        e.db.session.execute(text("INSERT INTO vendor_1_dashboard(console_id,book_status,book_id,date,start_time,end_time,user_id,game_id,username) VALUES(1,'current',999,:day,:start,:end,1,100,'Test')"),{'day':start.date(),'start':start.time(),'end':end.time()})
+        e.db.session.commit()
+        link=e.db.session.get(e.Link,1)
+        assert redelivery.pending_unlock(link) is None  # nothing was started on this PC
+        pc_commands.issue(1,1,999);e.db.session.commit()
+        sent=[];monkeypatch.setattr(websocket_service.socketio,'emit',lambda event,data,**kw:sent.append((event,data,kw)))
+        assert redelivery.redeliver_unlock(link,'test',throttle=False) is True
+        event,data,kw=sent[-1]
+        assert event=='unlock_request' and kw['room']=='kiosk_link_1'
+        assert data['type']=='unlock_request' and data['booking_id']==999 and data['console_id']==1 and data['status']=='active'
+        # Throttled on the 5 s lock-screen poll.
+        assert redelivery.redeliver_unlock(link,'poll') in (True,False)
+        assert redelivery.redeliver_unlock(link,'poll') is False
+        # Too long ago: the kiosk had its chance; never unlock a PC out of the blue later.
+        later=datetime.now(timezone.utc)+timedelta(minutes=11)
+        assert redelivery.pending_unlock(link,now=later) is None
+        # Once the kiosk enrolls the booking it is running it: nothing more is sent.
+        engine().attach(link,{'kind':'booking','id':'999'});e.db.session.commit()
+        assert redelivery.pending_unlock(link) is None
+        assert redelivery.redeliver_unlock(link,'test',throttle=False) is False

@@ -482,7 +482,7 @@ class KioskTests(unittest.TestCase):
         from types import SimpleNamespace
         socket = SocketIO(self.app, async_mode='threading')
         tree = ast.parse((ROOT/'app/services/websocket_service.py').read_text())
-        names = ('register_dashboard_events','_socket_identity','_socket_console_scope','_emit_to_kiosk')
+        names = ('register_dashboard_events','_socket_identity','_socket_console_scope','_emit_to_kiosk','_redeliver_after_join')
         tree.body = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
         scope = dict(socketio=socket, session=session, g=g, db=db, text=text,
                      join_room=join_room, leave_room=leave_room, emit=emit, disconnect=disconnect,

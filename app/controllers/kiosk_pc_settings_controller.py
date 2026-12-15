@@ -7,7 +7,7 @@ sends to /api/kiosk/session. See app/services/kiosk_pc_settings.py.
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt, jwt_required
 
-from app.controllers.cafe_wallet_controller import agent_link, staff_actor
+from app.controllers.cafe_wallet_controller import agent_link, pc_seen, staff_actor
 from app.services import kiosk_pc_settings as service
 from app.services.cafe_wallet_service import CafeError
 
@@ -79,6 +79,7 @@ def cafe_troubleshoot(vendor_id):
 @bp_kiosk_pc_settings.get('/api/kiosk/settings')
 def kiosk_read():
     link = agent_link()
+    pc_seen(link)
     result = service.read(link.vendor_id, include_meta=False)
     result.update(console_id=link.console_id, server_time=service.stamp(service.utcnow()))
     return jsonify(result)
@@ -87,4 +88,5 @@ def kiosk_read():
 @bp_kiosk_pc_settings.post('/api/kiosk/diagnostics')
 def kiosk_report():
     link = agent_link()
+    pc_seen(link)
     return jsonify(dict(service.save_report(link, _body()), ok=True))

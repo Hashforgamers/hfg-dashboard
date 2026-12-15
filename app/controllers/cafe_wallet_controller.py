@@ -566,6 +566,7 @@ def logout(vendor_id):
 @bp_cafe.post('/agent/qr')
 def agent_qr():
     link = agent_link()
+    pc_seen(link)
     from urllib.parse import urlencode
     token = signer().dumps({'link_id': link.id})
     base = current_app.config.get('CAFE_CHECKOUT_URL')
@@ -576,6 +577,18 @@ def agent_qr():
                    # The dashboard station name (e.g. "PC 08"). The kiosk polls
                    # this, so already-linked PCs can show it without relinking.
                    console_name=agent_console_name(link))
+
+
+def pc_seen(link):
+    """Any poll from a linked kiosk proves the PC is on: keep it Online on the PC Kiosk page.
+
+    An idle PC at the lock screen only polls /agent/session and /agent/qr; without this it
+    showed Offline 90 s after its last game or session although it was still running."""
+    try:
+        from app.services import pc_remote
+        pc_remote.touch(link)
+    except ImportError:
+        pass
 
 
 def agent_console_name(link):
@@ -673,6 +686,10 @@ def session_status(session_id):
 @bp_cafe.get('/agent/session')
 def agent_session():
     link = agent_link()
+    pc_seen(link)
+    # A staff-started session whose unlock_request the kiosk missed (socket reconnecting).
+    from app.services.kiosk_unlock_redelivery import redeliver_unlock
+    redeliver_unlock(link, 'lock screen poll')
     row = CafePlaySession.query.filter_by(link_id=link.id).filter(CafePlaySession.state.in_(['reserved', 'active'])).first()
     from app.services.session_extensions import ready, RuntimeSession, seen, dispatch
     if row and ready():

@@ -132,12 +132,22 @@ def screen_image(vendor_id, console_id):
 
 @bp_pc_remote.get('/api/kiosk/commands')
 def kiosk_pending():
-    return jsonify(service.pending(agent_link()))
+    link = agent_link()
+    service.touch(link)
+    return jsonify(service.pending(link))
 
 
 @bp_pc_remote.get('/api/kiosk/lan-shares')
 def kiosk_lan_shares():
-    return jsonify(service.lan_shares(agent_link()))
+    link = agent_link()
+    service.touch(link)  # polled every 60 s by an idle kiosk
+    return jsonify(service.lan_shares(link))
+
+
+@bp_pc_remote.post('/api/kiosk/lan-peers')
+def kiosk_lan_peers():
+    # LAN heartbeat (pc_lan_presence_v1): the PCs of this cafe this kiosk heard on the LAN.
+    return jsonify(service.save_lan_peers(agent_link(), _body()))
 
 
 @bp_pc_remote.post('/api/kiosk/commands/<command_id>/status')
@@ -228,7 +238,9 @@ def kiosk_activity():
 
 @bp_pc_remote.get('/api/kiosk/remote-sessions')
 def kiosk_remote_sessions():
-    return jsonify(pc_control.kiosk_sessions(agent_link()))
+    link = agent_link()
+    service.touch(link)
+    return jsonify(pc_control.kiosk_sessions(link))
 
 
 @bp_pc_remote.post('/api/kiosk/remote-sessions/<session_id>/signal')

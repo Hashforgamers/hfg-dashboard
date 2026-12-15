@@ -269,6 +269,19 @@ def _emit_to_kiosk(kiosk_id: int, event: str, data: Dict[str, Any]):
         _log_err("Console TV bridge failed console=%s", kiosk_id)
 
 
+def _redeliver_after_join(link_id):
+    # A kiosk that just (re)connected may have missed an unlock_request meanwhile.
+    try:
+        from app.models.console_link_session import ConsoleLinkSession
+        from app.services.kiosk_unlock_redelivery import redeliver_unlock
+        link = db.session.get(ConsoleLinkSession, int(link_id))
+        if link is not None and link.status == "active":
+            redeliver_unlock(link, "socket joined", throttle=False)
+    except Exception:
+        db.session.rollback()
+        _log_err("Unlock re-send after kiosk_join failed link=%s", link_id)
+
+
 def _console_tv_call(fn):
     try:
         from app.services import console_tv
@@ -791,6 +804,7 @@ def register_dashboard_events():
                 join_room(f"device_{identity['id']}")
             else:
                 join_room(f"kiosk_link_{identity['id']}")
+                _redeliver_after_join(identity["id"])
         except (KioskError, ValueError, TypeError):
             disconnect()
 

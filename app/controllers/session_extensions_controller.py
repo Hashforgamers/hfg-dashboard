@@ -104,6 +104,8 @@ def pc_capabilities(vendor_id):
         # pc_commands_v1: kiosk.command.requested, GET /api/kiosk/commands, inventory and screen uploads.
         from app.services import pc_remote
         if pc_remote.ready(): caps.append(pc_remote.CAPABILITY)
+        # pc_lan_presence_v1: POST /api/kiosk/lan-peers (LAN heartbeat between the cafe's PCs).
+        if pc_remote.ready() and pc_remote.lan_ready(): caps.append(pc_remote.LAN_CAPABILITY)
     except ImportError: pass
     try:
         # pc_control_v1: POST /api/kiosk/activity, remote desktop sessions and file transfers.
