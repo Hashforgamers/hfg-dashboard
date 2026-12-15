@@ -133,7 +133,17 @@ def _request(method, url, **kwargs):
         if response.status_code >= 400 and isinstance(payload, dict) and payload.get('error_type'):
             # api.instagram.com OAuth errors use a flat shape.
             payload = {'error': {'message': payload.get('error_message'), 'code': payload.get('code')}}
-        raise _meta_error(payload, response.status_code)
+        error = _meta_error(payload, response.status_code)
+        meta = (payload or {}).get('error') if isinstance(payload, dict) else None
+        try:
+            # Meta's own error (never the token) so a failed connect or post can be traced in the logs.
+            current_app.logger.warning('Instagram API %s %s failed: http=%s code=%s subcode=%s type=%s message=%s',
+                                       method, url.split('?')[0], response.status_code,
+                                       (meta or {}).get('code'), (meta or {}).get('error_subcode'),
+                                       (meta or {}).get('type'), str((meta or {}).get('message') or '')[:300])
+        except RuntimeError:
+            pass  # outside an app context
+        raise error
     return payload if payload is not None else {}
 
 
@@ -176,6 +186,17 @@ def connect(vendor_id, actor, code, state):
     code = str(code or '').strip().removesuffix('#_')
     if not code or len(code) > 2048:
         raise InstagramError('Instagram did not return a sign-in code. Press Connect Instagram again.', 400, 'code_missing')
+    try:
+        return _connect(vendor_id, actor, code)
+    except InstagramError as error:
+        if error.code == 'permission':
+            # Meta lets only testers in until the Hash app is approved for every account.
+            raise InstagramError('Instagram has not approved Hash for this account yet. Please contact Hash support '
+                                 'with your Instagram username.', 403, 'app_not_approved') from error
+        raise
+
+
+def _connect(vendor_id, actor, code):
     c = settings()
     short = _request('POST', TOKEN_URL, data={'client_id': c['app_id'], 'client_secret': c['app_secret'],
                                                'grant_type': 'authorization_code', 'redirect_uri': c['redirect_uri'],

@@ -77,7 +77,11 @@ def post_connect(vendor_id):
     if _state_purpose(body.get('state')) == 'meta_ads_connect':
         from app.services import meta_ads_service
         return _ok({'ads': meta_ads_service.connect(vendor_id, actor, body.get('code'), body.get('state'))})
-    return _ok(ig.connect(vendor_id, actor, body.get('code'), body.get('state')))
+    try:
+        return _ok(ig.connect(vendor_id, actor, body.get('code'), body.get('state')))
+    except ig.InstagramError as error:
+        current_app.logger.warning('Instagram connect failed vendor=%s code=%s: %s', vendor_id, error.code, error.message)
+        raise
 
 
 @bp_instagram.delete('')
