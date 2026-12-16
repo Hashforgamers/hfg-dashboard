@@ -7,6 +7,7 @@ bulk commands, cafe-wide activity, app release info, and v1 behaviour before
 the migration runs.
 """
 import os
+import sys
 from datetime import datetime, timedelta
 
 import jwt
@@ -297,3 +298,13 @@ def test_super_admin_release_drives_app_info_and_idle_auto_update(tv):
             e.db.session.rollback()
             e.db.session.execute(text('DROP TABLE IF EXISTS console_tv_releases'))
             e.db.session.commit()
+
+
+def test_tv_booking_qr_names_the_station_by_console_type(tv, monkeypatch):
+    """The TV's lock-screen QR must not call a PS5 station "PC 1" when it has no model name."""
+    e = tv
+    # The fixture's Console model maps only id/vendor/number; the real one maps console_type too.
+    monkeypatch.setattr(sys.modules['app.models.console'].Console, 'console_type', 'ps5', raising=False)
+    qr = e.client.post('/api/cafe/agent/qr', headers=auth('agent-secret'), json={})
+    assert qr.status_code == 200, qr.json
+    assert qr.json['console_name'] == 'PS5 1'
