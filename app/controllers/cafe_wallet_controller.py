@@ -597,7 +597,14 @@ def agent_console_name(link):
     if console is None:
         return None
     name = str(getattr(console, 'model_number', None) or '').strip()
-    return name or f"PC {console.console_number}"
+    if name:
+        return name
+    # A PS TV station has no model name set more often than a PC: label it by type
+    # ("PS5 3"), never "PC 3". PC kiosks keep their old fallback.
+    slug = ''.join(ch for ch in str(getattr(console, 'console_type', None) or '').lower() if ch.isalnum())
+    kind = next((label for prefix, label in (('ps5', 'PS5'), ('ps4', 'PS4'), ('xbox', 'Xbox'))
+                 if slug.startswith(prefix)), 'PC')
+    return f"{kind} {console.console_number}"
 
 
 def checkout_details(link, user_id, include_bookings=False):
