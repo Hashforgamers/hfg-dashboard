@@ -141,3 +141,27 @@ def test_demo_token_reads_cafe_pages_as_owner(monkeypatch):
     with app.test_request_context("/api/cafe/41/x", method="POST"):
         with pytest.raises(CafeError):
             cw.staff_actor(41, "dashboard.view")
+
+
+def test_instagram_and_meta_ads_read_as_not_connected_for_demo(monkeypatch):
+    from app.services import instagram_service as ig
+    from app.services import meta_ads_service as ads
+
+    class Result:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {"vendor_id": 41, "username": "hashforgamers"}
+
+    monkeypatch.setattr(ig.db.session, "execute", lambda *a, **k: Result())
+    app = Flask(__name__)
+    demo = jwt.encode({"sub": {"id": 41, "type": "vendor"}, "demo": True, "scope": "demo_read"}, "k" * 32, algorithm="HS256")
+    with app.test_request_context("/api/vendors/41/instagram", headers={"Authorization": "Bearer " + demo}):
+        assert ig._account(41, required=False) is None
+        assert ads._connection(41, required=False) is None
+        with pytest.raises(ig.InstagramError) as raised:
+            ig._account(41)
+        assert raised.value.code == "not_connected"
+    with app.test_request_context("/api/vendors/41/instagram"):
+        assert ig._account(41, required=False)["username"] == "hashforgamers"
