@@ -36,6 +36,11 @@ DEMO_SCOPE = "demo_read"
 DEFAULT_DEMO_ORIGINS = "https://demo.hashforgamers.com"
 
 _VENDOR_PATH_RE = re.compile(r"/(?:vendors?|cafes?|cafe)/(\d+)(?=/|$)")
+# POST endpoints that only compute or read (slot grids, price quotes). The demo
+# dashboard may call them; hash-dashboard lib/demo keeps the same list.
+READ_ONLY_POST_RE = re.compile(
+    r"(?:/getSlotsBatch/vendor/\d+|/flex-booking/quote|/bookings/pricing-preview)$"
+)
 _VENDOR_KEYS = ("vendor_id", "vendorId", "cafe_id", "cafeId")
 
 
@@ -164,6 +169,8 @@ def check_demo_request(allow_write_paths: Iterable[str] = ()):
             return demo_block_response("Demo sessions can only open the demo cafes.")
         if request.method in READ_METHODS:
             return None
+        if request.method == "POST" and READ_ONLY_POST_RE.search(path):
+            return None
         if any(path == p or path.startswith(p.rstrip("/") + "/") for p in allow_write_paths):
             return None
         return demo_block_response()
@@ -187,3 +194,38 @@ def install_demo_guard(app, allow_write_paths: Iterable[str] = ()):
 
     app.before_request_funcs.setdefault(None, []).insert(0, _demo_guard)
     return _demo_guard
+
+
+def is_cafe_staff_claims(claims: Optional[dict]) -> bool:
+    """A cafe owner, staff or demo session (not a gamer)."""
+    if not isinstance(claims, dict):
+        return False
+    if is_demo_claims(claims) or claims.get("scope") == "vendor_access":
+        return True
+    sub = claims.get("sub")
+    return isinstance(sub, dict) and sub.get("type") == "vendor"
+
+
+def install_public_hide(app, path_patterns: Iterable[str]):
+    """Hide demo cafes from gamer-facing endpoints (Hash app, website).
+
+    A request whose path matches one of ``path_patterns`` (regular expressions)
+    and names a demo cafe answers 404 unless it comes from a cafe session (owner,
+    staff or demo dashboard), which still needs the data.
+    """
+    compiled = tuple(re.compile(p) for p in path_patterns)
+
+    def _hide_demo_cafes():
+        if request.method == "OPTIONS" or not demo_vendor_ids():
+            return None
+        path = request.path or ""
+        if not any(p.search(path) for p in compiled):
+            return None
+        if not (request_vendor_ids() & demo_vendor_ids()):
+            return None
+        if is_cafe_staff_claims(bearer_claims()):
+            return None
+        return jsonify({"message": "Cafe not found"}), 404
+
+    app.before_request_funcs.setdefault(None, []).insert(0, _hide_demo_cafes)
+    return _hide_demo_cafes
