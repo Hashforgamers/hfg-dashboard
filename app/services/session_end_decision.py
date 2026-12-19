@@ -737,7 +737,8 @@ def delay_push_content(info, cafe_name):
 
 
 def _notify_gamer_app(info, vendor_id):
-    if not info.get('user_id'):
+    from app.services.demo_mode import side_effects_blocked
+    if not info.get('user_id') or side_effects_blocked(vendor_id):
         return
     from app.models.vendor import Vendor
     from app.services import gamer_push
@@ -757,6 +758,9 @@ def _send(key_name, recipient, context, template):
 
 
 def _email_gamer(info, vendor_id):
+    from app.services.demo_mode import side_effects_blocked
+    if side_effects_blocked(vendor_id):
+        return
     if not info.get('user_id'):
         return
     email = db.session.execute(text("""SELECT email FROM contact_info WHERE parent_id=:uid AND parent_type='user'

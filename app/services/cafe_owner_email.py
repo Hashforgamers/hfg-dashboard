@@ -8,6 +8,9 @@ from app.models.cafe_wallet import CafeOwnerEmail, CafeContinuation, CafePlaySes
 def send_owner_email(recipient, request, session):
     """Renders super admin template cafe.continuation_approval (see hash_mail)."""
     from app.services.hash_mail import money, send_template
+    from app.services.demo_mode import side_effects_blocked
+    if side_effects_blocked(getattr(session, 'vendor_id', None)):
+        return  # public demo cafes never email anyone
     cfg=current_app.config
     if not cfg.get('MAIL_SERVER') or not cfg.get('MAIL_DEFAULT_SENDER'):
         raise RuntimeError('Owner email transport is not configured')

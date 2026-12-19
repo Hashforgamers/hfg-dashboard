@@ -887,6 +887,10 @@ def register_dashboard_events():
             if not vendor_id or not console_id:
                 emit("next_slot_error", {"type": "next_slot_error", "reason": "missing_fields"})
                 return
+            from app.services.demo_mode import side_effects_blocked
+            if side_effects_blocked(vendor_id):
+                emit("next_slot_error", {"type": "next_slot_error", "reason": "demo_mode"})
+                return
 
             payload = {
                 "current_booking_id": data.get("current_booking_id") or data.get("currentBookingId") or data.get("booking_id"),

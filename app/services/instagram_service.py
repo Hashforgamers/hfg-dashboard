@@ -349,6 +349,9 @@ def _mark_error(vendor_id, error):
 
 
 def call(vendor_id, method, path, params=None, data=None, json_body=None, me=False):
+    from app.services.demo_mode import DEMO_MESSAGE, side_effects_blocked
+    if str(method).upper() != 'GET' and side_effects_blocked(vendor_id):
+        raise InstagramError(DEMO_MESSAGE, 403, 'demo_mode')
     token, row = account_token(vendor_id)
     if me:
         path = path.replace('{ig}', row['ig_user_id'])

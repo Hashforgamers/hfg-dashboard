@@ -495,6 +495,20 @@ def migrate_rbac_legacy_command(vendor_id, dry_run):
 
 
 # Register all commands
+
+@click.command('demo-cleanup')
+@click.option('--apply', is_flag=True, default=False,
+              help='Delete rows. Needs DEMO_CLEANUP_ENABLED=true; otherwise only counts.')
+@with_appcontext
+def demo_cleanup_command(apply):
+    """Delete activity rows created today (IST) for the public demo cafes."""
+    import json
+    from app.services.demo_cleanup import cleanup_enabled, run_cleanup
+    if apply and not cleanup_enabled():
+        click.echo('DEMO_CLEANUP_ENABLED is not true: running as a dry run.')
+        apply = False
+    click.echo(json.dumps(run_cleanup(db.session, apply=apply), indent=2, default=str))
+
 def register_commands(app):
     """Register all Flask CLI commands"""
     
@@ -511,3 +525,4 @@ def register_commands(app):
     app.cli.add_command(init_review_table_command)
     app.cli.add_command(init_rbac_tables_command)
     app.cli.add_command(migrate_rbac_legacy_command)
+    app.cli.add_command(demo_cleanup_command)
