@@ -1,0 +1,44 @@
+name: Demo cafes nightly cleanup
+
+# 23:55 IST = 18:25 UTC. Off until the repository variable DEMO_CLEANUP_ENABLED
+# is "true"; it also needs the secret DEMO_CLEANUP_DATABASE_URI (prod Neon URI).
+# Without DEMO_CLEANUP_APPLY = "true" it only reports what it would delete.
+# See docs/PUBLIC_DEMO.md.
+on:
+  schedule:
+    - cron: "25 18 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Delete rows (otherwise dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    if: ${{ vars.DEMO_CLEANUP_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Clean demo cafes
+        env:
+          DATABASE_URI: ${{ secrets.DEMO_CLEANUP_DATABASE_URI }}
+          DEMO_VENDOR_IDS: ${{ vars.DEMO_VENDOR_IDS || '41,98' }}
+          DEMO_CLEANUP_ENABLED: ${{ vars.DEMO_CLEANUP_ENABLED }}
+          APPLY: ${{ (github.event_name == 'schedule' && vars.DEMO_CLEANUP_APPLY == 'true') || inputs.apply == true }}
+        run: |
+          if [ "$APPLY" = "true" ]; then
+            python scripts/demo_cleanup.py --apply
+          else
+            python scripts/demo_cleanup.py
+          fi

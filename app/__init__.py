@@ -49,6 +49,10 @@ def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
     _validate_production_config(app)
+    # Public demo (demo.hashforgamers.com): demo tokens are read-only and may
+    # only open the demo cafes. Runs before every other request hook.
+    from app.services.demo_mode import install_demo_guard
+    install_demo_guard(app)
     if app.config.get("TRUST_PROXY", True):
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
 
