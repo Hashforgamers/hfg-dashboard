@@ -126,3 +126,18 @@ def test_cleanup_deletes_only_todays_demo_activity():
         assert ids("transactions") == [2, 3]
         assert ids("cafe_play_sessions") == [2, 3]
         assert ids("consoles") == [1]  # setup is never touched
+
+
+def test_demo_token_reads_cafe_pages_as_owner(monkeypatch):
+    from app.controllers import cafe_wallet_controller as cw
+    from app.services.cafe_wallet_service import CafeError
+    app = Flask(__name__)
+    demo = {"sub": {"id": 41, "type": "vendor"}, "demo": True, "scope": "demo_read"}
+    monkeypatch.setattr(cw, "get_jwt", lambda: demo)
+    with app.test_request_context("/api/cafe/41/x", method="GET"):
+        assert cw.staff_actor(41, "dashboard.view") == {"id": "owner-41", "name": "Demo owner"}
+        with pytest.raises(CafeError):
+            cw.staff_actor(7, "dashboard.view")
+    with app.test_request_context("/api/cafe/41/x", method="POST"):
+        with pytest.raises(CafeError):
+            cw.staff_actor(41, "dashboard.view")

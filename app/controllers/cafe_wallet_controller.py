@@ -41,6 +41,13 @@ def conflict(error):
 def staff_actor(vendor_id, permission):
     claims = get_jwt()
     actor = claims.get('staff') or {}
+    from app.services.demo_mode import is_demo_claims, is_demo_vendor
+    if is_demo_claims(claims) and is_demo_vendor(vendor_id) and request.method in ('GET', 'HEAD'):
+        # Public demo: the read-only demo token reads as the cafe owner. It never
+        # gets this far on a write (app/services/demo_mode.py answers 403 first).
+        sub = claims.get('sub') if isinstance(claims.get('sub'), dict) else {}
+        if sub.get('type') == 'vendor' and str(sub.get('id')) == str(vendor_id):
+            return {'id': f'owner-{vendor_id}', 'name': 'Demo owner'}
     if claims.get('scope') != 'vendor_access' or claims.get('vendor_id') != vendor_id or not actor.get('id'):
         raise CafeError('A named staff session for this cafe is required', 403)
     session = db.session.get(CafeStaffSession, claims.get('jti'))
