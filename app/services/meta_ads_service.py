@@ -37,6 +37,7 @@ from sqlalchemy import text
 from app.extension.extensions import db
 from app.services import instagram_service as ig
 from app.services.instagram_service import InstagramError
+from app.services.demo_mode import demo_hides_private as _demo_hides_private
 
 GRAPH_HOST = 'https://graph.facebook.com'
 SCOPES = ('ads_management', 'ads_read', 'business_management', 'pages_show_list',
@@ -213,6 +214,8 @@ def disconnect(vendor_id):
 
 def _connection(vendor_id, required=True):
     row = db.session.execute(text('SELECT * FROM meta_ad_connections WHERE vendor_id=:v'), {'v': vendor_id}).mappings().first()
+    if row is not None and _demo_hides_private():
+        row = None  # public demo: read as if nothing is connected
     if not row and required:
         raise InstagramError('Connect Meta ads first.', 409, 'ads_not_connected')
     return row

@@ -31,6 +31,7 @@ from flask import current_app
 from sqlalchemy import text
 
 from app.extension.extensions import db
+from app.services.demo_mode import demo_hides_private as _demo_hides_private
 
 GRAPH_HOST = 'https://graph.instagram.com'
 AUTHORIZE_URL = 'https://www.instagram.com/oauth/authorize'
@@ -242,6 +243,8 @@ def disconnect(vendor_id):
 
 def _account(vendor_id, required=True):
     row = db.session.execute(text('SELECT * FROM instagram_accounts WHERE vendor_id=:v'), {'v': vendor_id}).mappings().first()
+    if row is not None and _demo_hides_private():
+        row = None  # public demo: read as if nothing is connected
     if not row and required:
         raise InstagramError('Connect your Instagram account first.', 409, 'not_connected')
     return row
