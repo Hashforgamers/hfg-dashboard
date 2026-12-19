@@ -37,8 +37,10 @@ def _body():
 
 def _role(vendor_id):
     """owner | manager | staff of the signed-in staff member (after staff_actor checked them)."""
-    actor = (get_jwt().get('staff') or {})
-    if actor.get('role') == 'owner':
+    claims = get_jwt()
+    actor = (claims.get('staff') or {})
+    from app.services.demo_mode import is_demo_claims
+    if actor.get('role') == 'owner' or is_demo_claims(claims):
         return 'owner'
     from app.models.vendorStaff import VendorStaff
     member = VendorStaff.query.filter_by(id=actor.get('id'), vendor_id=vendor_id, is_active=True).first()
