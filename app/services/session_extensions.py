@@ -897,7 +897,9 @@ def release_base_booking(row,booking,details,assigned,released):
     if remaining<=0:return
     units=remaining if assigned<=released else min(remaining,max(0,total//max(1,len(assigned))))
     if not units:return
-    day=db.session.execute(text(f'SELECT date FROM VENDOR_{int(row.vendor_id)}_DASHBOARD WHERE book_id=:bid'),{'bid':booking.id}).scalar()
+    # The slot's own date: a late start may have moved the window past midnight.
+    late=details.get('late_start')
+    day=late and details.get('booked_date') or db.session.execute(text(f'SELECT date FROM VENDOR_{int(row.vendor_id)}_DASHBOARD WHERE book_id=:bid'),{'bid':booking.id}).scalar()
     if not day:raise CafeError('Original booking date is missing; cannot release capacity',409)
     release_slot(db.session,row.vendor_id,booking.slot_id,day,units)
     details['initial_slot_units']=total;details['remaining_slot_units']=remaining-units
