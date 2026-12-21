@@ -457,3 +457,81 @@ def test_idle_actions_always_tell_the_kiosk_to_wait(api):
             assert made.json['commands'][0]['params']['when'] == 'idle', action
         sent = client.get('/api/kiosk/commands', headers=PC1).json['items']
         assert {c['action'] for c in sent} == set(idle) and all(c['params']['when'] == 'idle' for c in sent)
+
+
+# ---- wallpaper
+
+@pytest.fixture
+def wallpaper(api, monkeypatch):
+    import cloudinary.uploader
+    spec = importlib.util.spec_from_file_location('app.services.pc_wallpaper', ROOT / 'app/services/pc_wallpaper.py')
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, 'app.services.pc_wallpaper', module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(sys.modules['app.services'], 'pc_wallpaper', module, raising=False)
+    api.app.config.update(CLOUDINARY_CLOUD_NAME='hash', CLOUDINARY_API_KEY='k', CLOUDINARY_API_SECRET='s')
+    api.uploads = []
+
+    def fake_upload(data, **options):
+        api.uploads.append((data, options))
+        return {'secure_url': f"https://res.cloudinary.com/hash/image/upload/v17/{options['folder']}/{options['public_id']}.jpg",
+                'width': 2560, 'height': 1440}
+    monkeypatch.setattr(cloudinary.uploader, 'upload', fake_upload)
+    return api
+
+
+def _image(data=JPEG, name='wall.jpg'):
+    import io
+    return {'image': (io.BytesIO(data), name)}
+
+
+def test_wallpaper_upload_then_only_the_chosen_pcs_get_it(wallpaper):
+    e = wallpaper
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(['set_wallpaper']))
+        client.post('/api/kiosk/inventory', headers=PC2, json=inventory(['set_wallpaper']))
+        up = client.post('/api/cafe/1/pc-wallpapers', headers=owner, data=_image())
+        assert up.status_code == 201, up.json
+        assert e.uploads[0][1]['folder'] == 'KIOSK_WALLPAPERS/vendor_1' and e.uploads[0][1]['format'] == 'jpg'
+        url = up.json['image_url']
+        made = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'set_wallpaper', 'console_ids': [1], 'params': {'image_url': url}})
+        assert made.status_code == 201, made.json
+        pushed = [(d, kw['room']) for ev, d, kw in e.sent if ev == 'kiosk.command.requested']
+        assert [(d['action'], d['params'], room) for d, room in pushed] == [
+            ('set_wallpaper', {'image_url': url}, 'kiosk_link_1')]
+        assert client.get('/api/kiosk/commands', headers=PC1).json['items'][0]['params'] == {'image_url': url}
+        assert client.get('/api/kiosk/commands', headers=PC2).json['items'] == []
+        back = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'set_wallpaper', 'console_ids': [1, 2], 'params': {'reset': True}})
+        assert [c['params'] for c in back.json['commands']] == [{'reset': True}] * 2
+
+
+def test_wallpaper_refuses_other_links_bad_files_staff_and_old_kiosks(wallpaper):
+    e = wallpaper
+    mine = 'https://res.cloudinary.com/hash/image/upload/v1/KIOSK_WALLPAPERS/vendor_1/' + 'a' * 32 + '.jpg'
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        send = lambda params: client.post('/api/cafe/1/pc-commands', headers=owner, json={
+            'action': 'set_wallpaper', 'console_ids': [1], 'params': params})
+        for bad in ({}, {'image_url': 'https://evil.test/x.jpg'}, {'image_url': mine.replace('vendor_1/', 'vendor_2/')},
+                    {'image_url': mine.replace('/hash/', '/other/')}, {'image_url': mine + '?x=1'},
+                    {'image_url': mine, 'reset': True}, {'reset': 'yes'}):
+            assert send(bad).status_code == 400, bad
+        old = send({'image_url': mine})  # today's kiosk doesn't list set_wallpaper
+        assert old.status_code == 409 and "can't do this yet" in old.json['error']
+
+        post = lambda **kw: client.post('/api/cafe/1/pc-wallpapers', headers=owner, **kw)
+        assert post(data={}).status_code == 400
+        assert post(data=_image(b'<svg onload=x>', 'x.jpg')).status_code == 400
+        assert post(data=_image(JPEG + b'0' * (10 * 1024 * 1024))).status_code == 413
+        assert client.post('/api/cafe/1/pc-wallpapers', data=_image()).status_code == 401
+        assert e.uploads == []
+        set_role(e, 'staff')
+        staff = auth(staff_token(e, 'staff'))
+        assert client.post('/api/cafe/1/pc-wallpapers', headers=staff, data=_image()).status_code == 403
+        e.app.config['CLOUDINARY_API_KEY'] = None
+        set_role(e, 'owner')
+        assert post(data=_image()).status_code == 503

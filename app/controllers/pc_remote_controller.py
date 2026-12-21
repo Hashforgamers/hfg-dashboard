@@ -75,6 +75,19 @@ def create_command(vendor_id):
     return jsonify(service.create(vendor_id, actor, role, _body())), 201
 
 
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-wallpapers')
+@jwt_required()
+def upload_wallpaper(vendor_id):
+    # Stores the image only; the set_wallpaper command puts it on the chosen PCs.
+    _actor, role = _cafe(vendor_id)
+    if not service.role_allows(role, 'manager'):
+        raise CafeError('Only a manager or the owner can change the wallpaper', 403)
+    from app.services import pc_wallpaper
+    if request.content_length and request.content_length > pc_wallpaper.MAX_BYTES + 16 * 1024:
+        raise CafeError(pc_wallpaper.TOO_BIG, 413)
+    return jsonify(pc_wallpaper.upload(vendor_id, request.files.get('image'))), 201
+
+
 @bp_pc_remote.put('/api/cafe/<int:vendor_id>/pc-fleet/<int:console_id>/name')
 @jwt_required()
 def rename_pc(vendor_id, console_id):

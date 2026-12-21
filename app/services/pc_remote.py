@@ -200,6 +200,18 @@ def _p_rename_pc(params):
     return {'name': name.upper()}
 
 
+def _p_wallpaper(params):
+    """One of: ``image_url`` (from POST .../pc-wallpapers, checked per cafe in create()) or ``reset: true``."""
+    reset = params.get('reset', False)
+    if type(reset) is not bool:
+        raise CafeError('reset must be true or false')
+    if reset:
+        if params.get('image_url'):
+            raise CafeError('Send either image_url or reset, not both')
+        return {'reset': True}
+    return {'image_url': _text(params.get('image_url'), 'image_url', 500)}
+
+
 def _p_screenshot(params):
     return {'max_width': _int(params.get('max_width'), 'max_width', 320, 1920, default=1280)}
 
@@ -215,6 +227,8 @@ ACTIONS = {
     'screenshot':         ('Take a screenshot', 'screen', 'staff', 'allow', _p_screenshot, 2),
     'screen_watch':       ('Watch screen', 'screen', 'staff', 'allow', _p_screen_watch, 2),
     'set_volume':         ('Set volume', 'pc', 'staff', 'allow', _p_volume, 5),
+    # Lock screen and launcher wallpaper. It changes behind the gamer's screen, so it is safe in a session.
+    'set_wallpaper':      ('Change wallpaper', 'pc', 'manager', 'allow', _p_wallpaper, 24 * 60),
     'fix_display':        ('Fix kiosk screen', 'pc', 'staff', 'allow', _no_params, 5),
     'sync_time':          ('Sync clock', 'pc', 'staff', 'allow', _no_params, 10),
     'wake_pc':            ('Turn on (Wake-on-LAN)', 'power', 'staff', 'allow', _no_params, 5),
@@ -482,6 +496,11 @@ def create(vendor_id, actor, role, data):
         if source not in links:
             raise CafeError(f'{names[source]} is not linked to the kiosk app right now', 409)
         params['source_console_name'] = names[source]
+
+    if action == 'set_wallpaper' and 'image_url' in params:
+        from app.services import pc_wallpaper
+        if not pc_wallpaper.owns(vendor_id, params['image_url']):
+            raise CafeError('Upload the wallpaper image first')
 
     now = utcnow()
     batch_id = str(uuid.uuid4())

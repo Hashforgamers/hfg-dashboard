@@ -128,6 +128,7 @@ def env(monkeypatch):
     app.register_blueprint(controller.bp_cafe)
     load('app.services.flex_bookings','app/services/flex_bookings.py')
     load('app.services.kiosk_security','app/services/kiosk_security.py')
+    load('app.services.demo_mode','app/services/demo_mode.py')
     load('app.services.pc_commands','app/services/pc_commands.py')
     load('app.services.kiosk_runtime','app/services/kiosk_runtime.py')
     load('app.services.kiosk_unlock_redelivery','app/services/kiosk_unlock_redelivery.py')
