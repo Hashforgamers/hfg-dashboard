@@ -81,6 +81,13 @@ def test_late_check_in_gets_the_full_hour_and_holds_the_next_slot(cafe):
     assert cafe.room(21) == 2
 
 
+def test_late_check_in_does_not_lose_the_seconds_of_its_minute(cafe):
+    cafe.book(5, at(20), at(21))
+    assert cafe.late.start_from(1, [5], [1], at(20) + timedelta(seconds=40)) is None  # On time.
+    assert cafe.late.start_from(1, [5], [1], at(20, 13) + timedelta(seconds=28)) == at(21, 14)
+    assert cafe.window(5) == (at(20, 14), at(21, 14))
+
+
 def test_cafe_that_keeps_the_booked_end_is_untouched(cafe):
     cafe.book(5, at(20), at(21))
     for change in ("late_arrival_policy='keep_end'", "late_arrival_policy='shift_if_free', flex_enabled=false"):

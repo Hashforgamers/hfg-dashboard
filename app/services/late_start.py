@@ -148,7 +148,8 @@ def start_from(vendor_id, booking_ids, console_ids, moment=None):
     from app.services.slot_capacity import booking_units, reserve_slot
     ids = sorted({int(b) for b in booking_ids})
     consoles = sorted({int(c) for c in console_ids if int(c) > 0})
-    moment = (moment or datetime.now(IST).replace(tzinfo=None)).replace(second=0, microsecond=0)
+    now = moment or datetime.now(IST).replace(tzinfo=None)
+    moment = now.replace(second=0, microsecond=0)
     try:
         with db.session.begin_nested():
             windows = _load(vendor_id, ids)
@@ -157,6 +158,8 @@ def start_from(vendor_id, booking_ids, console_ids, moment=None):
             start, end = windows[0][0], windows[-1][1]
             if not start < moment < windows[0][1]:
                 return None
+            if moment < now and moment + timedelta(minutes=1) < windows[0][1]:
+                moment += timedelta(minutes=1)  # Whole-minute windows: do not charge the gamer this minute's seconds.
             db.session.execute(text('SELECT id FROM consoles WHERE id=ANY(:ids) ORDER BY id FOR UPDATE'),
                                {'ids': consoles}).all()
             units = booking_units(_details(windows[0][2])) or 1
