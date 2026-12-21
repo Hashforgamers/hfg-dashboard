@@ -332,6 +332,31 @@ def _derive_booking_outcome(lifecycle_status: str, booking_record_status: str):
     # Default terminal outcome for historical sessions.
     return "played", "Played", "Completed"
 
+def _meal_sale_label(items):
+    parts = [f"{int(i.get('quantity') or 1)}× {i.get('name')}" for i in (items or []) if isinstance(i, dict)]
+    text_ = ", ".join(parts[:4]) + (f" +{len(parts) - 4} more" if len(parts) > 4 else "")
+    return f"Food & drinks only · {text_}" if text_ else "Food & drinks only"
+
+
+def _label_meal_sales(rows):
+    """Name desk food sales (no gaming session) and list what was sold."""
+    sales = {row["id"]: row for row, _checkout, _game in rows if row.get("bookingType") == "meals_only"}
+    if not sales:
+        return
+    items = {}
+    try:
+        if db.session.execute(text("SELECT to_regclass('desk_meal_sales')")).scalar():
+            items = dict(db.session.execute(
+                text("SELECT transaction_id, items FROM desk_meal_sales WHERE transaction_id = ANY(:ids)"),
+                {"ids": list(sales)},
+            ).all())
+    except Exception:
+        db.session.rollback()
+        current_app.logger.warning("transactionReport: could not load desk meal sale items")
+    for tx_id, row in sales.items():
+        row["label"] = _meal_sale_label(items.get(tx_id))
+
+
 def _group_checkout_transactions(rows):
     """Combine slot charges from the same checkout for the report."""
     from math import fsum
@@ -612,6 +637,7 @@ def get_transaction_report(to_date, from_date, vendor_id):
                 continue
             result.append((row, txn.access_code_id, txn.game_id))
 
+        _label_meal_sales(result)
         report = _group_checkout_transactions(result) + _cafe_wallet_report_rows(vendor_id, from_date, to_date)
         _attach_shift_names(vendor_id, from_date, to_date, report)
         report.sort(key=lambda row: (row.get("slotDate") or "", row.get("_sortStamp") or ""), reverse=True)
