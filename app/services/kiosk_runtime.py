@@ -13,6 +13,8 @@ from app.services.kiosk_security import (KioskError, check_scope, positive_id, r
                                         runtime_identity, vendor_lock)
 
 IST = pytz.timezone('Asia/Kolkata')
+# The desk may start a booking this long before its time (routes._booking_start_eligibility).
+EARLY_START = timedelta(minutes=5)
 
 
 def utc_window(day, start, end):
@@ -97,7 +99,7 @@ def booking_window(vendor_id, booking_id, console_id):
     now = datetime.now(timezone.utc)
     cancelled = anchor['book_status'] in ('cancelled', 'canceled') or anchor['booking_status'] in ('cancelled', 'canceled')
     live = console_id not in released_ids and any(r['book_status'] == 'current' for r in group)
-    status = 'cancelled' if cancelled else ('active' if live and begin <= now else 'expired')
+    status = 'cancelled' if cancelled else ('active' if live and begin - EARLY_START <= now else 'expired')
     result = {
         'booking_id': booking_id, 'booking_ids': [int(r['book_id']) for r in group],
         'console_id': console_id, 'vendor_id': vendor_id, 'game_id': int(anchor['game_id']),
@@ -458,6 +460,15 @@ def _is_squad(row):
     return bool(details.get('enabled')) and int(details.get('player_count') or 1) > 1
 
 
+def _booked_end(row, finish):
+    """The end this booking had before a late start moved it (its current end otherwise)."""
+    try:
+        booked = datetime.fromisoformat(row['squad_details']['late_start']['booked_end'])
+        return min(finish, IST.localize(booked).astimezone(timezone.utc))
+    except (KeyError, TypeError, ValueError):
+        return finish
+
+
 def adopt_follow_on_bookings(vendor_id, console_id=None):
     """Promote each live session's contiguous same-gamer, same-game upcoming
     bookings onto its PC and stretch the enrolled runtime to cover them.
@@ -485,10 +496,11 @@ def adopt_follow_on_bookings(vendor_id, console_id=None):
         except KioskError:
             continue
         key = (int(row['user_id']), int(row['game_id']), cid)
-        chain = chains.setdefault(key, {'end': finish, 'anchor': int(row['book_id']), 'members': set()})
+        chain = chains.setdefault(key, {'end': finish, 'booked_end': _booked_end(row, finish),
+                                      'anchor': int(row['book_id']), 'members': set()})
         chain['members'].add(int(row['book_id']))
         if finish > chain['end']:
-            chain.update(end=finish, anchor=int(row['book_id']))
+            chain.update(end=finish, booked_end=_booked_end(row, finish), anchor=int(row['book_id']))
     if not chains:
         return {}
     today = datetime.now(IST).date()
@@ -526,11 +538,20 @@ def adopt_follow_on_bookings(vendor_id, console_id=None):
                 begin, finish = utc_window(row['date'], row['start_time'], row['end_time'])
             except KioskError:
                 continue
-            if begin != chain['end'] or finish <= now:
+            # After a late start the session ends past its booked slot, so the next slot
+            # the gamer buys (9:00 while playing 8:13-9:13) begins inside it.
+            overlaps = chain['booked_end'] <= begin < chain['end']
+            if (begin != chain['end'] and not overlaps) or finish <= now:
                 continue
             bid = int(row['book_id'])
             try:
                 with db.session.begin_nested():
+                    if overlaps:
+                        from app.services.late_start import start_from
+                        moved_end = start_from(vendor_id, [bid], [cid], chain['end'].astimezone(IST).replace(tzinfo=None))
+                        if not moved_end:
+                            continue  # No room to move it: the desk decides.
+                        finish = IST.localize(moved_end).astimezone(timezone.utc)
                     _share_chain_access_code([chain['anchor'], bid])
                     moved = db.session.execute(text(f'''UPDATE {table} SET book_status='current', console_id=:cid
                         WHERE book_id=:bid AND book_status='upcoming' '''), {'cid': cid, 'bid': bid}).rowcount
@@ -549,7 +570,7 @@ def adopt_follow_on_bookings(vendor_id, console_id=None):
                 # Another gamer holds this PC for that slot (console guard): leave it to the desk.
                 current_app.logger.warning('Could not join booking %s to the session on console %s', bid, cid, exc_info=True)
                 continue
-            chain['end'] = finish
+            chain['end'] = chain['booked_end'] = finish
             chain['anchor'] = bid
             adopted.setdefault(cid, []).append(bid)
         if cid in adopted:

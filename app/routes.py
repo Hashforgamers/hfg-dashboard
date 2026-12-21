@@ -1937,6 +1937,9 @@ def update_console_status(gameid, console_id, booking_id, vendor_id):
             if joined_booking_ids:
                 db.session.flush()
                 _publish_joined_after_commit(int(vendor_id), {int(console_id): joined_booking_ids})
+        # Late check-in: full booked time from now when the cafe's Session Timing allows it.
+        from app.services.late_start import start_from
+        start_from(int(vendor_id), [int(booking_id), *joined_booking_ids], selected_console_ids)
         current_app.logger.debug("DB commit successful")
         _invalidate_vendor_caches(int(vendor_id))
 
@@ -2388,6 +2391,9 @@ def _assign_console_to_multiple_bookings_core(console_id, additional_console_ids
         if joined_booking_ids:
             db.session.flush()
             _publish_joined_after_commit(int(vendor_id), {int(console_id): joined_booking_ids})
+    # Late check-in: full booked time from now when the cafe's Session Timing allows it.
+    from app.services.late_start import start_from
+    start_from(int(vendor_id), [*booking_ids, *joined_booking_ids], selected_console_ids)
     _invalidate_vendor_caches(int(vendor_id))
 
     return {
@@ -3145,7 +3151,6 @@ def get_landing_page_vendor(vendor_id):
         today = datetime.utcnow().date()
         now_ist_dt = datetime.now(IST).replace(tzinfo=None)
         today_ist = now_ist_dt.date()
-        now_ist_time = now_ist_dt.time()
         # Optional history controls:
         # - history_date=YYYY-MM-DD (exact date)
         # - history_days=N (rolling window, capped)
@@ -3233,17 +3238,13 @@ def get_landing_page_vendor(vendor_id):
                 UPDATE {table_name} b
                 SET book_status = 'discarded'
                 WHERE b.book_status = 'upcoming'
-                  AND (
-                      b.date < :today_ist
-                      OR (
-                          b.date = :today_ist
-                          AND b.end_time > b.start_time
-                          AND b.end_time < :now_ist_time
-                      )
-                  )
+                  -- By the real end: an 11:40 PM - 1:40 AM booking is still on after midnight.
+                  AND b.date + b.end_time
+                      + CASE WHEN b.end_time <= b.start_time THEN interval '1 day' ELSE interval '0 day' END
+                      < :now_ist
                 RETURNING b.book_id
             """),
-            {"today_ist": today_ist, "now_ist_time": now_ist_time},
+            {"now_ist": now_ist_dt},
         ).fetchall()
         if overdue_upcoming_rows:
             discarded_ids = [int(r[0]) for r in overdue_upcoming_rows if r and r[0] is not None]
