@@ -1304,10 +1304,19 @@ def deactivate_console_type_override(vendor_id, slug):
 
 @dashboard_service.route('/console/<int:vendor_id>/<int:console_id>', methods=['DELETE'])
 def delete_console(vendor_id, console_id):
+    """Delete one station in a single transaction: a refused delete changes nothing.
+
+    Frees the station's kiosk licence (its link is closed with the station) so
+    a re-added PC can be linked again.
+    """
+    from sqlalchemy.exc import IntegrityError
+    from app.services.console_removal import ConsoleRemovalError, blocking_table, release_console_references
     try:
-        console = Console.query.get(console_id)
+        console = Console.query.filter_by(id=console_id, vendor_id=vendor_id).with_for_update().first()
         if not console:
             return jsonify({"error": "Console not found"}), 404
+
+        closed_links = release_console_references(db.session, vendor_id, console_id)
 
         # Fetch the associated available_game_id
         available_game_entry = db.session.execute(
@@ -1344,8 +1353,7 @@ def delete_console(vendor_id, console_id):
             if available_game and available_game.total_slot > 0:
                 available_game.total_slot -= 1
 
-            # Commit slot updates first
-            db.session.commit()
+            db.session.flush()
 
             remaining_mapping_count = (
                 db.session.query(available_game_console.c.console_id)
@@ -1367,7 +1375,6 @@ def delete_console(vendor_id, console_id):
                 );
             """)
             db.session.execute(update_query, {"available_game_id": available_game_id})
-            db.session.commit()
 
             # If this was the last console for this game type, remove stale slot templates/rows
             # so re-adding the type starts from current day-wise configuration only.
@@ -1408,7 +1415,6 @@ def delete_console(vendor_id, console_id):
                         Slot.gaming_type_id == available_game_id,
                         Slot.id.in_(deletable_slot_ids),
                     ).delete(synchronize_session=False)
-                db.session.commit()
 
         # ✅ Remove Console from the dynamic VENDOR_{vendor_id}_CONSOLE_AVAILABILITY table
         availability_table = f"VENDOR_{vendor_id}_CONSOLE_AVAILABILITY"
@@ -1417,17 +1423,28 @@ def delete_console(vendor_id, console_id):
             WHERE console_id = :console_id
         """)
         db.session.execute(delete_availability_query, {"console_id": console_id})
-        db.session.commit()
 
         # Delete Console
         db.session.delete(console)
 
-        # Commit all changes
+        # Commit all changes at once
         db.session.commit()
         _invalidate_vendor_caches(vendor_id)
+        if closed_links:
+            current_app.logger.info("Console %s deleted: closed kiosk links %s vendor=%s", console_id, closed_links, vendor_id)
 
-        return jsonify({"message": "Console deleted successfully, availability updated"}), 200
+        return jsonify({"message": "Console deleted successfully, availability updated",
+                        "kiosk_links_closed": len(closed_links)}), 200
 
+    except ConsoleRemovalError as e:
+        db.session.rollback()
+        return jsonify({"error": str(e), "code": e.code}), e.status
+    except IntegrityError as e:
+        db.session.rollback()
+        table = blocking_table(e)
+        current_app.logger.warning("Console %s delete blocked by %s vendor=%s: %s", console_id, table, vendor_id, e)
+        return jsonify({"error": "This station still has records that need it" + (f" ({table})" if table else "")
+                        + ". Nothing was changed.", "code": "console_referenced"}), 409
     except Exception as e:
         db.session.rollback()
         current_app.logger.error(f"Error: {str(e)}")

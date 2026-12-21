@@ -135,6 +135,23 @@ def load_layout(session, vendor_id):
     }
 
 
+def _stations_without_type(session, vendor_id, owned):
+    """Consoles of the cafe that have no console type (the dashboard does not list them)."""
+    if not owned:
+        return set()
+    savepoint = session.begin_nested()
+    try:
+        typed = {r[0] for r in session.execute(text(
+            "SELECT agc.console_id FROM available_game_console agc "
+            "JOIN available_games ag ON ag.id = agc.available_game_id WHERE ag.vendor_id = :v"
+        ), {"v": int(vendor_id)}).fetchall()}
+        savepoint.commit()
+    except Exception:
+        savepoint.rollback()
+        return set()
+    return {cid for cid in owned if cid not in typed}
+
+
 def save_layout(session, vendor_id, payload):
     """Apply a validated layout for one cafe. The caller commits."""
     layout = normalize_layout(payload)
@@ -146,8 +163,17 @@ def save_layout(session, vendor_id, payload):
     if unknown:
         raise StationMapError(f"Station(s) {', '.join(map(str, unknown))} do not belong to this cafe")
 
-    # Stations not in the body keep their cell, so check the result as a whole.
+    # Stations not in the body keep their cell, except a station the dashboard
+    # cannot show (no console type, e.g. left behind by an interrupted delete):
+    # it gives its cell up to a station in the body and is auto-placed instead
+    # of failing the save with a conflict the cafe cannot see or fix.
+    hidden = _stations_without_type(session, vendor_id, owned)
+    sent = {p["console_id"] for p in layout["positions"]}
+    body_cells = {(p["x"], p["y"]) for p in layout["positions"] if p["x"] is not None}
+    displaced = [cid for cid in hidden if cid not in sent and owned[cid][0] is not None and owned[cid] in body_cells]
     final = dict(owned)
+    for cid in displaced:
+        final[cid] = (None, None)
     for p in layout["positions"]:
         final[p["console_id"]] = (p["x"], p["y"])
     occupied = {}
@@ -158,6 +184,10 @@ def save_layout(session, vendor_id, payload):
             raise StationMapError(f"Stations {occupied[cell]} and {console_id} share the same cell")
         occupied[cell] = console_id
 
+    for console_id in displaced:
+        session.execute(text(
+            "UPDATE consoles SET map_x = NULL, map_y = NULL WHERE id = :id AND vendor_id = :v"
+        ), {"id": console_id, "v": vendor_id})
     for p in layout["positions"]:
         session.execute(text(
             "UPDATE consoles SET map_x = :x, map_y = :y WHERE id = :id AND vendor_id = :v"

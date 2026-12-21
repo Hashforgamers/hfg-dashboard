@@ -197,3 +197,20 @@ def test_shift_still_refuses_two_stations_on_one_cell(api):
     clash = api.client.put("/vendor/1/station-map", json={"positions": [{"console_id": 3, "x": 0, "y": -2}]})
     # Station 3 would land on (0, 0), which station 1 holds.
     assert clash.status_code == 400
+
+
+def test_station_without_a_type_gives_up_its_cell(api):
+    # Station 3 lost its console type (an interrupted delete) but kept cell (0, 0);
+    # the dashboard does not list it, so it cannot block saving the visible floor.
+    api.db.session.execute(text("CREATE TABLE available_games (id INTEGER PRIMARY KEY, vendor_id INTEGER)"))
+    api.db.session.execute(text("CREATE TABLE available_game_console (available_game_id INTEGER, console_id INTEGER)"))
+    api.db.session.execute(text("INSERT INTO available_games VALUES (1, 1)"))
+    api.db.session.execute(text("INSERT INTO available_game_console VALUES (1, 1), (1, 2)"))
+    api.db.session.execute(text("UPDATE consoles SET map_x = 0, map_y = 0 WHERE id = 3"))
+    api.db.session.commit()
+    res = api.client.put("/vendor/1/station-map", json={"positions": [{"console_id": 1, "x": 0, "y": 0}, {"console_id": 2, "x": 1, "y": 0}]})
+    assert res.status_code == 200, res.json
+    assert cells(api) == {1: (0, 0), 2: (1, 0), 3: (None, None)}
+    # A listed station is still protected.
+    clash = api.client.put("/vendor/1/station-map", json={"positions": [{"console_id": 2, "x": 0, "y": 0}]})
+    assert clash.status_code == 400 and "same cell" in clash.json["error"]
