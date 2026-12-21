@@ -338,8 +338,50 @@ def _meal_sale_label(items):
     return f"Food & drinks only · {text_}" if text_ else "Food & drinks only"
 
 
+def _meal_return_label(items):
+    parts = [f"{int(i.get('quantity') or 1)}× {i.get('name')}" for i in (items or []) if isinstance(i, dict)]
+    text_ = ", ".join(parts[:4]) + (f" +{len(parts) - 4} more" if len(parts) > 4 else "")
+    return f"Food return · {text_}" if text_ else "Food return"
+
+
+def _label_meal_returns(rows):
+    """Name refunds for returned food and drinks (hfg-booking meal_returns)."""
+    refunds = {row["id"]: row for row, _checkout, _game in rows if row.get("bookingType") == "meal_return"}
+    if not refunds:
+        return
+    items = {}
+    try:
+        if db.session.execute(text("SELECT to_regclass('meal_returns')")).scalar():
+            for tx_id, name, qty in db.session.execute(
+                text("SELECT refund_transaction_id, item_name, quantity FROM meal_returns "
+                     "WHERE refund_transaction_id = ANY(:ids) ORDER BY id"),
+                {"ids": list(refunds)},
+            ).all():
+                items.setdefault(tx_id, []).append({"name": name, "quantity": qty})
+    except Exception:
+        db.session.rollback()
+        current_app.logger.warning("transactionReport: could not load meal return items")
+    for tx_id, row in refunds.items():
+        row["label"] = _meal_return_label(items.get(tx_id))
+
+
+def _returned_quantities(line_ids):
+    """{booking_extra_services.id: returned_quantity}; empty before hfg-booking's 20261221_meal_returns.sql."""
+    if not line_ids:
+        return {}
+    try:
+        with db.session.begin_nested():
+            return {int(i): int(q or 0) for i, q in db.session.execute(
+                text("SELECT id, returned_quantity FROM booking_extra_services WHERE id = ANY(:ids)"),
+                {"ids": [int(i) for i in line_ids]},
+            ).all()}
+    except Exception:
+        return {}
+
+
 def _label_meal_sales(rows):
     """Name desk food sales (no gaming session) and list what was sold."""
+    _label_meal_returns(rows)
     sales = {row["id"]: row for row, _checkout, _game in rows if row.get("bookingType") == "meals_only"}
     if not sales:
         return
@@ -6304,6 +6346,7 @@ def get_booking_details(booking_id):
             .all()
         )
         
+        returned = _returned_quantities([extra.id for extra in booking_extra_services])
         for extra in booking_extra_services:
             # Get menu item details
             menu_item = ExtraServiceMenu.query.filter_by(id=extra.menu_item_id).first()
@@ -6318,7 +6361,9 @@ def get_booking_details(booking_id):
                     "category_name": category.name if category else "Unknown",
                     "quantity": extra.quantity,
                     "unit_price": float(extra.unit_price),
-                    "total_price": float(extra.total_price)
+                    "total_price": float(extra.total_price),
+                    # quantity/total_price are what was kept; this many were handed back.
+                    "returned_quantity": returned.get(extra.id, 0),
                 }
                 extra_services.append(extra_detail)
         
