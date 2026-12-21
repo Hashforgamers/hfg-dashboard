@@ -2669,6 +2669,15 @@ def release_console(gameid, console_id, vendor_id):
                     {"booking_ids": completed_booking_ids}
                 )
 
+        # Keep when play ended, so a gamer who pays later is billed only for
+        # the time played (the booking service reads released_at).
+        if completed_booking_ids:
+            released_at = datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None, microsecond=0).isoformat()
+            for released in Booking.query.filter(Booking.id.in_(completed_booking_ids)).all():
+                details = dict(released.squad_details) if isinstance(released.squad_details, dict) else {}
+                details.setdefault("released_at", released_at)
+                released.squad_details = details
+
         # Commit the changes
         db.session.flush()
         _invalidate_vendor_caches(int(vendor_id))
