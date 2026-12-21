@@ -24,7 +24,10 @@ def pc_is_linked(console_id):
     ).first() is not None
 
 def list_vendor_pcs(vendor_id):
-    return Console.query.filter_by(vendor_id=vendor_id, console_type='pc').order_by(Console.console_number.asc()).all()
+    from app.services.kiosk_pc_settings import leftover_console_ids
+    hidden = leftover_console_ids(vendor_id)  # half-deleted PCs must not be offered to a kiosk
+    pcs = Console.query.filter_by(vendor_id=vendor_id, console_type='pc').order_by(Console.console_number.asc()).all()
+    return [pc for pc in pcs if pc.id not in hidden]
 
 def create_link(vendor_id, console_id, kiosk_id=None):
     with db.session.begin_nested():

@@ -640,6 +640,15 @@ def cancel(vendor_id, command_id, actor):
     return result
 
 
+def announce_rename(vendor_id, console_id, name):
+    """Tells the PC's kiosk and the open dashboards about a saved station name."""
+    link_id = _links(vendor_id).get(console_id)
+    payload = {'vendor_id': vendor_id, 'console_id': console_id, 'console_name': name, 'server_time': stamp(utcnow())}
+    if link_id:
+        _emit('kiosk.station.renamed', payload, f'kiosk_link_{link_id}')
+    _emit('pc.inventory.updated', payload, f'vendor_{vendor_id}')
+
+
 def rename_station(vendor_id, console_id, data, actor, role):
     """Renames the station everywhere (dashboard, kiosk lock screen/QR, bookings) and, if asked,
     the PC's Windows computer name too. The station name is consoles.model_number, the same field
@@ -667,11 +676,7 @@ def rename_station(vendor_id, console_id, data, actor, role):
     from app.services.cafe_wallet_service import audit
     audit(vendor_id, actor, 'pc.renamed', {'console_id': console_id, 'from': old, 'to': name})
     db.session.commit()
-    link_id = _links(vendor_id).get(console_id)
-    payload = {'vendor_id': vendor_id, 'console_id': console_id, 'console_name': name, 'server_time': stamp(utcnow())}
-    if link_id:
-        _emit('kiosk.station.renamed', payload, f'kiosk_link_{link_id}')
-    _emit('pc.inventory.updated', payload, f'vendor_{vendor_id}')
+    announce_rename(vendor_id, console_id, name)
     result = {'console_id': console_id, 'console_name': name, 'previous_name': old, 'windows': None}
     if also_windows and ready():
         try:
@@ -1059,7 +1064,11 @@ def fleet(vendor_id, role):
             'now_playing': playing.get(console_id),
             'remote_sessions': open_sessions.get(console_id, []),
         })
-    return {'items': items, 'catalog': catalog(role), 'server_time': stamp(now),
+    from app.services.kiosk_pc_settings import _console_names
+    # Half-deleted PCs are not part of the cafe any more; 'linked' ones still hold a kiosk licence.
+    leftovers = [{'console_id': cid, 'console_name': name, 'linked': cid in links}
+                 for cid, name in sorted(_console_names(vendor_id, leftovers=True).items())]
+    return {'items': items, 'leftovers': leftovers, 'catalog': catalog(role), 'server_time': stamp(now),
             'online_seconds': ONLINE_SECONDS}
 
 

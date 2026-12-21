@@ -626,6 +626,7 @@ def checkout_details(link, user_id, include_bookings=False):
         qr_payment_methods=(['cafe_wallet'] if 'cafe_wallet' in accepted else []),
         cafe_name=db.session.get(Vendor, link.vendor_id).public_name,
         console_number=db.session.get(Console, link.console_id).console_number,
+        console_name=agent_console_name(link),
         vendor_id=link.vendor_id, console_id=link.console_id, policy=policy(link.vendor_id),
         available_balance=(row.balance-row.reserved) if row else 0)
     from app.services.cafe_session_pricing import session_prices, console_durations
@@ -950,7 +951,7 @@ def live_qr_sessions(vendor_id):
     items=[]
     # Notifications only need approval requests; avoid computing every live bill.
     if request.args.get('requests_only') != '1':
-        query = db.session.query(CafePlaySession, User.name, Console.console_number).outerjoin(
+        query = db.session.query(CafePlaySession, User.name, Console).outerjoin(
             User, User.id == CafePlaySession.user_id).outerjoin(
             Console, Console.id == CafePlaySession.console_id).filter(
             CafePlaySession.vendor_id == vendor_id,
@@ -961,9 +962,10 @@ def live_qr_sessions(vendor_id):
         # Keep the default response compatible with existing clients.
         if request.args.get('exclude_existing_bookings') == '1':
             query = query.filter(CafePlaySession.kind != 'existing_booking')
-        for row, name, console_number in query.order_by(CafePlaySession.created_at.desc()).all():
+        for row, name, console in query.order_by(CafePlaySession.created_at.desc()).all():
             items.append(dict(snapshot(row),gamer_name=name or f'Gamer {row.user_id}',
-                              console_number=console_number if console_number is not None else row.console_id))
+                              console_name=str(getattr(console, 'model_number', None) or '').strip() or None,
+                              console_number=console.console_number if console is not None and console.console_number is not None else row.console_id))
     requests=[]
     pending = db.session.query(CafeContinuation, CafeOwnerEmail).outerjoin(
         CafeOwnerEmail, CafeOwnerEmail.request_id == CafeContinuation.id).filter(
