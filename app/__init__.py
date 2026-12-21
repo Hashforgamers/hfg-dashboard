@@ -78,6 +78,8 @@ def create_app():
      origins=app.config.get("CORS_ALLOWED_ORIGINS", "*"),
      methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
      allow_headers=["Content-Type", "Authorization", "X-Requested-With", "Cache-Control", "Pragma", "Expires"],
+     # The screen wall reads when a PC's picture was taken, to mark old pictures.
+     expose_headers=["X-Captured-At"],
      supports_credentials=False
     )
 
@@ -89,6 +91,7 @@ def create_app():
         response.headers["Access-Control-Allow-Headers"] = requested_headers if requested_headers else "Content-Type, Authorization, X-Requested-With, Cache-Control, Pragma, Expires"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         response.headers["Access-Control-Max-Age"] = "3600"
+        response.headers["Access-Control-Expose-Headers"] = "X-Captured-At"
         return response
 
     # ✅ ADD: Global OPTIONS handler BEFORE blueprint registration
