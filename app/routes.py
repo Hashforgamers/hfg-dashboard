@@ -1513,6 +1513,7 @@ def update_console(vendor_id):
         brand = console_details.get("brand")
         if brand is not None:
             console.brand = brand
+        previous_name = console.model_number
         console_name = console_details.get("name")
         if console_name is None:
             # Backward/alternate key support
@@ -1590,8 +1591,17 @@ def update_console(vendor_id):
                 },
             )
 
+        new_name = console.model_number
         db.session.commit()
         _invalidate_vendor_caches(vendor_id)
+        if new_name != previous_name:
+            # The kiosk shows this name too: tell it now instead of at its next heartbeat.
+            try:
+                from app.services import pc_remote
+                pc_remote.announce_rename(vendor_id, console_id, new_name)
+            except Exception:
+                db.session.rollback()
+                current_app.logger.exception("station rename notice failed vendor=%s console=%s", vendor_id, console_id)
         response = jsonify({"message": "Console updated successfully"})
         response.headers["X-Response-Time-ms"] = f"{(time.perf_counter() - started_at) * 1000:.2f}"
         return response, 200

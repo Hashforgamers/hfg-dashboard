@@ -291,6 +291,11 @@ def test_rename_station_and_windows_name(api):
         assert got.json['windows']['commands'][0]['params'] == {'name': 'PC-08-VIP', 'when': 'idle'}
         renamed = [d for ev, d, kw in e.sent if ev == 'kiosk.station.renamed' and kw.get('room') == 'kiosk_link_1']
         assert renamed and renamed[0]['console_name'] == 'PC 08 VIP'
+        # Edit Console sends the same notice.
+        e.sent.clear()
+        e.service.announce_rename(1, 1, 'PC 10')
+        assert [(ev, d['console_name'], kw.get('room')) for ev, d, kw in e.sent] == [
+            ('kiosk.station.renamed', 'PC 10', 'kiosk_link_1'), ('pc.inventory.updated', 'PC 10', 'vendor_1')]
         fleet = client.get('/api/cafe/1/pc-fleet', headers=owner).json
         assert next(i for i in fleet['items'] if i['console_id'] == 1)['console_name'] == 'PC 08 VIP'
         assert client.get('/api/kiosk/session', headers=PC1).json.get('console_name', 'PC 08 VIP') == 'PC 08 VIP'
@@ -328,6 +333,18 @@ def test_fleet_hides_stale_links_and_uses_the_live_link(api):
         assert e.service._links(1)[1] == 3
         assert e.db.session.execute(text(
             "SELECT count(*) FROM console_link_sessions WHERE status='active'")).scalar() == 5
+
+
+def test_half_deleted_pc_is_a_leftover_not_a_pc(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        assert client.get('/api/cafe/1/pc-fleet', headers=owner).json['leftovers'] == []
+        e.db.session.execute(text('DELETE FROM available_game_console WHERE console_id=2'))
+        e.db.session.commit()
+        got = client.get('/api/cafe/1/pc-fleet', headers=owner).json
+        assert [pc['console_id'] for pc in got['items']] == [1]
+        assert [(pc['console_id'], pc['linked']) for pc in got['leftovers']] == [(2, True)]
 
 
 def test_an_idle_kiosk_polling_the_lock_screen_stays_online(api):

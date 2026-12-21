@@ -453,7 +453,24 @@ def save_report(link, data):
     return {'stored': True, 'settings_version': int(row['version']) if row else 0}
 
 
-def _console_names(vendor_id):
+def leftover_console_ids(vendor_id):
+    """PCs whose delete stopped halfway (before 2026-12-21): they lost their console type, so Gaming
+    Stations hides them, but the row and its kiosk licence stayed. Same rule as getConsoles."""
+    savepoint = db.session.begin_nested()
+    try:
+        rows = db.session.execute(text("""
+            SELECT c.id FROM consoles c WHERE c.vendor_id=:v AND NOT EXISTS (
+                SELECT 1 FROM available_game_console agc JOIN available_games ag ON ag.id = agc.available_game_id
+                WHERE ag.vendor_id=:v AND agc.console_id = c.id)"""), {'v': vendor_id}).all()
+        savepoint.commit()
+        return {row[0] for row in rows}
+    except Exception:
+        savepoint.rollback()
+        return set()
+
+
+def _console_names(vendor_id, leftovers=False):
+    """{console_id: name} of the cafe's PCs, or with leftovers=True only of its half-deleted ones."""
     from app.models.console import Console
     # Same station name the dashboard and the PC's QR show (consoles.model_number), else "PC <number>".
     saved = {}
@@ -462,10 +479,11 @@ def _console_names(vendor_id):
             text('SELECT id, model_number FROM consoles WHERE vendor_id=:v'), {'v': vendor_id}).all()}
     except Exception:
         db.session.rollback()
+    hidden = leftover_console_ids(vendor_id)
     names = {}
     for console in Console.query.filter_by(vendor_id=vendor_id).all():
         kind = (getattr(console, 'console_type', None) or 'pc').lower()
-        if kind != 'pc':
+        if kind != 'pc' or (console.id in hidden) != leftovers:
             continue
         names[console.id] = saved.get(console.id) or f"PC {getattr(console, 'console_number', None) or console.id}"
     return names
