@@ -288,7 +288,7 @@ def test_rename_station_and_windows_name(api):
         got = client.put('/api/cafe/1/pc-fleet/1/name', headers=owner, json={'name': '  PC   08 VIP ', 'windows_name': True})
         assert got.status_code == 200, got.json
         assert got.json['console_name'] == 'PC 08 VIP' and got.json['previous_name'] == 'PC 1'
-        assert got.json['windows']['commands'][0]['params'] == {'name': 'PC-08-VIP'}
+        assert got.json['windows']['commands'][0]['params'] == {'name': 'PC-08-VIP', 'when': 'idle'}
         renamed = [d for ev, d, kw in e.sent if ev == 'kiosk.station.renamed' and kw.get('room') == 'kiosk_link_1']
         assert renamed and renamed[0]['console_name'] == 'PC 08 VIP'
         fleet = client.get('/api/cafe/1/pc-fleet', headers=owner).json
@@ -421,3 +421,22 @@ def test_fleet_shows_game_downloads_and_the_last_result(api):
         pc = client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]
         assert pc['downloads'] == []
         assert pc['last_download']['state'] == 'failed' and 'own' in pc['last_download']['message']
+
+
+def test_idle_actions_always_tell_the_kiosk_to_wait(api):
+    e = api
+    idle = {
+        'update_kiosk_app': {}, 'rename_pc': {'name': 'PC-01'}, 'cleanup_disk': {}, 'windows_update': {'mode': 'install'},
+        'verify_game': {'store': 'steam', 'game_id': '730'}, 'uninstall_game': {'store': 'steam', 'game_id': '730'},
+    }
+    with e.app.test_client() as client:
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL + list(idle)))
+        set_role(e, 'owner')
+        owner = auth(staff_token(e, 'owner'))
+        for action, params in idle.items():
+            made = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+                'action': action, 'console_ids': [1], 'params': params})
+            assert made.status_code == 201, made.json
+            assert made.json['commands'][0]['params']['when'] == 'idle', action
+        sent = client.get('/api/kiosk/commands', headers=PC1).json['items']
+        assert {c['action'] for c in sent} == set(idle) and all(c['params']['when'] == 'idle' for c in sent)
