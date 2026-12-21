@@ -452,6 +452,9 @@ def create(vendor_id, actor, role, data):
     if not isinstance(params, dict):
         raise CafeError('params must be an object')
     params = check(params)
+    if busy_rule == 'idle':
+        # The kiosk only waits for the gamer to finish when the command says so.
+        params.setdefault('when', 'idle')
     force = data.get('force', False)
     if type(force) is not bool:
         raise CafeError('force must be true or false')
