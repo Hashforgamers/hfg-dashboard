@@ -47,6 +47,8 @@ def tv(cafe_env, monkeypatch):
     monkeypatch.setitem(sys.modules, commerce.__name__, commerce)
     monkeypatch.setitem(sys.modules, plans.__name__, plans)
     e.tv = _load(monkeypatch, 'app.services.console_tv', 'app/services/console_tv.py')
+    _load(monkeypatch, 'app.services.arena_tv', 'app/services/arena_tv.py')
+    _load(monkeypatch, 'app.services.arena_tv_alerts', 'app/services/arena_tv_alerts.py')
     controller = _load(monkeypatch, 'app.controllers.console_tv_controller', 'app/controllers/console_tv_controller.py')
     e.link_service = None
     e.app.register_blueprint(controller.bp_console_tv)

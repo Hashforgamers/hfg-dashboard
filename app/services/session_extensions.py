@@ -741,10 +741,12 @@ def _console_tv_stop_due(row,now):
 
 
 def _console_tv_sweep():
-    """PS TV maintenance unlocks that ran out get a LOCK; no-op before sql/20261215_ps_tv.sql."""
+    """PS TV maintenance unlocks that ran out get a LOCK; Arena TV alerts and screen updates. No-op before their migrations."""
     try:
         from app.services.console_tv import sweep
         sweep()
+        from app.services import arena_tv,arena_tv_alerts
+        arena_tv_alerts.sweep();arena_tv.sweep_feeds()
     except Exception:
         db.session.rollback();current_app.logger.exception('Console TV maintenance sweep failed')
 

@@ -10,13 +10,14 @@ still stops at the paid end.
 * ``lock_screen``  what the TV shows while the station is locked.
 * ``warnings``     countdown warnings shown over the game before the paid end.
 * ``session_end``  what the TV does after it locks (put the console in standby,
-                   show the extend QR).
+                   show the extend QR, review link for the thank-you screen).
 * ``idle``         screen / console power saving while nobody is playing.
 * ``volume``       lock-screen volume and an optional cap while playing.
 * ``maintenance``  default and maximum length of a staff maintenance unlock.
 * ``staff_menu``   whether the hidden staff menu on the TV is available (opened
                    with the cafe owner PIN through the existing
                    ``POST /api/kiosk/owner-pin/validate`` with ``action: admin_settings``).
+* ``display``      language of the TV's own texts.
 
 Storage: ``console_tv_settings`` from sql/20261215_ps_tv.sql. Before that
 migration runs the cafe API answers 503 and TVs get the defaults.
@@ -33,6 +34,7 @@ SCHEMA_VERSION = 1
 SETTINGS_EVENT = 'device.settings.updated'
 LOCK_STYLES = ('cafe_brand', 'slideshow', 'clock')
 END_CONSOLE_ACTIONS = ('none', 'standby')
+LANGUAGES = ('en', 'hi')
 MAX_IMAGES = 10
 
 DEFAULTS = {
@@ -51,6 +53,7 @@ DEFAULTS = {
     'session_end': {
         'console_action': 'none',
         'show_extend_qr': True,
+        'review_url': '',
     },
     'idle': {
         'screen_off_minutes': 0,
@@ -66,6 +69,9 @@ DEFAULTS = {
     },
     'staff_menu': {
         'enabled': True,
+    },
+    'display': {
+        'language': 'en',
     },
 }
 
@@ -118,6 +124,13 @@ def _images(value):
     return out
 
 
+def _review_url(value):
+    value = _str(value, 'review_url', 300)
+    if value and not value.startswith('https://'):
+        _bad('review_url')
+    return value
+
+
 def _warn_minutes(value):
     if not isinstance(value, list) or len(value) > 4:
         _bad('minutes_before_end')
@@ -141,6 +154,7 @@ VALIDATORS = {
     'session_end': {
         'console_action': lambda v: _choice(v, 'console_action', END_CONSOLE_ACTIONS),
         'show_extend_qr': lambda v: _bool(v, 'show_extend_qr'),
+        'review_url': _review_url,
     },
     'idle': {
         'screen_off_minutes': lambda v: _int(v, 'screen_off_minutes', 0, 240),
@@ -156,6 +170,9 @@ VALIDATORS = {
     },
     'staff_menu': {
         'enabled': lambda v: _bool(v, 'staff_menu_enabled'),
+    },
+    'display': {
+        'language': lambda v: _choice(v, 'language', LANGUAGES),
     },
 }
 

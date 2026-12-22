@@ -965,6 +965,10 @@ def device_state(link):
         from app.services import console_tv_settings
         state['settingsVersion'] = console_tv_settings.version(link['vendor_id'])
         state['app'] = app_info(link)
+        from app.services import arena_tv
+        feeds = arena_tv.feed_versions(link)
+        if feeds is not None:
+            state['feedVersions'] = feeds
     db.session.commit()
     return state
 
@@ -988,6 +992,8 @@ def heartbeat(link, body):
             raise KioskError('invalid_uptimeSeconds', 400)
         beat['uptimeSeconds'] = body['uptimeSeconds']
     beat.update(_v2_heartbeat(body))
+    from app.services import arena_tv_alerts
+    beat.update(arena_tv_alerts.heartbeat_fields(body))
     capabilities = normalize_capabilities(body.get('controlCapabilities'))
     was_online = is_online(link)
     beat['receivedAt'] = iso(utcnow())
@@ -1004,7 +1010,9 @@ def heartbeat(link, body):
         seen(lock_row(runtime.id, link_id=link['id']))
     if not was_online:
         event(link, 'in', 'device.online', beat)
+    alerts = arena_tv_alerts.guarded(arena_tv_alerts.on_heartbeat, link, beat)
     db.session.commit()
+    arena_tv_alerts.publish(alerts)
     from app.services.session_extensions import dispatch
     dispatch()
     if not was_online:

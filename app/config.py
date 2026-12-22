@@ -19,6 +19,8 @@ class Config:
     CONSOLE_TV_APK_URL = os.getenv("CONSOLE_TV_APK_URL", "")
     CONSOLE_TV_APK_SHA256 = os.getenv("CONSOLE_TV_APK_SHA256", "")
     CONSOLE_TV_PACKAGE = os.getenv("CONSOLE_TV_PACKAGE", "com.hashforgamers.pstv")
+    # Public website behind the TV's "book again" and tournament links.
+    HASH_WEBSITE_URL = os.getenv("HASH_WEBSITE_URL", "https://www.hashforgamers.com")
     MAIL_SERVER = os.getenv('MAIL_SERVER', '')
     MAIL_PORT = int(os.getenv('MAIL_PORT', '587'))
     MAIL_USE_TLS = os.getenv('MAIL_USE_TLS', 'true').lower() == 'true'
