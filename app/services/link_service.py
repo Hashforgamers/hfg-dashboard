@@ -1,22 +1,15 @@
 from datetime import datetime, timedelta
 import secrets
-from sqlalchemy import func
 from app.extension.extensions import db
 from app.models.console_link_session import ConsoleLinkSession
 from app.models.console import Console
-from .subscription_service import get_vendor_pc_limit
+from .subscription_service import get_active_subscription, get_vendor_pc_limit
 
 def count_active_links(vendor_id):
-    """PC kiosk licences in use. Paired Console Lock TVs do not take PC seats."""
-    try:
-        from app.services.console_tv import ready, count_pc_links
-        if ready():
-            return count_pc_links(vendor_id)
-    except ImportError:
-        pass
-    return db.session.query(func.count(ConsoleLinkSession.id)).filter_by(
-        vendor_id=vendor_id, status='active'
-    ).scalar()
+    """Seats in use. Paired console TVs count only on plans with one shared station limit."""
+    from app.services.subscription_commerce import seats_used, terms
+    sub = get_active_subscription(vendor_id)
+    return seats_used(vendor_id, bool(sub and terms(sub).get('shared_stations')))
 
 def pc_is_linked(console_id):
     return db.session.query(ConsoleLinkSession.id).filter_by(

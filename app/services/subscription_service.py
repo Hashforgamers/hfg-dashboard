@@ -105,11 +105,12 @@ def is_subscription_active(vendor_id):
 
 
 def purchased_terms(package, amount, start, end, cycle='monthly'):
-    from app.services.subscription_commerce import FEATURES, paise
+    from app.services.subscription_commerce import paise, plan_entitlements, station_terms
     features=package.features or {}
     return dict(package_code=package.code,package_name=package.name,pc_limit=package.pc_limit,extra_pcs=0,
-                billing_cycle=cycle,recurring_paise=paise(amount),entitlements=features.get('entitlements',list(FEATURES)),
-                extra_pc_monthly=features.get('extra_pc_monthly',0),cycle_start=_as_utc(start).isoformat(),cycle_end=_as_utc(end).isoformat())
+                billing_cycle=cycle,recurring_paise=paise(amount),entitlements=plan_entitlements(features),
+                extra_pc_monthly=features.get('extra_pc_monthly',0),cycle_start=_as_utc(start).isoformat(),cycle_end=_as_utc(end).isoformat(),
+                **station_terms(features))
 
 
 def provision_default_subscription(vendor_id):

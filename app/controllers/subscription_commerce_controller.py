@@ -161,7 +161,7 @@ def invoice(vendor_id,checkout_id):
     if row.state=='paid_unapplied': title='Payment receipt — activation needs support'
     snapshot=row.snapshot;terms=snapshot['terms']
     fields={'Reference':data['invoice_number'] or row.id,'Cafe':snapshot['customer']['cafe_name'],
-            'Plan':terms['package_name'],'PC / kiosk limit':terms['pc_limit'],'Billing cycle':terms['billing_cycle'],
+            'Plan':terms['package_name'],('Stations (PCs and console TVs)' if terms.get('shared_stations') else 'PC / kiosk limit'):terms['pc_limit'],'Billing cycle':terms['billing_cycle'],
             'Period start':snapshot['period_start'],'Period end':snapshot['period_end'],
             'Payment reference':row.payment_id or ('No payment required' if paid else 'Not paid'),
             'Details':snapshot.get('activation_error') or snapshot['description'],'Total (INR)':f"{snapshot['amount_paise']/100:.2f}"}

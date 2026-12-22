@@ -15,7 +15,14 @@ from app.services.pricing_math import money
 
 FEATURES = {'kiosk':'PC kiosk', 'pricing':'Console pricing', 'cafe_wallet':'Cafe wallet',
             'passes':'Passes', 'food':'Food and extras', 'analytics':'Analytics',
-            'tournaments':'Tournaments', 'staff':'Staff management'}
+            'tournaments':'Tournaments', 'staff':'Staff management',
+            'insights':'Owner analytics and growth coach', 'marketing':'Instagram and Meta ads'}
+# Added with the 2027 plans. Plans and subscriptions from before then never listed
+# them because every cafe had them, so an unversioned plan still includes both.
+ADDED_FEATURES = ('insights','marketing')
+PLAN_VERSION = 2
+# A cafe on a retired plan can still renew it for this long after it ends.
+LEGACY_RENEWAL_DAYS = 30
 CYCLES = {'monthly':1, 'quarterly':3, 'yearly':12}
 
 
@@ -32,14 +39,62 @@ def billing_datetime(value):
     return _as_utc(isoparse(value))
 
 
+def plan_version(value):
+    return int((value or {}).get('plan_version') or 1)
+
+
+def plan_entitlements(value):
+    """Dashboard features of a catalog plan (package.features) or of purchased terms."""
+    listed = (value or {}).get('entitlements')
+    listed = list(FEATURES) if listed is None else list(listed)
+    if plan_version(value) < PLAN_VERSION:
+        listed += [key for key in ADDED_FEATURES if key not in listed]
+    return listed
+
+
+def station_terms(features):
+    """Extra purchased terms of the 2027 plans: one station limit shared by PCs and console TVs."""
+    if plan_version(features) < PLAN_VERSION: return {}
+    return dict(plan_version=plan_version(features), shared_stations=bool(features.get('shared_stations')))
+
+
+def station_word(value):
+    return 'stations' if (value or {}).get('shared_stations') else 'PCs'
+
+
+def seats_used(vendor_id, shared=False):
+    """Linked PC kiosks, plus paired console TVs when the plan shares one station limit."""
+    try:
+        from app.services.console_tv import ready as console_tv_ready, count_pc_links, count_tv_links
+        if console_tv_ready():
+            return count_pc_links(vendor_id) + (count_tv_links(vendor_id) if shared else 0)
+    except ImportError: pass
+    return ConsoleLinkSession.query.filter_by(vendor_id=vendor_id,status='active').count()
+
+
+def is_legacy(package):
+    return bool((package.features or {}).get('legacy'))
+
+
+def renewable_legacy(vendor_id, current=None):
+    """The retired plan this cafe may keep renewing at its old price, if any."""
+    sub = current or (Subscription.query.filter_by(vendor_id=vendor_id)
+                      .order_by(Subscription.current_period_end.desc()).first())
+    if not sub or not sub.package or not sub.package.active or not is_legacy(sub.package): return None
+    if not current and _as_utc(sub.current_period_end) < utcnow()-timedelta(days=LEGACY_RENEWAL_DAYS): return None
+    return sub.package
+
+
 def terms(sub):
     if sub.commercial_terms:
-        return dict(sub.commercial_terms)
+        saved = dict(sub.commercial_terms)
+        saved['entitlements'] = plan_entitlements(saved)
+        return saved
     features = sub.package.features or {}
     return dict(package_code=sub.package.code, package_name=sub.package.name,
                 pc_limit=sub.package.pc_limit, extra_pcs=0, billing_cycle='monthly',
-                recurring_paise=paise(sub.unit_amount or 0), entitlements=features.get('entitlements', list(FEATURES)),
-                extra_pc_monthly=features.get('extra_pc_monthly',0))
+                recurring_paise=paise(sub.unit_amount or 0), entitlements=plan_entitlements(features),
+                extra_pc_monthly=features.get('extra_pc_monthly',0), **station_terms(features))
 
 
 def paid_through(sub):
@@ -69,12 +124,15 @@ def preview(vendor_id, data):
     package = Package.query.filter_by(code=data.get('package_code'),active=True).first()
     if not package: raise ValueError('Plan is unavailable')
     now = utcnow(); current = get_active_subscription(vendor_id)
+    if is_legacy(package):
+        allowed = renewable_legacy(vendor_id, current)
+        if not allowed or allowed.id != package.id: raise ValueError('This plan is no longer sold. Choose one of the current plans.')
     f=package.features or {}; extra_price=money(f.get('extra_pc_monthly',0))
     if extra and extra_price <= 0: raise ValueError('This plan does not offer additional PCs; choose a larger plan')
     recurring = paise(get_package_price_for_cycle(package,cycle)) + paise(extra_price)*extra*CYCLES[cycle]
     target = dict(package_code=package.code,package_name=package.name,pc_limit=package.pc_limit+extra,
                   extra_pcs=extra,billing_cycle=cycle,recurring_paise=recurring,
-                  extra_pc_monthly=float(extra_price),entitlements=f.get('entitlements',list(FEATURES)))
+                  extra_pc_monthly=float(extra_price),entitlements=plan_entitlements(f),**station_terms(f))
     if data.get('action') == 'add_pcs':
         if not current: raise ValueError('An active subscription is required to add PCs')
         old = terms(current)
@@ -90,29 +148,34 @@ def preview(vendor_id, data):
                       recurring_paise=recurring, extra_pc_monthly=float(extra_price))
     if target['pc_limit']>10000: raise ValueError('Total PC capacity cannot exceed 10000')
     if extra and 'kiosk' not in target['entitlements']: raise ValueError('Additional PCs require the kiosk feature')
-    active_links=None
-    try:
-        # Paired Console Lock TVs do not take PC kiosk seats.
-        from app.services.console_tv import ready as console_tv_ready, count_pc_links
-        if console_tv_ready(): active_links=count_pc_links(vendor_id)
-    except ImportError: pass
-    if active_links is None: active_links=ConsoleLinkSession.query.filter_by(vendor_id=vendor_id,status='active').count()
-    if target['pc_limit'] < active_links: raise ValueError('Unlink PCs above the new plan limit before changing plans')
+    # Console TVs take a seat only on plans that share one station limit.
+    active_links=seats_used(vendor_id,target.get('shared_stations'))
+    if target['pc_limit'] < active_links:
+        if target.get('shared_stations'):
+            raise ValueError(f"You have {active_links} PCs and console TVs linked, but this plan covers {target['pc_limit']}. Add extra stations or choose a larger plan.")
+        raise ValueError('Unlink PCs above the new plan limit before changing plans')
     if active_links and 'kiosk' not in target['entitlements']: raise ValueError('Unlink kiosks before selecting a plan without kiosk access')
-    action='new'; charge=recurring; start=now; end=now+relativedelta(months=CYCLES[cycle])
+    action='new'; charge=recurring; dropped=[]; start=now; end=now+relativedelta(months=CYCLES[cycle])
     if current:
         old=terms(current)
-        same = (old['package_code']==package.code and old.get('extra_pcs',0)==extra
-                and old['pc_limit']==target['pc_limit'] and set(old['entitlements'])==set(target['entitlements'])
-                and old['recurring_paise']==recurring)
-        if same:
+        same_plan = (old['package_code']==package.code and old.get('extra_pcs',0)==extra
+                     and old['pc_limit']==target['pc_limit'] and set(old['entitlements'])==set(target['entitlements']))
+        # Same plan, longer billing: the longer period starts when the paid one ends.
+        longer = same_plan and CYCLES[cycle] > CYCLES.get(old['billing_cycle'],1)
+        if longer:
+            action='renew'; start=paid_through(current); end=start+relativedelta(months=CYCLES[cycle])
+        elif same_plan and old['recurring_paise']==recurring:
             if cycle != old['billing_cycle']: raise ValueError('Keep the current billing cycle until this subscription expires')
             if live_mandate(vendor_id): raise ValueError('Autopay already renews this plan automatically')
             action='renew'; start=paid_through(current); end=start+relativedelta(months=CYCLES[cycle])
         else:
             action='upgrade'
             if cycle != old['billing_cycle']: raise ValueError('Keep the current billing cycle for a prorated upgrade')
-            if target['pc_limit'] < old['pc_limit'] or not set(old['entitlements']).issubset(target['entitlements']):
+            dropped = [key for key in old['entitlements'] if key not in target['entitlements']]
+            # Older plans included every feature. Moving to a 2027 plan may give some up, and the
+            # preview lists them; PC capacity can still never shrink mid-period.
+            moving = plan_version(old) < PLAN_VERSION <= plan_version(target)
+            if target['pc_limit'] < old['pc_limit'] or (dropped and not moving):
                 raise ValueError('Mid-period changes must retain existing PCs and features; contact Hash for a downgrade')
             difference=recurring-old['recurring_paise']
             if difference <= 0: raise ValueError('Select a higher-priced plan or add PCs for an upgrade')
@@ -129,7 +192,8 @@ def preview(vendor_id, data):
             target['cycle_end']=cycle_end.isoformat()
     target.setdefault('cycle_start',start.isoformat())
     target.setdefault('cycle_end',end.isoformat())
-    snapshot=dict(terms=target,action=action,amount_paise=charge,currency='INR',
+    snapshot=dict(terms=target,action=action,cycle_changed=bool(current and action=='renew' and cycle!=terms(current)['billing_cycle']),
+                  dropped_features=dropped,amount_paise=charge,currency='INR',
                   period_start=start.isoformat(),period_end=end.isoformat(),base_subscription_id=current.id if current else None,
                   base_period_end=current.current_period_end.isoformat() if current else None,
                   base_paid_through=paid_through(current).isoformat() if current else None,
@@ -193,6 +257,9 @@ def activate(row, payment=None, order_bound=True):
         # Extend the current entitlement; the invoice separately records the purchased future period.
         sub=current;sub.current_period_end=billing_datetime(row.snapshot['period_end'])
         saved=terms(sub);saved.setdefault('cycle_start',_as_utc(sub.current_period_start).isoformat());saved.setdefault('cycle_end',row.snapshot['base_period_end']);saved['recurring_paise']=target['recurring_paise'];saved['billing_cycle']=target['billing_cycle'];saved['paid_through']=row.snapshot['period_end']
+        if row.snapshot.get('cycle_changed'):
+            # Later upgrades are prorated over the new, longer cycle.
+            saved['cycle_start']=row.snapshot['period_start'];saved['cycle_end']=row.snapshot['period_end']
         # Keep cycle_start for upgrades until the prepaid period begins.
         sub.commercial_terms=saved
     else:
