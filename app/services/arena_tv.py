@@ -134,7 +134,7 @@ def rates(link, now=None):
     """Prices for this TV's console type, from the same tables the desk bills with."""
     now = now or tv.utcnow()
     from app.services import console_tv_settings
-    shown = console_tv_settings.read(link['vendor_id'])['settings']['lock_screen']['show_rates']
+    shown = console_tv_settings.read_for(link)['settings']['lock_screen']['show_rates']
     result = {'currency': 'INR', 'showRates': shown, 'rates': [], 'offers': []}
     game = _game(link['console_id'], link['vendor_id']) if shown else None
     if not game:

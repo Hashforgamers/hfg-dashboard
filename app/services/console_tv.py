@@ -37,34 +37,46 @@ CONSOLE_TV = 'CONSOLE_TV'
 TV_PLATFORMS = ('ANDROID_TV', 'GOOGLE_TV', 'TIZEN', 'WEBOS')
 CAPABILITIES = ('switchToApp', 'switchToHdmi', 'lockEnforcement',
                 # PS TV v2 (sql/20261215_ps_tv.sql): what the TV app says it can also do.
-                'showMessage', 'volumeControl', 'consolePower', 'screenPower', 'appRestart', 'tvReboot', 'appUpdate')
+                'showMessage', 'volumeControl', 'consolePower', 'screenPower', 'appRestart', 'tvReboot', 'appUpdate',
+                # sql/20261224_ps_tv_fleet.sql
+                'sendReport')
 LIFECYCLE = ('IDLE', 'ACTIVE', 'EXPIRING', 'EXPIRED', 'ENDED')
 DISPLAY_STATUSES = ('NOT_REQUESTED', 'PENDING', 'SUCCEEDED', 'FAILED', 'UNSUPPORTED', 'UNVERIFIED')
 RESULT_STATUSES = ('SUCCEEDED', 'FAILED', 'UNSUPPORTED', 'UNVERIFIED')
 DISPLAY_COMMANDS = ('LOCK', 'UNLOCK', 'HDMI_TEST')
 V2_COMMANDS = ('SHOW_MESSAGE', 'SET_VOLUME', 'CONSOLE_STANDBY', 'CONSOLE_WAKE', 'SCREEN_OFF', 'SCREEN_ON',
                'RESTART_APP', 'REBOOT_TV', 'UPDATE_APP')
-COMMAND_TYPES = DISPLAY_COMMANDS + V2_COMMANDS
+FLEET_COMMANDS = ('SEND_REPORT',)  # sql/20261224_ps_tv_fleet.sql
+COMMAND_TYPES = DISPLAY_COMMANDS + V2_COMMANDS + FLEET_COMMANDS
 COMMAND_EVENTS = {'LOCK': 'device.lock.requested', 'UNLOCK': 'device.unlock.requested',
                   'HDMI_TEST': 'device.hdmi_test.requested',
                   'SHOW_MESSAGE': 'device.message.requested', 'SET_VOLUME': 'device.volume.requested',
                   'CONSOLE_STANDBY': 'device.console_standby.requested', 'CONSOLE_WAKE': 'device.console_wake.requested',
                   'SCREEN_OFF': 'device.screen_off.requested', 'SCREEN_ON': 'device.screen_on.requested',
                   'RESTART_APP': 'device.app_restart.requested', 'REBOOT_TV': 'device.reboot.requested',
-                  'UPDATE_APP': 'device.app_update.requested'}
+                  'UPDATE_APP': 'device.app_update.requested', 'SEND_REPORT': 'device.report.requested'}
 # Which capability a command result is evidence for (and, for v2 commands,
 # which capability the TV must claim before the dashboard may send it).
 COMMAND_CAPABILITY = {'LOCK': 'lockEnforcement', 'UNLOCK': 'switchToHdmi', 'HDMI_TEST': 'switchToHdmi',
                       'SHOW_MESSAGE': 'showMessage', 'SET_VOLUME': 'volumeControl',
                       'CONSOLE_STANDBY': 'consolePower', 'CONSOLE_WAKE': 'consolePower',
                       'SCREEN_OFF': 'screenPower', 'SCREEN_ON': 'screenPower',
-                      'RESTART_APP': 'appRestart', 'REBOOT_TV': 'tvReboot', 'UPDATE_APP': 'appUpdate'}
+                      'RESTART_APP': 'appRestart', 'REBOOT_TV': 'tvReboot', 'UPDATE_APP': 'appUpdate', 'SEND_REPORT': 'sendReport'}
 # Minimum staff role per admin action (owner > manager > staff), like PC Kiosk.
 ROLE_RANK = {'staff': 1, 'manager': 2, 'owner': 3}
 COMMAND_ROLE = {'REBOOT_TV': 'manager', 'UPDATE_APP': 'manager'}
 MAINTENANCE_ROLE = 'manager'
 # Result window per command (seconds); others use CONSOLE_TV_COMMAND_TTL_SECONDS.
-COMMAND_TTL = {'REBOOT_TV': 300, 'UPDATE_APP': 900, 'RESTART_APP': 120}
+COMMAND_TTL = {'REBOOT_TV': 300, 'UPDATE_APP': 900, 'RESTART_APP': 120, 'SEND_REPORT': 120}
+# Sent to an offline TV, these wait for it. Lock, unlock, power and messages never do:
+# done late they would be wrong or unsafe.
+QUEUEABLE = ('UPDATE_APP', 'RESTART_APP', 'REBOOT_TV', 'SEND_REPORT', 'SET_VOLUME')
+# Of those, the ones that would interrupt play also wait until no paid session runs.
+WAIT_FOR_IDLE = ('UPDATE_APP', 'RESTART_APP', 'REBOOT_TV')
+QUEUE_SECONDS = 24 * 3600
+# A slow download keeps its command alive with progress reports, up to this long.
+MAX_RUNNING_SECONDS = 2 * 3600
+GOODBYE_REASONS = ('POWER_OFF', 'SLEEP', 'RESTART', 'APP_UPDATE', 'APP_CLOSED')
 CONSOLE_POWER = ('ON', 'STANDBY', 'OFF', 'UNKNOWN')
 REPORTED = {'SUCCEEDED': 'DEVICE_REPORTED_SUCCESS', 'FAILED': 'DEVICE_REPORTED_FAILURE',
             'UNSUPPORTED': 'UNSUPPORTED', 'UNVERIFIED': 'UNVERIFIED'}
@@ -124,6 +136,21 @@ def v2_ready():
         return bool(db.session.execute(text("SELECT to_regclass('console_tv_settings')")).scalar())
     except Exception:
         return False
+
+
+def fleet_ready():
+    """True once sql/20261224_ps_tv_fleet.sql ran (queue, progress, cancel, station settings, reports)."""
+    if not v2_ready():
+        return False
+    try:
+        return bool(db.session.execute(text("SELECT to_regclass('console_tv_reports')")).scalar())
+    except Exception:
+        return False
+
+
+def require_fleet():
+    if not fleet_ready():
+        raise KioskError('ps_tv_fleet_migration_required', 503)
 
 
 def require_v2():
@@ -315,14 +342,34 @@ def link_for_identity(identity):
     return link
 
 
+def paired_station_name(console_id):
+    """Station name when a TV is paired to this console, else None (PCs keep their own naming)."""
+    if not ready():
+        return None
+    link = _link("s.console_id=:cid AND s.status='active' AND s.device_type='CONSOLE_TV'", {'cid': int(console_id)})
+    return station_view(link)['stationName'] if link else None
+
+
+def tv_link_names(vendor_id):
+    """{link id: station name} of every TV link of the cafe, closed ones included."""
+    if not ready():
+        return {}
+    rows = db.session.execute(text("""SELECT s.id, s.console_id, c.console_number, c.model_number, c.console_type, c.configured_input_id
+        FROM console_link_sessions s JOIN consoles c ON c.id=s.console_id WHERE s.vendor_id=:v AND s.device_type='CONSOLE_TV'"""),
+        {'v': vendor_id}).mappings().all()
+    return {row['id']: station_view(row)['stationName'] for row in rows}
+
+
 def is_online(link, now=None):
+    if goodbye(link):
+        return False
     seen_at = aware(link.get('last_heartbeat_at'))
     return bool(seen_at and seen_at > (now or utcnow()) - timedelta(seconds=offline_after()))
 
 
 def device_view(link, now=None):
     metadata = link.get('device_metadata') or {}
-    return {'deviceId': link['id'], 'deviceType': link['device_type'], 'status': link['status'],
+    return {'deviceId': link['id'], 'goodbye': goodbye(link), 'deviceType': link['device_type'], 'status': link['status'],
             'tvPlatform': metadata.get('tvPlatform'), 'tvManufacturer': metadata.get('tvManufacturer'),
             'tvModel': metadata.get('tvModel'), 'appVersion': metadata.get('appVersion'),
             'reportedConsoleType': metadata.get('consoleType'),
@@ -633,7 +680,9 @@ def command_payload(cmd, link=None, runtime=None):
 def issue_command(link, command_type, runtime=None, reason=None, actor=None, dedupe_key=None, params=None):
     """Record a display command. Newer LOCK/UNLOCK supersedes older pending
     ones, so a delayed result can never apply an outdated decision."""
-    if command_type not in COMMAND_TYPES or (command_type in V2_COMMANDS and not v2_ready()):
+    fleet = fleet_ready()
+    if (command_type not in COMMAND_TYPES or (command_type in V2_COMMANDS and not v2_ready())
+            or (command_type in FLEET_COMMANDS and not fleet)):
         raise KioskError('invalid_command_type', 400)
     if command_type in ('LOCK', 'UNLOCK'):
         db.session.execute(text("""UPDATE device_commands SET command_status='SUPERSEDED', completed_at=CURRENT_TIMESTAMP
@@ -641,20 +690,26 @@ def issue_command(link, command_type, runtime=None, reason=None, actor=None, ded
               AND dedupe_key IS DISTINCT FROM :key"""), {'lid': link['id'], 'key': dedupe_key})
     command_id = str(uuid.uuid4())
     with_params = params is not None and v2_ready()
+    queued = fleet and command_type in QUEUEABLE and not is_online(link)
+    if queued:
+        # Only the newest one waits: a TV that was off all day must not restart three times.
+        db.session.execute(text("""UPDATE device_commands SET command_status='SUPERSEDED', completed_at=CURRENT_TIMESTAMP
+            WHERE link_id=:lid AND command_type=:type AND command_status='PENDING' AND queued AND delivered_at IS NULL"""),
+            {'lid': link['id'], 'type': command_type})
     inserted = db.session.execute(text(f'''INSERT INTO device_commands
         (id, vendor_id, console_id, link_id, runtime_id, session_version, command_type, reason, issued_by, dedupe_key, expires_at
-         {', params' if with_params else ''})
+         {', params' if with_params else ''}{', queued' if queued else ''})
         VALUES (:id, :vid, :cid, :lid, :rid, :ver, :type, :reason, :by, :key, CURRENT_TIMESTAMP + make_interval(secs => :ttl)
-         {', CAST(:params AS jsonb)' if with_params else ''})
+         {', CAST(:params AS jsonb)' if with_params else ''}{', true' if queued else ''})
         ON CONFLICT (dedupe_key) DO NOTHING RETURNING id'''),
         {'id': command_id, 'vid': link['vendor_id'], 'cid': link['console_id'], 'lid': link['id'],
          'rid': getattr(runtime, 'id', None), 'ver': getattr(runtime, 'revision', None), 'type': command_type,
          'reason': (reason or '')[:48] or None, 'by': (actor or {}).get('id'), 'key': dedupe_key,
-         'ttl': COMMAND_TTL.get(command_type, command_ttl()), 'params': json.dumps(params) if with_params else None}).scalar()
+         'ttl': QUEUE_SECONDS if queued else COMMAND_TTL.get(command_type, command_ttl()), 'params': json.dumps(params) if with_params else None}).scalar()
     if not inserted:
         return None  # already issued for this session transition
     cmd = _command(command_id)
-    event(link, 'out', COMMAND_EVENTS[command_type], {'commandId': command_id, 'reason': reason},
+    event(link, 'out', COMMAND_EVENTS[command_type], {'commandId': command_id, 'reason': reason, **({'queued': True} if queued else {})},
           runtime=runtime, actor=actor)
     return command_payload(cmd, link, runtime)
 
@@ -665,7 +720,88 @@ def pending_commands(link):
         {'lid': link['id']})
     rows = db.session.execute(text("""SELECT * FROM device_commands WHERE link_id=:lid AND command_status='PENDING'
         ORDER BY issued_at"""), {'lid': link['id']}).mappings().all()
-    return [command_payload(dict(r), link) for r in rows]
+    if not fleet_ready():
+        return [command_payload(dict(r), link) for r in rows]
+    waiting = [r for r in rows if r['queued'] and r['delivered_at'] is None]
+    held = set()
+    if waiting:
+        playing = lifecycle(active_runtime(link['id'])) in ('ACTIVE', 'EXPIRING')
+        held = {r['id'] for r in waiting if playing and r['command_type'] in WAIT_FOR_IDLE}
+        for r in waiting:
+            if r['id'] not in held:
+                # From here it has the normal time to answer, so a TV that restarts
+                # before it can report never repeats the restart for a whole day.
+                db.session.execute(text("""UPDATE device_commands SET delivered_at=CURRENT_TIMESTAMP,
+                    expires_at=CURRENT_TIMESTAMP + make_interval(secs => :ttl) WHERE id=:id"""),
+                    {'id': r['id'], 'ttl': COMMAND_TTL.get(r['command_type'], command_ttl())})
+    return [command_payload(_command(r['id']), link) for r in rows if r['id'] not in held]
+
+
+def open_actions(vendor_id):
+    """{link id: actions still waiting or running} for the dashboard's TV cards."""
+    if not fleet_ready():
+        return {}
+    rows = db.session.execute(text("""SELECT * FROM device_commands WHERE vendor_id=:v AND command_status='PENDING'
+        AND expires_at > CURRENT_TIMESTAMP AND command_type NOT IN ('LOCK','UNLOCK') ORDER BY issued_at"""),
+        {'v': vendor_id}).mappings().all()
+    result = {}
+    for r in rows:
+        waiting = r['queued'] and r['delivered_at'] is None
+        result.setdefault(r['link_id'], []).append({
+            'commandId': str(r['id']), 'commandType': r['command_type'], 'issuedAt': iso(r['issued_at']),
+            'expiresAt': iso(r['expires_at']), 'waiting': waiting, 'received': r['received_at'] is not None,
+            'progress': r['progress'], 'detail': r['progress_detail'],
+            'waitsForIdle': waiting and r['command_type'] in WAIT_FOR_IDLE})
+    return result
+
+
+def cancel_command(vendor_id, link_id, command_id, actor, role='owner'):
+    """Stop an action that has not finished. The TV is told; one that already did it can't undo it."""
+    require_fleet()
+    link = vendor_tv_link(vendor_id, link_id)
+    try:
+        command_id = str(uuid.UUID(str(command_id)))
+    except ValueError:
+        raise KioskError('invalid_command_id', 400)
+    cmd = db.session.execute(text('SELECT * FROM device_commands WHERE id=:id AND link_id=:lid FOR UPDATE'),
+                             {'id': command_id, 'lid': link['id']}).mappings().first()
+    if not cmd:
+        raise KioskError('command_not_found', 404)
+    minimum = COMMAND_ROLE.get(cmd['command_type'])
+    if minimum and not role_allows(role, minimum):
+        raise KioskError('role_not_allowed', 403)
+    if cmd['command_type'] in ('LOCK', 'UNLOCK'):
+        raise KioskError('command_not_cancellable', 409)
+    if cmd['command_status'] == 'CANCELLED':
+        return {'commandId': command_id, 'commandStatus': 'CANCELLED', 'duplicate': True}
+    if cmd['command_status'] != 'PENDING' or aware(cmd['expires_at']) <= utcnow():
+        raise KioskError('command_already_finished', 409)
+    db.session.execute(text("""UPDATE device_commands SET command_status='CANCELLED', completed_at=CURRENT_TIMESTAMP
+        WHERE id=:id"""), {'id': command_id})
+    event(link, 'admin', 'device.command.cancelled', {'commandId': command_id, 'commandType': cmd['command_type']}, actor=actor)
+    cafe_audit(link['vendor_id'], actor, 'console_tv.command_cancelled',
+               {'deviceId': link['id'], 'commandId': command_id, 'commandType': cmd['command_type']})
+    db.session.commit()
+    send_to_device(link, 'device.command.cancelled',
+                   envelope('device.command.cancelled', link, commandId=command_id, commandType=cmd['command_type']))
+    notify_vendor(link, 'command')
+    return {'commandId': command_id, 'commandStatus': 'CANCELLED'}
+
+
+def _record_progress(link, cmd, body):
+    progress = body.get('progress')
+    if progress is not None and (type(progress) is not int or not 0 <= progress <= 100):
+        raise KioskError('invalid_progress', 400)
+    detail = _text(body.get('detail'), 'detail', 200)
+    if cmd['received_at'] is None or cmd['progress'] is None:
+        event(link, 'in', 'device.control.running', {'commandId': str(cmd['id']), 'commandType': cmd['command_type']})
+    db.session.execute(text("""UPDATE device_commands SET received_at=COALESCE(received_at, CURRENT_TIMESTAMP),
+        progress=COALESCE(:p, progress, 0), progress_detail=:d,
+        expires_at=GREATEST(expires_at, LEAST(CURRENT_TIMESTAMP + make_interval(secs => :ttl),
+            COALESCE(delivered_at, issued_at) + make_interval(secs => :max))) WHERE id=:id"""),
+        {'p': progress, 'd': detail, 'id': cmd['id'], 'ttl': COMMAND_TTL.get(cmd['command_type'], command_ttl()),
+         'max': MAX_RUNNING_SECONDS})
+    return {'commandId': str(cmd['id']), 'commandStatus': 'PENDING', 'running': True}, []
 
 
 def _verify_capability(link, command_type, status, staff=None, actor=None):
@@ -695,7 +831,7 @@ def record_result(link, body):
     except ValueError:
         raise KioskError('invalid_command_id', 400)
     status = body.get('status')
-    if status not in RESULT_STATUSES + ('RECEIVED',):
+    if status not in RESULT_STATUSES + ('RECEIVED',) and not (status == 'RUNNING' and fleet_ready()):
         raise KioskError('invalid_result_status', 400)
     cmd = db.session.execute(text('SELECT * FROM device_commands WHERE id=:id FOR UPDATE'), {'id': command_id}).mappings().first()
     if not cmd or cmd['link_id'] != link['id']:
@@ -703,6 +839,12 @@ def record_result(link, body):
     cmd = dict(cmd)
     if body.get('sessionVersion') is not None and cmd['session_version'] is not None and body['sessionVersion'] != cmd['session_version']:
         raise KioskError('session_version_mismatch', 409)
+    if cmd['command_status'] == 'CANCELLED':
+        # Any report, progress included, tells a TV that missed the socket to stop.
+        if status not in ('RECEIVED', 'RUNNING'):
+            event(link, 'in', 'device.control.stale_result', {'commandId': command_id, 'status': status, 'cancelled': True})
+            db.session.commit()
+        raise KioskError('command_cancelled', 409)
     if status == 'RECEIVED':
         db.session.execute(text('UPDATE device_commands SET received_at=COALESCE(received_at, CURRENT_TIMESTAMP) WHERE id=:id'), {'id': command_id})
         event(link, 'in', 'device.control.received', {'commandId': command_id})
@@ -721,6 +863,8 @@ def record_result(link, body):
         event(link, 'in', 'device.control.expired_result', {'commandId': command_id, 'status': status})
         db.session.commit()
         raise KioskError('command_expired', 409)
+    if status == 'RUNNING':
+        return _record_progress(link, cmd, body)
     detail = _text(body.get('detail'), 'detail', 200)
     observed = {}
     if body.get('observedInput') is not None:
@@ -963,7 +1107,9 @@ def device_state(link):
              'eventVersion': EVENT_VERSION}
     if v2_ready():
         from app.services import console_tv_settings
-        state['settingsVersion'] = console_tv_settings.version(link['vendor_id'])
+        state['settingsVersion'] = console_tv_settings.version(link['vendor_id'], link['console_id'])
+        fleet = fleet_ready()
+        state['features'] = {'commandProgress': fleet, 'commandCancel': fleet, 'reports': fleet, 'controllers': fleet}
         state['app'] = app_info(link)
         from app.services import arena_tv
         feeds = arena_tv.feed_versions(link)
@@ -997,6 +1143,7 @@ def heartbeat(link, body):
     capabilities = normalize_capabilities(body.get('controlCapabilities'))
     was_online = is_online(link)
     beat['receivedAt'] = iso(utcnow())
+    changes = arena_tv_alerts.track(link, beat)
     db.session.execute(text('''UPDATE console_link_sessions SET last_heartbeat_at=CURRENT_TIMESTAMP, last_heartbeat=CAST(:beat AS jsonb),
         reported_capabilities=CASE WHEN CAST(:caps AS jsonb) IS NULL THEN reported_capabilities
                                    ELSE COALESCE(reported_capabilities, '{}'::jsonb) || CAST(:caps AS jsonb) END
@@ -1013,6 +1160,7 @@ def heartbeat(link, body):
     alerts = arena_tv_alerts.guarded(arena_tv_alerts.on_heartbeat, link, beat)
     db.session.commit()
     arena_tv_alerts.publish(alerts)
+    arena_tv_alerts.publish_controllers(link, changes)
     from app.services.session_extensions import dispatch
     dispatch()
     if not was_online:
@@ -1020,6 +1168,68 @@ def heartbeat(link, body):
     fresh = link_by_id(link['id'])
     auto_update(fresh)
     return dict(device_state(fresh), ok=True)
+
+
+def goodbye(link):
+    """The TV's own last word before it went away on purpose; any later heartbeat clears it."""
+    return ((link or {}).get('last_heartbeat') or {}).get('goodbye')
+
+
+def say_goodbye(link, body):
+    reason = body.get('reason') if isinstance(body, dict) else None
+    if reason not in GOODBYE_REASONS:
+        raise KioskError('invalid_goodbye_reason', 400)
+    note = {'reason': reason, 'at': iso(utcnow())}
+    db.session.execute(text("""UPDATE console_link_sessions SET last_heartbeat=COALESCE(last_heartbeat, '{}'::jsonb)
+        || jsonb_build_object('goodbye', CAST(:n AS jsonb)) WHERE id=:id"""), {'n': json.dumps(note), 'id': link['id']})
+    event(link, 'in', 'device.goodbye', note)
+    db.session.commit()
+    notify_vendor(link, 'disconnected')
+    return {'ok': True, 'serverTime': note['at']}
+
+
+GOODBYE_LABELS = {'POWER_OFF': 'The TV was turned off', 'SLEEP': 'The TV went to sleep', 'RESTART': 'The TV is restarting',
+                  'APP_UPDATE': 'The TV app is updating', 'APP_CLOSED': 'The Hash app was closed on the TV'}
+COMING_BACK = ('RESTART', 'APP_UPDATE')
+COMING_BACK_MINUTES = 10
+SAME_MOMENT_SECONDS = 120
+
+
+def offline_reason(link, others, now=None):
+    """Why an offline TV is offline, as far as the server can tell. ``others``: last-seen
+    times of the cafe's other Hash screens (TVs and PCs) that were on recently."""
+    now = now or utcnow()
+    if is_online(link, now):
+        return None
+    note = goodbye(link)
+    if note:
+        label = GOODBYE_LABELS[note['reason']]
+        if note['reason'] in COMING_BACK and now - datetime.fromisoformat(note['at'].replace('Z', '+00:00')) > timedelta(minutes=COMING_BACK_MINUTES):
+            return {'code': 'DID_NOT_COME_BACK', 'label': 'The TV did not come back after a restart or update. Check it.'}
+        return {'code': note['reason'], 'label': label}
+    seen = aware(link.get('last_heartbeat_at'))
+    if seen is None:
+        return {'code': 'NEVER_SEEN', 'label': 'The TV app has not connected yet'}
+    alive = [t for t in others if t > now - timedelta(seconds=2 * offline_after())]
+    together = [t for t in others if abs((t - seen).total_seconds()) <= SAME_MOMENT_SECONDS]
+    if not alive and together:
+        return {'code': 'CAFE_INTERNET', 'label': f'{len(together) + 1} screens went offline together. Check the cafe internet or power.'}
+    if alive:
+        return {'code': 'THIS_TV', 'label': 'Other screens are online, so check this TV: its power, its Wi-Fi, and that the Hash app is open'}
+    return {'code': 'UNKNOWN', 'label': 'The TV stopped without saying why. Check its power and the internet.'}
+
+
+def last_seen_times(vendor_id):
+    """{link id: last seen} of every active TV and PC of the cafe."""
+    seen = {row['id']: aware(row['last_heartbeat_at']) for row in db.session.execute(text("""SELECT id, last_heartbeat_at
+        FROM console_link_sessions WHERE vendor_id=:v AND status='active' AND device_type='CONSOLE_TV'
+        AND last_heartbeat_at IS NOT NULL"""), {'v': vendor_id}).mappings()}
+    if db.session.execute(text("SELECT to_regclass('kiosk_pc_presence')")).scalar():
+        for row in db.session.execute(text("""SELECT p.link_id, p.last_seen_at FROM kiosk_pc_presence p
+                JOIN console_link_sessions s ON s.id=p.link_id AND s.status='active' AND s.device_type='PC_KIOSK'
+                WHERE p.vendor_id=:v AND p.last_seen_at IS NOT NULL"""), {'v': vendor_id}).mappings():
+            seen[row['link_id']] = aware(row['last_seen_at'])
+    return seen
 
 
 def record_disconnect(identity):
@@ -1064,6 +1274,13 @@ def stations(vendor_id):
             links[link['console_id']] = link
     RuntimeSession = runtime_model()
     running = {r.console_id: r for r in RuntimeSession.query.filter_by(vendor_id=vendor_id, ended_at=None).all()}
+    from app.services import arena_tv_alerts
+    actions, seen = open_actions(vendor_id), last_seen_times(vendor_id)
+    failed = arena_tv_alerts.open_types(vendor_id)
+    overridden = {}
+    if fleet_ready():
+        from app.services import console_tv_settings
+        overridden = {cid: sorted(doc['overrides']) for cid, doc in console_tv_settings.station_overrides(vendor_id).items()}
     items = []
     for console in consoles:
         console = dict(console)
@@ -1076,13 +1293,18 @@ def stations(vendor_id):
                 runtime = runtime or current_runtime(link['id'], now)
                 item['device'] = device_view(link, now)
                 item['display'] = display_state(link, runtime, now)
+                item['actions'] = actions.get(link['id'], [])
+                item['issues'] = arena_tv_alerts.issues(link, failed.get(link['id'], ()), now)
+                item['offlineReason'] = offline_reason(link, [t for lid, t in seen.items() if lid != link['id']], now)
+                item['ownSettings'] = overridden.get(console['id'], [])
         item['session'] = session_contract(runtime, now)
         items.append(item)
     result = {'serverTime': iso(now), 'stations': items, 'tvPlatforms': list(TV_PLATFORMS),
-              'offlineAfterSeconds': offline_after(), 'features': {'psTvV2': v2_ready()}}
+              'offlineAfterSeconds': offline_after(), 'features': {'psTvV2': v2_ready(), 'fleet': fleet_ready()}}
     if v2_ready():
         result['commandTypes'] = list(COMMAND_TYPES)
         result['commandCapability'] = COMMAND_CAPABILITY
+        result['queueable'] = list(QUEUEABLE) if fleet_ready() else []
         result['commandRoles'] = dict(COMMAND_ROLE, MAINTENANCE_UNLOCK=MAINTENANCE_ROLE)
         result['app'] = app_info()
     db.session.rollback()
@@ -1162,8 +1384,8 @@ def _send_command(link, kind, body, actor, role='owner'):
             raise KioskError('session_not_authorized', 409)
     elif kind == 'LOCK':
         end_maintenance(link, reason='admin_lock', actor=actor)
-    elif kind in V2_COMMANDS:
-        require_v2()
+    elif kind in V2_COMMANDS + FLEET_COMMANDS:
+        require_fleet() if kind in FLEET_COMMANDS else require_v2()
         _check_capability(link, kind)
         params = _command_params(kind, body.get('params'), link)
     # HDMI_TEST is allowed on an idle station: the TV switches, reports, then
@@ -1299,6 +1521,9 @@ def reassign(vendor_id, link_id, body, actor):
         WHERE link_id=:id AND command_status='PENDING'"""), {'id': link['id']})
     if hdmi:
         db.session.execute(text('UPDATE consoles SET configured_input_id=:input WHERE id=:cid'), {'input': hdmi, 'cid': target})
+    if fleet_ready():
+        from app.services import console_tv_settings
+        console_tv_settings.carry_version(vendor_id, link['console_id'], target)
     details = {'deviceId': link['id'], 'fromStationId': link['console_id'], 'toStationId': target}
     event(link, 'admin', 'device.reassigned', details, actor=actor)
     cafe_audit(vendor_id, actor, 'console_tv.reassigned', details)
@@ -1542,7 +1767,7 @@ def _version(value):
 
 def settings_for_device(link):
     from app.services import console_tv_settings
-    doc = console_tv_settings.read(link['vendor_id'])
+    doc = console_tv_settings.read_for(link)
     db.session.rollback()
     return {'settingsVersion': doc['settingsVersion'], 'schemaVersion': doc['schemaVersion'],
             'updatedAt': doc['updatedAt'], 'settings': doc['settings'], 'serverTime': iso(utcnow())}
@@ -1560,15 +1785,118 @@ def save_settings(vendor_id, body, actor):
     db.session.commit()
     doc = console_tv_settings.read(vendor_id)
     db.session.rollback()
+    _announce_settings(vendor_id)
+    return doc
+
+
+def _announce_settings(vendor_id, console_ids=None):
+    from app.services import console_tv_settings
     ids = db.session.execute(text("""SELECT id FROM console_link_sessions WHERE vendor_id=:v AND status='active'
         AND device_type='CONSOLE_TV'"""), {'v': vendor_id}).scalars().all()
-    db.session.rollback()
     for lid in ids:
         link = link_by_id(lid)
-        send_to_device(link, console_tv_settings.SETTINGS_EVENT,
-                       envelope(console_tv_settings.SETTINGS_EVENT, link, settingsVersion=doc['settingsVersion']))
+        if console_ids is None or link['console_id'] in console_ids:
+            send_to_device(link, console_tv_settings.SETTINGS_EVENT,
+                           envelope(console_tv_settings.SETTINGS_EVENT, link,
+                                    settingsVersion=console_tv_settings.version(vendor_id, link['console_id'])))
     db.session.rollback()
-    return doc
+
+
+def save_station_settings(vendor_id, body, actor):
+    from app.services import console_tv_settings
+    require_fleet()
+    vendor_id = positive_id(vendor_id)
+    stations_, changed, cleared = console_tv_settings.save_stations(vendor_id, body, actor)
+    details = {'stationIds': stations_, 'changed': changed, 'cleared': cleared}
+    for console_id in stations_:
+        event(None, 'admin', 'station.settings_updated', details, actor=actor, vendor_id=vendor_id, console_id=console_id)
+    cafe_audit(vendor_id, actor, 'console_tv.station_settings_updated', details)
+    db.session.commit()
+    _announce_settings(vendor_id, set(stations_))
+    return station_settings(vendor_id)
+
+
+def station_settings(vendor_id):
+    from app.services import console_tv_settings
+    require_fleet()
+    cafe = console_tv_settings.read(vendor_id)
+    result = {'cafe': cafe['settings'], 'overridable': {k: list(v) for k, v in console_tv_settings.OVERRIDABLE.items()},
+              'stations': {str(cid): doc for cid, doc in console_tv_settings.station_overrides(vendor_id).items()}}
+    db.session.rollback()
+    return result
+
+
+# ---------------------------------------------------------------- TV reports
+
+REPORT_SECTIONS = ('app', 'network', 'storage', 'permissions', 'hdmi', 'errors')
+MAX_REPORT_BYTES = 64 * 1024
+MAX_LOG_CHARS = 200 * 1024
+KEEP_REPORTS = 10
+SECRETS = (re.compile(r'(?i)(bearer\s+)[^\s"\',;]+'),
+           re.compile(r'(?i)((?:device_?token|session_token|access_token|claim_?secret|password|token|pin)["\']?\s*[=:]\s*["\']?)[^\s"\',;&]+'),
+           re.compile(r'()\beyJ[\w-]+\.[\w-]+\.[\w-]+'))
+
+
+def redact(value):
+    """Tokens must not reach the dashboard even when the app logs them by mistake."""
+    if isinstance(value, str):
+        for pattern in SECRETS:
+            value = pattern.sub(r'\1[removed]', value)
+        return value.replace('\x00', '')
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): '[removed]' if re.search(r'(?i)token|secret|password', str(k)) else redact(v) for k, v in value.items()}
+    return value
+
+
+def save_report(link, body):
+    require_fleet()
+    if not isinstance(body, dict):
+        raise KioskError('invalid_json', 400)
+    log = body.get('log')
+    if log is not None and not isinstance(log, str):
+        raise KioskError('invalid_log', 400)
+    report = {}
+    for name in REPORT_SECTIONS:
+        if body.get(name) is not None:
+            if not isinstance(body[name], list if name == 'errors' else dict):
+                raise KioskError('invalid_' + name, 400)
+            report[name] = redact(body[name])
+    if len(json.dumps(report)) > MAX_REPORT_BYTES:
+        raise KioskError('report_too_large', 413)
+    command_id = None
+    if body.get('commandId') is not None:
+        try:
+            command_id = str(uuid.UUID(str(body['commandId'])))
+        except ValueError:
+            raise KioskError('invalid_command_id', 400)
+        cmd = _command(command_id)
+        if not cmd or cmd['link_id'] != link['id'] or cmd['command_type'] != 'SEND_REPORT':
+            raise KioskError('command_scope_mismatch', 403)
+    throttle([(f"tvreport:{link['id']}", 6)])
+    report_id = str(uuid.uuid4())
+    db.session.execute(text("""INSERT INTO console_tv_reports (id, vendor_id, console_id, link_id, command_id, report, log)
+        VALUES (:id, :v, :c, :l, :cmd, CAST(:r AS jsonb), :log)"""),
+        {'id': report_id, 'v': link['vendor_id'], 'c': link['console_id'], 'l': link['id'], 'cmd': command_id,
+         # The end of the log is the useful part.
+         'r': json.dumps(report), 'log': redact(log[-MAX_LOG_CHARS:]) if log else None})
+    db.session.execute(text("""DELETE FROM console_tv_reports WHERE link_id=:l AND id NOT IN
+        (SELECT id FROM console_tv_reports WHERE link_id=:l ORDER BY created_at DESC LIMIT :n)"""), {'l': link['id'], 'n': KEEP_REPORTS})
+    event(link, 'in', 'device.report.received', {'reportId': report_id})
+    db.session.commit()
+    notify_vendor(link, 'report')
+    return {'reportId': report_id, 'serverTime': iso(utcnow())}
+
+
+def device_reports(vendor_id, link_id):
+    require_fleet()
+    link = vendor_tv_link(vendor_id, link_id)
+    rows = db.session.execute(text('SELECT * FROM console_tv_reports WHERE link_id=:l ORDER BY created_at DESC'),
+                              {'l': link['id']}).mappings().all()
+    db.session.rollback()
+    return {'reports': [{'id': str(r['id']), 'createdAt': iso(r['created_at']), 'requested': r['command_id'] is not None,
+                         'report': r['report'], 'log': r['log']} for r in rows]}
 
 
 def cafe_events(vendor_id, limit=100, before=None, link_id=None):

@@ -105,6 +105,16 @@ def device_command_result(command_id):
     return _private(dict(result, followUpCommands=follow_up))
 
 
+@bp_console_tv.post('/api/kiosk/device/goodbye')
+def device_goodbye():
+    return _private(tv.say_goodbye(tv.device_link(), _body()))
+
+
+@bp_console_tv.post('/api/kiosk/device/report')
+def device_report():
+    return _private(tv.save_report(tv.device_link(), _body()), 201)
+
+
 @bp_console_tv.get('/api/kiosk/device/settings')
 def device_settings():
     link = tv.device_link()
@@ -215,3 +225,47 @@ def reassign_console_device(vendor_id, device_id):
 def configure_station_display(vendor_id, console_id):
     actor = admin(vendor_id, 'gaming.manage')
     return _private(tv.set_station_input(vendor_id, console_id, _body(), actor))
+
+
+# ------------------------------------------------------------- PS TV fleet (sql/20261224_ps_tv_fleet.sql)
+
+def _manager(vendor_id):
+    actor = admin(vendor_id, 'gaming.manage')
+    if not tv.role_allows(actor['role'], 'manager'):
+        raise KioskError('role_not_allowed', 403)
+    return actor
+
+
+@bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/commands/<command_id>/cancel')
+def console_device_cancel(vendor_id, device_id, command_id):
+    actor = admin(vendor_id, 'gaming.manage')
+    return _private(tv.cancel_command(vendor_id, device_id, command_id, actor, actor['role']))
+
+
+@bp_console_tv.get('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/reports')
+def console_device_reports(vendor_id, device_id):
+    admin(vendor_id, 'gaming.manage')
+    return _private(tv.device_reports(vendor_id, device_id))
+
+
+@bp_console_tv.get('/api/vendors/<int:vendor_id>/console-devices/station-settings')
+def console_station_settings(vendor_id):
+    admin(vendor_id, 'dashboard.view')
+    return _private(tv.station_settings(vendor_id))
+
+
+@bp_console_tv.put('/api/vendors/<int:vendor_id>/console-devices/station-settings')
+def console_station_settings_save(vendor_id):
+    return _private(tv.save_station_settings(vendor_id, _body(), _manager(vendor_id)))
+
+
+@bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/images')
+def console_tv_image(vendor_id):
+    """A lock screen picture; the returned image_url goes into lock_screen.image_urls."""
+    _manager(vendor_id)
+    from app.services import pc_wallpaper
+    from app.services.cafe_wallet_service import CafeError
+    try:
+        return _private(pc_wallpaper.upload(vendor_id, request.files.get('image')), 201)
+    except CafeError as exc:
+        return _private({'status': 'error', 'code': 'image_not_uploaded', 'message': exc.message}, exc.status)

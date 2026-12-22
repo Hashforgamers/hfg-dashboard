@@ -18,6 +18,11 @@ still stops at the paid end.
                    with the cafe owner PIN through the existing
                    ``POST /api/kiosk/owner-pin/validate`` with ``action: admin_settings``).
 * ``display``      language of the TV's own texts.
+* ``alerts``       what the front desk is told about (server side; the TV only reports).
+
+One station can differ from the cafe (``console_tv_station_settings``, only the fields in
+``OVERRIDABLE``). A TV is always served the merged document, and its ``settingsVersion`` is
+the cafe version plus the station version, so it goes up whichever of the two changed.
 
 Storage: ``console_tv_settings`` from sql/20261215_ps_tv.sql. Before that
 migration runs the cafe API answers 503 and TVs get the defaults.
@@ -54,6 +59,7 @@ DEFAULTS = {
         'console_action': 'none',
         'show_extend_qr': True,
         'review_url': '',
+        'staff_card': True,
     },
     'idle': {
         'screen_off_minutes': 0,
@@ -73,6 +79,20 @@ DEFAULTS = {
     'display': {
         'language': 'en',
     },
+    'alerts': {
+        'controller': True,
+        'console_no_picture': True,
+        'console_on_minutes': 15,
+    },
+}
+
+OVERRIDABLE = {
+    'lock_screen': ('style', 'message', 'show_booking_qr', 'show_rates', 'image_urls'),
+    'warnings': ('minutes_before_end', 'overlay', 'sound'),
+    'session_end': ('console_action', 'show_extend_qr'),
+    'idle': ('screen_off_minutes', 'console_standby_minutes'),
+    'volume': ('lock_screen_level', 'max_level'),
+    'display': ('language',),
 }
 
 
@@ -155,6 +175,7 @@ VALIDATORS = {
         'console_action': lambda v: _choice(v, 'console_action', END_CONSOLE_ACTIONS),
         'show_extend_qr': lambda v: _bool(v, 'show_extend_qr'),
         'review_url': _review_url,
+        'staff_card': lambda v: _bool(v, 'staff_card'),
     },
     'idle': {
         'screen_off_minutes': lambda v: _int(v, 'screen_off_minutes', 0, 240),
@@ -174,12 +195,17 @@ VALIDATORS = {
     'display': {
         'language': lambda v: _choice(v, 'language', LANGUAGES),
     },
+    'alerts': {
+        'controller': lambda v: _bool(v, 'alert_controller'),
+        'console_no_picture': lambda v: _bool(v, 'alert_console_no_picture'),
+        'console_on_minutes': lambda v: _int(v, 'alert_console_on_minutes', 0, 240),
+    },
 }
 
 
-def merge(stored):
+def merge(stored, base=None):
     """Defaults overlaid with what the cafe saved (unknown keys dropped)."""
-    result = deepcopy(DEFAULTS)
+    result = deepcopy(base or DEFAULTS)
     for section, fields in (stored or {}).items():
         if section in result and isinstance(fields, dict):
             for key, value in fields.items():
@@ -196,9 +222,89 @@ def _row(vendor_id):
     return dict(row) if row else None
 
 
-def version(vendor_id):
+def version(vendor_id, console_id=None):
     row = _row(vendor_id)
-    return row['version'] if row else 0
+    station = _station_row(console_id) if console_id else None
+    return (row['version'] if row else 0) + (station['version'] if station else 0)
+
+
+def stations_ready():
+    try:
+        return ready() and bool(db.session.execute(text("SELECT to_regclass('console_tv_station_settings')")).scalar())
+    except Exception:
+        return False
+
+
+def _station_row(console_id):
+    if not stations_ready():
+        return None
+    row = db.session.execute(text('SELECT overrides, version FROM console_tv_station_settings WHERE console_id=:c'),
+                             {'c': console_id}).mappings().first()
+    return dict(row) if row else None
+
+
+def read_for(link):
+    """The document one TV follows: cafe settings with its station's own on top."""
+    doc = read(link['vendor_id'])
+    station = _station_row(link['console_id'])
+    if station:
+        doc['settings'] = merge(station['overrides'], doc['settings'])
+        doc['settingsVersion'] += station['version']
+    return doc
+
+
+def station_overrides(vendor_id):
+    from app.services.console_tv import iso
+    rows = db.session.execute(text('SELECT * FROM console_tv_station_settings WHERE vendor_id=:v'), {'v': vendor_id}).mappings()
+    return {r['console_id']: {'overrides': r['overrides'], 'updatedAt': iso(r['updated_at']), 'updatedBy': r['updated_by']}
+            for r in rows if r['overrides']}
+
+
+def save_stations(vendor_id, body, actor):
+    """``{stationIds, set: {section: {key: value}}, clear: ["section.key"] | "all"}``. Other overrides stay."""
+    if not isinstance(body, dict):
+        raise KioskError('invalid_json', 400)
+    ids = body.get('stationIds')
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 100 or any(type(i) is not int for i in ids):
+        raise KioskError('invalid_station_ids', 400)
+    ids = sorted(set(ids))
+    found = db.session.execute(text('SELECT count(*) FROM consoles WHERE vendor_id=:v AND id = ANY(:ids)'),
+                               {'v': vendor_id, 'ids': ids}).scalar()
+    if found != len(ids):
+        raise KioskError('console_mismatch', 403)
+    changed = validate(body.get('set') or {})
+    clear = body.get('clear') or []
+    everything = [f'{section}.{key}' for section, keys in OVERRIDABLE.items() for key in keys]
+    clear = everything if clear == 'all' else clear
+    if not isinstance(clear, list) or any(name not in everything for name in clear):
+        raise KioskError('unknown_setting', 400)
+    if any(f'{section}.{key}' not in everything for section, fields in changed.items() for key in fields):
+        raise KioskError('setting_is_cafe_wide', 400)
+    if not changed and not clear:
+        raise KioskError('nothing_to_change', 400)
+    for console_id in ids:
+        db.session.execute(text("""INSERT INTO console_tv_station_settings (console_id, vendor_id, version) VALUES (:c, :v, 0)
+            ON CONFLICT (console_id) DO NOTHING"""), {'c': console_id, 'v': vendor_id})
+        current = db.session.execute(text('SELECT overrides FROM console_tv_station_settings WHERE console_id=:c FOR UPDATE'),
+                                     {'c': console_id}).scalar()
+        for name in clear:
+            section, key = name.split('.')
+            current.get(section, {}).pop(key, None)
+        for section, fields in changed.items():
+            current.setdefault(section, {}).update(fields)
+        current = {section: fields for section, fields in current.items() if fields}
+        db.session.execute(text("""UPDATE console_tv_station_settings SET overrides=CAST(:o AS jsonb), version=version + 1,
+            vendor_id=:v, updated_at=CURRENT_TIMESTAMP, updated_by=:by WHERE console_id=:c"""),
+            {'o': json.dumps(current), 'v': vendor_id, 'by': (actor or {}).get('id'), 'c': console_id})
+    return ids, changed, clear
+
+
+def carry_version(vendor_id, source, target):
+    """A TV moved to another station must still see a newer version than the one it holds."""
+    old = _station_row(source)
+    db.session.execute(text("""INSERT INTO console_tv_station_settings (console_id, vendor_id, version) VALUES (:c, :v, :n)
+        ON CONFLICT (console_id) DO UPDATE SET version=GREATEST(console_tv_station_settings.version, EXCLUDED.version) + 1"""),
+        {'c': target, 'v': vendor_id, 'n': (old['version'] if old else 0) + 1})
 
 
 def read(vendor_id):

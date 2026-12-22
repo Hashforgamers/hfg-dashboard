@@ -20,8 +20,12 @@ overrides single fields).
 
 The kiosk only follows reserved_until / stop_at from the runtime snapshot, so it
 needs no change: everything here is server side and additive (snapshot field
-``end_decision``; old clients ignore it). Applies only to booking runtimes on PC
-kiosks (never Console Lock TVs or Self QR), while not rolling and with no stop set.
+``end_decision``; old clients ignore it). Applies only to booking runtimes (never
+Self QR), while not rolling and with no stop set.
+
+Console Lock TVs get the same card and the same three staff actions, but never a
+hold: with no decision the TV still locks at the paid end. The cafe turns the card
+off with the PS TV setting ``session_end.staff_card``.
 """
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -119,8 +123,30 @@ def is_pc(row):
         return False
 
 
+def is_tv(row):
+    try:
+        from app.services import console_tv
+        return console_tv.ready() and console_tv.device_type_of(row.link_id) == console_tv.CONSOLE_TV
+    except ImportError:
+        return False
+
+
+def tv_card_enabled(vendor_id):
+    from app.services import console_tv_settings
+    return console_tv_settings.read(vendor_id)['settings']['session_end']['staff_card']
+
+
+def screen(row):
+    """What the player sits at, for messages staff read."""
+    return 'TV' if is_tv(row) else 'PC'
+
+
+def _eligible(row):
+    return not (row.ended_at or row.source_kind != 'booking' or row.rolling or row.stop_at is not None)
+
+
 def applies(row, cfg=None):
-    if row.ended_at or row.source_kind != 'booking' or row.rolling or row.stop_at is not None:
+    if not _eligible(row):
         return False
     cfg = cfg or config(row.vendor_id)
     return cfg['enabled'] and is_pc(row)
@@ -140,6 +166,13 @@ def clear(row, message):
 
 
 def _console_name(console_id):
+    try:
+        from app.services import console_tv
+        tv_name = console_tv.paired_station_name(console_id)
+    except ImportError:
+        tv_name = None
+    if tv_name:
+        return tv_name
     from app.models.console import Console
     console = db.session.get(Console, console_id)
     name = getattr(console, 'console_name', None)
@@ -213,7 +246,7 @@ def _conflict_message(row, start):
         return f"{_console_name(row.console_id)} has the next booking at {ist_clock(nxt['start'])}. {more}"
     if nxt:
         return f"{_console_name(row.console_id)} has the next booking at {ist_clock(nxt['start'])}. Ask the next gamer to come later, or end this session."
-    return 'This PC has another booking during that time.'
+    return f'This {screen(row)} has another booking during that time.'
 
 
 # ------------------------------------------------------- desk-billed time
@@ -317,6 +350,8 @@ def step(row, now):
             se.changed(row, state_changed=False, decision_event=True)
             return True
         return False
+    if _eligible(row) and is_tv(row):
+        return _step_tv(row, now, data)
     cfg = config(row.vendor_id)
     if not applies(row, cfg) or status == 'ending':
         return False
@@ -342,6 +377,25 @@ def step(row, now):
         grant_hold(row, now, cfg, data)
         return True
     return False
+
+
+def _step_tv(row, now, data):
+    """Card only: a TV is never held open past the paid end."""
+    boundary = row.reserved_until
+    if (data.get('boundary') == stamp(boundary) or now < boundary - ALERT_BEFORE or now >= boundary
+            or not tv_card_enabled(row.vendor_id)):
+        return False
+    nxt = next_booking(row, now)
+    data = {'status': 'awaiting_staff', 'boundary': stamp(boundary), 'alerted_at': stamp(now),
+            'ends_at': stamp(boundary), 'hold_until': None, 'extended_minutes': None,
+            'next_booking_at': stamp(nxt['start']) if nxt else None, 'can_hold': False,
+            'message': f'Time ends at {ist_clock(boundary)}. The TV locks then unless you add time.'}
+    save(row, data)
+    engine().notice(row, 'end_decision_required', ends_at=stamp(boundary), can_hold=False,
+                    next_booking_at=data['next_booking_at'])
+    # Same revision: a player paying from the TV's QR right now must not get "stale session".
+    engine().changed(row, state_changed=False, decision_event=True)
+    return True
 
 
 def grant_hold(row, now, cfg, data):
@@ -383,6 +437,7 @@ def emit_staff_event(socketio, row, snapshot):
     data = snapshot.get('end_decision') or {}
     payload = {'vendor_id': row.vendor_id, 'console_id': row.console_id, 'runtime_id': row.id,
                'gamer_name': _gamer_name(row.user_id), 'console_name': _console_name(row.console_id),
+               'device_type': 'CONSOLE_TV' if is_tv(row) else 'PC_KIOSK',
                'ends_at': data.get('ends_at') or snapshot.get('reserved_until'),
                'next_booking_at': data.get('next_booking_at'), 'can_hold': bool(data.get('can_hold')),
                'status': data.get('status') or 'none', 'hold_until': data.get('hold_until'),
@@ -404,11 +459,14 @@ def _replay(row, body, parts):
     return False
 
 
-def _require_pc_booking(row):
-    if row.source_kind != 'booking' or not is_pc(row):
-        raise CafeError('Only PC booking sessions can be extended, ended or delayed here', 409)
+def _require_booking(row):
+    if row.source_kind != 'booking':
+        raise CafeError('Only booking sessions can be extended, ended or delayed here', 409)
     if row.ended_at:
         raise CafeError('This session has already ended', 409)
+    if utcnow() >= row.reserved_until and is_tv(row):
+        # The TV has locked itself; the next worker tick closes the session. No overtime on TVs.
+        raise CafeError('Time is over and the TV is locked. Start a new session at the desk.', 409)
 
 
 def staff_extend(row, body, actor):
@@ -417,7 +475,7 @@ def staff_extend(row, body, actor):
         raise CafeError('Choose between 5 and 240 minutes')
     if _replay(row, body, ['staff-extend', minutes]):
         return row
-    _require_pc_booking(row)
+    _require_booking(row)
     now = utcnow()
     if row.stop_at and row.stop_at <= now:
         raise CafeError('This session is already ending', 409)
@@ -452,7 +510,7 @@ def staff_extend(row, body, actor):
 def staff_end(row, body, actor):
     if _replay(row, body, ['staff-end']):
         return row
-    _require_pc_booking(row)
+    _require_booking(row)
     se = engine()
     now = utcnow()
     data = decision(row)
@@ -475,7 +533,7 @@ def staff_end(row, body, actor):
         row.status = 'active'
     if row.reason == 'staff_decision_pending':
         row.reason = None
-    data.update(ends_at=stamp(stop), message=f"{actor['name']} ended the session. The PC locks at {ist_clock(stop)}.")
+    data.update(ends_at=stamp(stop), message=f"{actor['name']} ended the session. The {screen(row)} locks at {ist_clock(stop)}.")
     save(row, data)
     se.notice(row, 'end_decision_ending', ends_at=stamp(stop))
     se.changed(row, decision_event=True)
@@ -584,7 +642,7 @@ def delay_next(row, body, actor):
         raise CafeError('Choose how many minutes to push the next gamer back')
     if _replay(row, body, ['delay-next', minutes]):
         return {'replay': True, 'strikes': strike_status(row.vendor_id)}
-    _require_pc_booking(row)
+    _require_booking(row)
     se = engine()
     policy = effective_policy(row.vendor_id)
     if int(policy['max_delays_per_booking']) <= 0:
@@ -598,11 +656,11 @@ def delay_next(row, body, actor):
     now = utcnow()
     nxt = next_booking(row, now)
     if not nxt:
-        raise CafeError('There is no upcoming booking on this PC to push back.', 409)
+        raise CafeError(f'There is no upcoming booking on this {screen(row)} to push back.', 409)
     if nxt['book_status'] == 'current' or nxt['start'] <= now:
         raise CafeError('The next gamer has already started their booking.', 409)
     if nxt['start'] > max(row.reserved_until, now) + NEXT_BOOKING_HORIZON:
-        raise CafeError('The next booking on this PC is more than an hour away; there is no need to push it.', 409)
+        raise CafeError(f'The next booking on this {screen(row)} is more than an hour away; there is no need to push it.', 409)
     bid = nxt['book_id']
     if db.engine.dialect.name == 'postgresql':
         db.session.execute(text('SELECT id FROM bookings WHERE id=:bid FOR UPDATE'), {'bid': bid})
@@ -677,6 +735,10 @@ def _use_freed_window(row, now):
             data.update(hold_until=stamp(target), ends_at=stamp(target), can_hold=True,
                         message=f'Held open until {ist_clock(target)} while staff decide.')
             save(row, data)
+    elif data.get('status') == 'awaiting_staff' and is_tv(row):
+        nxt = next_booking(row, now)
+        data.update(next_booking_at=stamp(nxt['start']) if nxt else None)
+        save(row, data)
     elif data.get('status') == 'awaiting_staff' and applies(row, cfg):
         nxt = next_booking(row, now)
         boundary = row.reserved_until

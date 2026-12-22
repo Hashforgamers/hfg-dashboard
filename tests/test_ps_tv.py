@@ -73,7 +73,7 @@ def test_v1_behaviour_until_the_ps_tv_migration_runs(tv_v1):
         state = e.client.get('/api/kiosk/device/state', headers=auth('agent-secret')).json
         assert 'settingsVersion' not in state and state['display']['maintenance']['active'] is False
         listing = e.client.get('/api/vendors/1/console-devices', headers=owner(e)).json
-        assert listing['features'] == {'psTvV2': False} and 'commandTypes' not in listing
+        assert listing['features'] == {'psTvV2': False, 'fleet': False} and 'commandTypes' not in listing
         # A v2 heartbeat is still accepted by a v1 server.
         assert claim(e, showMessage=True)['ok'] is True
 

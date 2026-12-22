@@ -5,7 +5,14 @@ An alert is one incident on one TV, opened and closed by the backend:
 * ``OFFLINE_DURING_SESSION``    no heartbeat while a paid session runs,
 * ``INPUT_SWITCH_FAILED``       the TV reported it could not switch input,
 * ``PERMISSION_MISSING``        the TV app lost a permission it needs,
-* ``NOT_LOCKED_AFTER_SESSION``  the session ended and no lock was confirmed.
+* ``NOT_LOCKED_AFTER_SESSION``  the session ended and no lock was confirmed,
+* ``CONTROLLER_DISCONNECTED``   a controller the TV could see is gone (*),
+* ``CONSOLE_NO_PICTURE``        a paid session runs but the console sends no picture (*),
+* ``CONSOLE_ON_UNPAID``         the console stays on with no paid session (*).
+
+(*) Need sql/20261224_ps_tv_fleet.sql; the cafe can turn each off in PS TV settings
+(``alerts``). A TV only sees controllers connected to the TV itself by USB or
+Bluetooth. One paired to the PlayStation is invisible to it.
 
 Each closes by itself when the TV recovers, or when staff resolve it. Staff
 resolving an incident that is still going on does not raise it again; a new
@@ -28,7 +35,14 @@ TITLES = {
     'INPUT_SWITCH_FAILED': 'TV could not switch input',
     'PERMISSION_MISSING': 'TV app is missing a permission',
     'NOT_LOCKED_AFTER_SESSION': 'Session ended but the TV is not locked',
+    'CONTROLLER_DISCONNECTED': 'Controller unplugged or disconnected',
+    'CONSOLE_NO_PICTURE': 'No picture from the console during a paid session',
+    'CONSOLE_ON_UNPAID': 'Console is on with no paid session',
 }
+CONNECTIONS = ('USB', 'BLUETOOTH')
+MAX_CONTROLLERS = 8
+NO_PICTURE_SECONDS = 60  # a console waking up or changing resolution is not a fault
+LOW_STORAGE_MB = 300
 PERMISSIONS = {'canReturnToApp': 'Return to the Hash app', 'notificationsAllowed': 'Notifications'}
 SWITCH_COMMANDS = ('UNLOCK', 'HDMI_TEST')
 SWEEP_SECONDS = 10
@@ -60,7 +74,120 @@ def heartbeat_fields(body):
         # Platform error texts can be long: shorten them rather than lose the heartbeat.
         beat['lastTvAction'] = {'action': action['action'][:40], 'result': action['result'], 'at': at[:40],
                                 'detail': detail[:200] if isinstance(detail, str) else None}
+    if body.get('controllers') is not None:
+        beat['controllers'] = _controllers(body['controllers'])
     return beat
+
+
+def _controllers(value):
+    """Every controller connected to the TV right now; an empty list means none."""
+    if not isinstance(value, list) or len(value) > MAX_CONTROLLERS:
+        raise KioskError('invalid_controllers', 400)
+    out = {}
+    for item in value:
+        if (not isinstance(item, dict) or not isinstance(item.get('id'), str) or not 1 <= len(item['id']) <= 64
+                or item.get('connection') not in CONNECTIONS):
+            raise KioskError('invalid_controllers', 400)
+        name, battery = item.get('name'), item.get('batteryPercent')
+        out[item['id']] = {'id': item['id'], 'connection': item['connection'],
+                           'name': name.strip()[:40] if isinstance(name, str) and name.strip() else 'Controller',
+                           'batteryPercent': battery if type(battery) is int and 0 <= battery <= 100 else None}
+    return list(out.values())
+
+
+def console_on(beat):
+    """Best evidence the TV has: HDMI-CEC power first, else a picture on the HDMI input."""
+    power = beat.get('consolePower')
+    return power == 'ON' if power in ('ON', 'STANDBY', 'OFF') else beat.get('hdmiSignal') is True
+
+
+def _playing(link, now=None):
+    return tv.lifecycle(tv.active_runtime(link['id']), now) in ('ACTIVE', 'EXPIRING')
+
+
+def track(link, beat):
+    """Carry what spans several heartbeats into this one, before it is stored. Returns the
+    controllers that came and went since the last one."""
+    if not tv.fleet_ready():
+        return []
+    before, now = link.get('last_heartbeat') or {}, beat['receivedAt']
+    playing = _playing(link)
+    # After a gap nobody knows what the console did meanwhile, so the clocks start again.
+    since = before if tv.is_online(link) else {}
+    if playing and beat.get('hdmiSignal') is False:
+        beat['noPictureSince'] = since.get('noPictureSince') or now
+    if not playing and not tv.maintenance(link)['active'] and console_on(beat):
+        beat['consoleOnSince'] = since.get('consoleOnSince') or now
+    if 'controllers' not in beat:
+        return []
+    connected = {c['id'] for c in beat['controllers']}
+    missing = [c for c in before.get('controllersMissing') or [] if c['id'] not in connected]
+    if 'controllers' not in before:
+        return []  # first report after pairing or a restart: a starting point, not a change
+    known = {c['id'] for c in before['controllers']}
+    gone = [c for c in before['controllers'] if c['id'] not in connected]
+    # An idle Bluetooth controller switches itself off to save battery. Only a cable
+    # pulled from an idle station is worth a look.
+    beat['controllersMissing'] = missing + [c for c in gone if playing or c['connection'] == 'USB']
+    changes = [(c, True) for c in beat['controllers'] if c['id'] not in known] + [(c, False) for c in gone]
+    for controller, on in changes:
+        tv.event(link, 'in', 'device.controller.' + ('connected' if on else 'disconnected'),
+                 {'name': controller['name'], 'connection': controller['connection']})
+    return changes
+
+
+def publish_controllers(link, changes):
+    """Front desk notice for each controller plugged in or out."""
+    if not changes or not _cafe_alerts(link)['controller']:
+        return
+    from app.services.websocket_service import socketio
+    for controller, on in changes:
+        try:
+            socketio.emit('tv.controller.changed', {
+                'vendorId': link['vendor_id'], 'deviceId': link['id'], 'station': tv.station_view(link), 'connected': on,
+                'name': controller['name'], 'connection': controller['connection'], 'serverTime': tv.iso(tv.utcnow())},
+                room=f"vendor_{link['vendor_id']}")
+        except Exception:
+            current_app.logger.exception('Controller notice failed link=%s', link['id'])
+
+
+def _cafe_alerts(link):
+    from app.services import console_tv_settings
+    return console_tv_settings.read(link['vendor_id'])['settings']['alerts']
+
+
+def _older_than(since, seconds):
+    return bool(since) and (tv.utcnow() - datetime.fromisoformat(since.replace('Z', '+00:00'))).total_seconds() >= seconds
+
+
+def _on_console(link, beat):
+    """Controllers, picture and power, from one heartbeat."""
+    wanted, emits = _cafe_alerts(link), []
+    runtime = tv.active_runtime(link['id'])
+    runtime_id = runtime.id if runtime else None
+
+    missing = beat.get('controllersMissing')
+    if missing and wanted['controller']:
+        before = {c['id'] for c in (link.get('last_heartbeat') or {}).get('controllersMissing') or []}
+        if {c['id'] for c in missing} - before:
+            emits += _close(link, 'CONTROLLER_DISCONNECTED')
+            emits += _open(link, 'CONTROLLER_DISCONNECTED', beat['receivedAt'],
+                           ', '.join(c['name'] for c in missing) + ('' if _playing(link) else ' (nobody is playing here)'), runtime_id)
+    elif 'controllers' in beat:
+        emits += _close(link, 'CONTROLLER_DISCONNECTED')
+
+    since = beat.get('noPictureSince')
+    if not since:
+        emits += _close(link, 'CONSOLE_NO_PICTURE')
+    elif wanted['console_no_picture'] and _older_than(since, NO_PICTURE_SECONDS):
+        emits += _open(link, 'CONSOLE_NO_PICTURE', since, 'Check that the console is on and its HDMI cable is in', runtime_id)
+
+    since, minutes = beat.get('consoleOnSince'), wanted['console_on_minutes']
+    if not since:
+        emits += _close(link, 'CONSOLE_ON_UNPAID')
+    elif minutes and _older_than(since, minutes * 60):
+        emits += _open(link, 'CONSOLE_ON_UNPAID', since, f'On for more than {minutes} min. Check nobody is playing unpaid, or put it in standby.')
+    return emits
 
 
 def missing_permissions(beat):
@@ -141,6 +268,8 @@ def on_heartbeat(link, beat):
         emits += _switch_result(link, action['result'], action['at'], action['detail'])
     if beat.get('lockScreenVisible') is True:
         emits += _close(link, 'NOT_LOCKED_AFTER_SESSION')
+    if tv.fleet_ready():
+        emits += _on_console(link, beat)
     return emits
 
 
@@ -200,7 +329,8 @@ def check(link, now=None):
     emits = []
     if playing and not tv.is_online(link, now):
         seen = tv.iso(link['last_heartbeat_at'])
-        emits += _open(link, 'OFFLINE_DURING_SESSION', f'{runtime.id}:{seen}', f'Last seen {seen}' if seen else 'Never seen online', runtime.id)
+        others = [t for link_id, t in tv.last_seen_times(link['vendor_id']).items() if link_id != link['id']]
+        emits += _open(link, 'OFFLINE_DURING_SESSION', f'{runtime.id}:{seen}', tv.offline_reason(link, others, now)['label'], runtime.id)
     else:
         emits += _close(link, 'OFFLINE_DURING_SESSION')
     ended = not_locked(link, now)
@@ -261,37 +391,52 @@ def resolve(vendor_id, alert_id, actor):
     return alert
 
 
+def open_types(vendor_id):
+    """{link id: alert types open right now}."""
+    result = {}
+    if arena_tv.ready():
+        for row in db.session.execute(text("SELECT link_id, alert_type FROM console_tv_alerts WHERE vendor_id=:v AND status='OPEN'"),
+                                      {'v': vendor_id}).mappings():
+            result.setdefault(row['link_id'], set()).add(row['alert_type'])
+    return result
+
+
+def issues(link, open_alerts=(), now=None):
+    """What is wrong with one TV right now, whether or not staff resolved the alert."""
+    now = now or tv.utcnow()
+    beat, found = link.get('last_heartbeat') or {}, []
+    if not tv.is_online(link, now):
+        found.append(('OFFLINE_DURING_SESSION', TITLES['OFFLINE_DURING_SESSION']) if _playing(link, now) else ('OFFLINE', 'TV is offline'))
+    for kind in ('INPUT_SWITCH_FAILED', 'CONTROLLER_DISCONNECTED', 'CONSOLE_NO_PICTURE', 'CONSOLE_ON_UNPAID'):
+        if kind in open_alerts:
+            found.append((kind, TITLES[kind]))
+    missing = missing_permissions(beat)
+    if missing:
+        found.append(('PERMISSION_MISSING', 'Missing permission: ' + ', '.join(missing)))
+    if not_locked(link, now):
+        found.append(('NOT_LOCKED_AFTER_SESSION', TITLES['NOT_LOCKED_AFTER_SESSION']))
+    if beat.get('freeStorageMb') is not None and beat['freeStorageMb'] < LOW_STORAGE_MB:
+        found.append(('LOW_STORAGE', f"Only {beat['freeStorageMb']} MB free on the TV, so app updates may fail"))
+    app = tv.app_info(link) if tv.v2_ready() else {}
+    if app.get('updateRequired'):
+        found.append(('UPDATE_REQUIRED', f"TV app {app['minVersion']} or newer is required"))
+    return [{'code': code, 'message': message} for code, message in found]
+
+
 def health(vendor_id):
     """Every paired TV with what is wrong right now, whether or not staff resolved the alert."""
     tv.require_ready()
     now = tv.utcnow()
     ids = db.session.execute(text("""SELECT id FROM console_link_sessions WHERE vendor_id=:v AND status='active'
         AND device_type='CONSOLE_TV' ORDER BY console_id"""), {'v': vendor_id}).scalars().all()
-    failed = set()
-    if arena_tv.ready():
-        failed = set(db.session.execute(text("""SELECT link_id FROM console_tv_alerts WHERE vendor_id=:v AND status='OPEN'
-            AND alert_type='INPUT_SWITCH_FAILED'"""), {'v': vendor_id}).scalars())
+    opened = open_types(vendor_id)
     devices = []
     for link in filter(None, map(tv.link_by_id, ids)):
-        beat, issues = link.get('last_heartbeat') or {}, []
-        online = tv.is_online(link, now)
-        if not online:
-            playing = tv.lifecycle(tv.active_runtime(link['id']), now) in ('ACTIVE', 'EXPIRING')
-            issues.append(('OFFLINE_DURING_SESSION', TITLES['OFFLINE_DURING_SESSION']) if playing else ('OFFLINE', 'TV is offline'))
-        if link['id'] in failed:
-            issues.append(('INPUT_SWITCH_FAILED', TITLES['INPUT_SWITCH_FAILED']))
-        missing = missing_permissions(beat)
-        if missing:
-            issues.append(('PERMISSION_MISSING', 'Missing permission: ' + ', '.join(missing)))
-        if not_locked(link, now):
-            issues.append(('NOT_LOCKED_AFTER_SESSION', TITLES['NOT_LOCKED_AFTER_SESSION']))
-        app = tv.app_info(link) if tv.v2_ready() else {}
-        if app.get('updateRequired'):
-            issues.append(('UPDATE_REQUIRED', f"TV app {app['minVersion']} or newer is required"))
-        devices.append({'deviceId': link['id'], 'station': tv.station_view(link), 'online': online,
+        beat = link.get('last_heartbeat') or {}
+        devices.append({'deviceId': link['id'], 'station': tv.station_view(link), 'online': tv.is_online(link, now),
                         'lastSeenAt': tv.iso(link['last_heartbeat_at']),
                         'appVersion': beat.get('appVersion') or (link.get('device_metadata') or {}).get('appVersion'),
                         'lastTvAction': beat.get('lastTvAction'),
-                        'issues': [{'code': code, 'message': message} for code, message in issues]})
+                        'issues': issues(link, opened.get(link['id'], ()), now)})
     db.session.rollback()
     return {'serverTime': tv.iso(now), 'devices': devices}
