@@ -10,7 +10,7 @@ import jwt
 from flask import Blueprint, current_app, jsonify, request
 
 from app.extension.extensions import db
-from app.services import console_tv as tv
+from app.services import arena_tv_alerts, console_tv as tv
 from app.services.kiosk_security import KioskError, bearer_token, check_scope, vendor_identity
 
 bp_console_tv = Blueprint('console_tv', __name__)
@@ -99,6 +99,7 @@ def device_command_result(command_id):
     body = dict(_body(), commandId=command_id)
     result, follow_up = tv.record_result(link, body)
     db.session.commit()
+    arena_tv_alerts.after_result(link, result)
     tv.publish([(link, [(c['type'], c) for c in follow_up])] if follow_up else [])
     tv.notify_vendor(link, 'command_result')
     return _private(dict(result, followUpCommands=follow_up))

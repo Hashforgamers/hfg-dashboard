@@ -202,6 +202,8 @@ def create_app():
     install_kiosk_errors(app)
     from app.controllers.console_tv_controller import bp_console_tv
     app.register_blueprint(bp_console_tv)
+    from app.controllers.arena_tv_controller import bp_arena_tv
+    app.register_blueprint(bp_arena_tv)
     from app.controllers.instagram_controller import register_instagram
     register_instagram(app)
     from app.controllers.meta_ads_controller import register_meta_ads

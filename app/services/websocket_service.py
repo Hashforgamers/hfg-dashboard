@@ -731,6 +731,8 @@ def register_dashboard_events():
         def record(link, tv):
             result, follow_up = tv.record_result(link, data if isinstance(data, dict) else {})
             db.session.commit()
+            from app.services.arena_tv_alerts import after_result
+            after_result(link, result)
             if follow_up:
                 tv.publish([(link, [(c["type"], c) for c in follow_up])])
             tv.notify_vendor(link, "command_result")
