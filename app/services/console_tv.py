@@ -412,6 +412,7 @@ def approve_pairing(vendor_id, actor, body):
     hdmi = normalize_input(body['hdmiInput']) if body.get('hdmiInput') is not None else None
     vendor_lock(vendor_id)
     console = _station_for_pairing(vendor_id, console_id)
+    require_free_station(vendor_id)
     challenge = db.session.execute(text('''SELECT id, status, expires_at, device_metadata FROM device_pairing_challenges
         WHERE code_hash=:code AND status='pending' FOR UPDATE'''), {'code': _digest('pair', code)}).mappings().first()
     if not challenge or aware(challenge['expires_at']) <= utcnow():
@@ -460,6 +461,7 @@ def claim_pairing(challenge_id, body):
     vendor_lock(row['vendor_id'])
     try:
         console = _station_for_pairing(row['vendor_id'], row['console_id'])
+        require_free_station(row['vendor_id'], claiming=challenge_id)
     except KioskError:
         db.session.rollback()
         db.session.execute(text("UPDATE device_pairing_challenges SET status='rejected' WHERE id=:id"), {'id': challenge_id})
@@ -1339,6 +1341,27 @@ def count_pc_links(vendor_id):
     """PC kiosk licences in use; paired TVs do not consume PC seats."""
     return db.session.execute(text("""SELECT count(*) FROM console_link_sessions WHERE vendor_id=:vid AND status='active'
         AND device_type='PC_KIOSK'"""), {'vid': vendor_id}).scalar()
+
+
+def count_tv_links(vendor_id):
+    """Paired console TVs. They take a seat only on plans with one shared station limit."""
+    return db.session.execute(text("""SELECT count(*) FROM console_link_sessions WHERE vendor_id=:vid AND status='active'
+        AND device_type='CONSOLE_TV'"""), {'vid': vendor_id}).scalar()
+
+
+def require_free_station(vendor_id, claiming=None):
+    """Plans with one shared station limit cover TVs too; older plans never limited them.
+    Codes approved but not yet claimed by the TV hold their station."""
+    from app.services.subscription_commerce import seats_used, terms
+    from app.services.subscription_service import get_active_subscription, get_vendor_pc_limit
+    sub = get_active_subscription(vendor_id)
+    if not sub or not terms(sub).get('shared_stations'):
+        return
+    held = db.session.execute(text("""SELECT count(*) FROM device_pairing_challenges WHERE vendor_id=:vid
+        AND status='approved' AND expires_at > CURRENT_TIMESTAMP AND id::text <> :own"""),
+        {'vid': vendor_id, 'own': claiming or ''}).scalar()
+    if seats_used(vendor_id, True) + held >= get_vendor_pc_limit(vendor_id):
+        raise KioskError('station_limit_reached', 409)
 
 
 # ---------------------------------------------------------------- PS TV v2

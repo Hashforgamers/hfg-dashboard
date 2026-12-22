@@ -36,6 +36,16 @@ def tv(cafe_env, monkeypatch):
     entitlements = types.ModuleType('app.services.subscription_entitlements')
     entitlements.require_feature = lambda vendor_id, feature: None
     monkeypatch.setitem(sys.modules, entitlements.__name__, entitlements)
+    # No active plan by default: only plans with one shared station limit cap TVs.
+    e.plan = {'terms': None, 'limit': 0}
+    commerce = types.ModuleType('app.services.subscription_commerce')
+    commerce.terms = lambda sub: sub
+    commerce.seats_used = lambda vendor_id, shared=False: e.tv.count_pc_links(vendor_id) + (e.tv.count_tv_links(vendor_id) if shared else 0)
+    plans = types.ModuleType('app.services.subscription_service')
+    plans.get_active_subscription = lambda vendor_id: e.plan['terms']
+    plans.get_vendor_pc_limit = lambda vendor_id: e.plan['limit']
+    monkeypatch.setitem(sys.modules, commerce.__name__, commerce)
+    monkeypatch.setitem(sys.modules, plans.__name__, plans)
     e.tv = _load(monkeypatch, 'app.services.console_tv', 'app/services/console_tv.py')
     controller = _load(monkeypatch, 'app.controllers.console_tv_controller', 'app/controllers/console_tv_controller.py')
     e.link_service = None
@@ -113,6 +123,33 @@ def commands(e, link_id=1):
 
 
 # ----------------------------------------------------------------- pairing
+
+def test_shared_station_limit_covers_tvs_but_old_plans_stay_unlimited(tv):
+    e = tv
+    def challenge():
+        return e.client.post('/api/kiosk/device/pairing/challenges', json={'deviceType': 'CONSOLE_TV', 'tvPlatform': 'ANDROID_TV'}).json
+    def approve(code, console_id):
+        return e.client.post('/api/vendors/1/console-devices/pairing/approve', headers=auth(vendor_token(e)),
+                             json={'pairingCode': code['pairingCode'], 'consoleId': console_id})
+    def claim(code):
+        return e.client.post(f"/api/kiosk/device/pairing/challenges/{code['challengeId']}/claim", json={'claimSecret': code['claimSecret']})
+    with e.app.app_context():
+        used = e.tv.count_pc_links(1) + e.tv.count_tv_links(1)
+    e.plan.update(terms={'shared_stations': True}, limit=used)
+    first = challenge()
+    full = approve(first, 3)
+    assert full.status_code == 409 and full.json['code'] == 'station_limit_reached'
+    e.plan['limit'] = used + 1
+    assert approve(first, 3).status_code == 200
+    # An approved code that the TV has not claimed yet already holds the last station.
+    second = challenge()
+    assert approve(second, 5).json['code'] == 'station_limit_reached'
+    assert claim(first).status_code == 200
+    assert approve(second, 5).json['code'] == 'station_limit_reached'
+    # Plans sold before the shared limit never counted TVs.
+    e.plan.update(terms={'pc_limit': 0}, limit=0)
+    assert approve(second, 5).status_code == 200
+
 
 def test_pairing_is_admin_approved_single_use_and_cafe_scoped(tv):
     e = tv

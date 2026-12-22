@@ -42,7 +42,7 @@ def get_pcs(vendor_id):
             }
             active = len(active_console_ids)
             from app.services.link_service import count_active_links
-            active = count_active_links(vendor_id)  # PC seats only; TVs excluded
+            active = count_active_links(vendor_id)  # TVs count only on shared-station plans
         except SQLAlchemyError:
             current_app.logger.exception(
                 "Active link lookup failed for vendor_id=%s, using zero links", vendor_id

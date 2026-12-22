@@ -57,7 +57,7 @@ def gateway_plan(terms):
     if row:
         return row.plan_id
     period, interval = GATEWAY_PERIOD[cycle]
-    name = f"Hash {terms['package_name']} - {terms['pc_limit']} PCs ({cycle})"
+    name = f"Hash {terms['package_name']} - {terms['pc_limit']} {commerce.station_word(terms)} ({cycle})"
     plan = gateway.create_plan(period, interval, amount, name,
                                notes={'package_code': terms['package_code'], 'billing_cycle': cycle})
     db.session.add(SubscriptionGatewayPlan(key=key, plan_id=plan['id'], billing_cycle=cycle,

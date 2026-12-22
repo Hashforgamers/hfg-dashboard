@@ -101,9 +101,14 @@ def get_subscription(vendor_id):
             db.session.rollback()
             return None
 
+    from app.services.subscription_commerce import renewable_legacy
+    from app.controllers.package_controller import public_package
     sub = get_active_subscription(vendor_id)
+    # A retired plan is hidden from the public list; only cafes that hold it still see it.
+    kept = renewable_legacy(vendor_id, sub)
+    legacy_plan = public_package(kept) if kept else None
     if not sub:
-        return jsonify({"status": "none", "has_active": False, "autopay": autopay_view(vendor_id)}), 200
+        return jsonify({"status": "none", "has_active": False, "autopay": autopay_view(vendor_id), "legacy_plan": legacy_plan}), 200
     
     is_active, _ = is_subscription_active(vendor_id)
     from app.services.subscription_commerce import terms
@@ -126,6 +131,7 @@ def get_subscription(vendor_id):
         "period_end": sub.current_period_end.isoformat(),
         "amount_paid": float(sub.unit_amount),
         "commercial_terms": purchased,
+        "legacy_plan": legacy_plan,
         "active_links": linked,
         "remaining_capacity": max(0,purchased["pc_limit"]-linked),
         "paid_through": paid_through(sub).isoformat(),
@@ -148,9 +154,11 @@ def check_subscription_status(vendor_id):
         .first()
     )
 
-    from app.services.subscription_commerce import terms
+    from app.services.subscription_commerce import FEATURES, terms
     payload = {
         "entitlements": terms(sub)["entitlements"] if sub else [],
+        # Every feature this server can switch on or off, so the dashboard never locks one it does not know.
+        "gated_features": list(FEATURES),
         "is_active": is_active,
         "locked": not is_active,
         "message": "Subscription expired. Please renew to continue." if not is_active else "Active",

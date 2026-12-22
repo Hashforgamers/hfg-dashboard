@@ -240,7 +240,7 @@ def test_add_pcs_preserves_purchased_plan_after_catalog_change(commerce):
     quote=response.json
     assert quote['terms']['pc_limit']==7
     assert quote['terms']['recurring_paise']==29800
-    assert quote['terms']['entitlements']==['kiosk','pricing']
+    assert quote['terms']['entitlements']==['kiosk','pricing','insights','marketing']
     assert quote['period_end']==q['period_end']
     assert 0 < quote['amount_paise'] <= 19800
 

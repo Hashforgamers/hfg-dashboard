@@ -6,7 +6,7 @@ from flask import Blueprint, jsonify, current_app, request
 from app.models.package import Package
 from app.models.subscription import Subscription
 from app.services.subscription_service import get_package_price
-from app.services.subscription_commerce import FEATURES
+from app.services.subscription_commerce import FEATURES, PLAN_VERSION, plan_entitlements, plan_version
 from app.services.pricing_math import money
 from app.extension.extensions import db
 
@@ -44,8 +44,36 @@ def _serialize_package(pkg: Package) -> dict:
         "plan_features": plan_features,
         "features": plan_features,
         "raw_features": features,
-        "entitlements": features.get("entitlements", list(FEATURES)),
+        "entitlements": plan_entitlements(features),
         "extra_pc_monthly": features.get("extra_pc_monthly", 0),
+        "tagline": features.get("tagline") or "",
+        "popular": bool(features.get("popular")),
+        "legacy": bool(features.get("legacy")),
+        "shared_stations": bool(features.get("shared_stations")),
+        "sort_order": int(features.get("sort_order") or 100),
+    }
+
+
+def public_package(pkg: Package) -> dict:
+    features = pkg.features or {}
+    try:
+        price = get_package_price(pkg.code)
+    except ValueError:
+        # Fallback for packages without price
+        price = 0.0
+    shared = bool(features.get("shared_stations"))
+    return {
+        "id": pkg.id,
+        "code": pkg.code,
+        "name": pkg.name,
+        "pc_limit": pkg.pc_limit,
+        "price": price,
+        "original_price": float(features.get('price_inr', 0) or 0),
+        "is_custom": pkg.is_custom,
+        "is_free": price == 0,
+        "legacy": bool(features.get("legacy")),
+        "features": dict(features, entitlements=plan_entitlements(features)),
+        "description": f"Manage up to {pkg.pc_limit} {'PCs and consoles, in any mix' if shared else 'PCs/Consoles'}"
     }
 
 
@@ -59,28 +87,10 @@ def list_packages():
     
     dev_mode = current_app.config.get('SUBSCRIPTION_DEV_MODE', False)
     
-    result = []
-    for pkg in packages:
-        # ✅ Use the service function for consistency
-        try:
-            price = get_package_price(pkg.code)
-        except ValueError:
-            # Fallback for packages without price
-            price = 0.0
-        
-        result.append({
-            "id": pkg.id,
-            "code": pkg.code,
-            "name": pkg.name,
-            "pc_limit": pkg.pc_limit,
-            "price": price,
-            "original_price": float(pkg.features.get('price_inr', 0)),
-            "is_custom": pkg.is_custom,
-            "is_free": price == 0,
-            "features": dict(pkg.features or {}, entitlements=(pkg.features or {}).get("entitlements",list(FEATURES))),
-            "description": f"Manage up to {pkg.pc_limit} PCs/Consoles"
-        })
-    
+    packages = [pkg for pkg in packages if not (pkg.features or {}).get('legacy')]
+    packages.sort(key=lambda pkg: (int((pkg.features or {}).get('sort_order') or 100), pkg.id))
+    result = [public_package(pkg) for pkg in packages]
+
     return jsonify({
         "packages": result,
         "dev_mode": dev_mode,
@@ -160,11 +170,25 @@ def upsert_admin_catalog():
             descriptions=item.get('features',item.get('plan_features',f.get('plan_features',[])))
             if not isinstance(descriptions,list) or len(descriptions)>50 or any(not isinstance(v,str) or len(v)>200 for v in descriptions):
                 raise ValueError('Features must be up to 50 short descriptions')
-            entitlements=item.get('entitlements',f.get('entitlements',list(FEATURES)))
+            if not package.id and 'plan_version' not in f: f['plan_version']=PLAN_VERSION
+            tagline=item.get('tagline',f.get('tagline') or '')
+            if not isinstance(tagline,str) or len(tagline)>120: raise ValueError('Tagline must be up to 120 characters')
+            if tagline or 'tagline' in f: f['tagline']=tagline.strip()
+            for flag in ('popular','legacy','shared_stations'):
+                if flag in item:
+                    if type(item[flag]) is not bool: raise ValueError(f'{flag} must be true or false')
+                    if item[flag] or flag in f: f[flag]=item[flag]
+            if 'sort_order' in item:
+                if type(item['sort_order']) is not int or not 0<=item['sort_order']<=1000: raise ValueError('Order must be a whole number from 0 to 1000')
+                f['sort_order']=item['sort_order']
+            if f.get('shared_stations') and plan_version(f)<PLAN_VERSION: raise ValueError('Older plans cannot share one station limit; create a new plan instead')
+            entitlements=item.get('entitlements',plan_entitlements(f))
             if not isinstance(entitlements,list) or any(not isinstance(v,str) or v not in FEATURES for v in entitlements):
                 raise ValueError('Unknown dashboard feature')
             f.update(plan_features=descriptions,entitlements=sorted(set(entitlements)))
             if 'onboarding_offer' in item: f['onboarding_offer']=item['onboarding_offer']
+            if f.get('price_inr') and any(f.get(key) is not None and f[key]>f['price_inr']*months for key,months in (('quarterly_price_inr',3),('yearly_price_inr',12))):
+                raise ValueError(f'{name}: the 3 month and yearly prices cannot be more than paying monthly')
             package.name=name;package.pc_limit=limit;package.active=enabled;package.features=f
             changed+=1
         db.session.commit()

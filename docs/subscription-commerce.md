@@ -11,7 +11,22 @@ Open Account settings → Subscription Details → **Current plan · Upgrade · 
 5. Open the immutable payment invoice from Payments & invoices; use the browser's Print / Save as PDF action.
 6. If checkout was interrupted, use Resume payment or Check payment. These reuse the same purchase/order; they do not create another order.
 
-Paid plans renew automatically with **autopay** (Razorpay Subscriptions: UPI AutoPay, card or net-banking eMandate); see *Automatic renewals* below. Paying once is still available and does not renew. One-time renewals extend the remaining period rather than throwing away unused days. Mid-period upgrades/additional PCs retain the end date and charge the positive price difference multiplied by remaining time / the original billing-cycle duration, rounded once to paise. Prepaid renewal time is included in the remaining time. Same-cycle upgrades cannot remove purchased features or PC capacity. Downgrades and billing-cycle changes during an active period require Hash support; after expiry a new plan/cycle can be selected.
+Paid plans renew automatically with **autopay** (Razorpay Subscriptions: UPI AutoPay, card or net-banking eMandate); see *Automatic renewals* below. Paying once is still available and does not renew. One-time renewals extend the remaining period rather than throwing away unused days. Mid-period upgrades/additional PCs retain the end date and charge the positive price difference multiplied by remaining time / the original billing-cycle duration, rounded once to paise. Prepaid renewal time is included in the remaining time. Same-cycle upgrades cannot remove purchased features or PC capacity. Downgrades and moves to a shorter billing period during an active period require Hash support; after expiry a new plan/cycle can be selected.
+
+### Plans sold from 2027
+
+| | Starter `hash_starter` | Growth `hash_growth` | Pro `hash_pro` |
+|---|---|---|---|
+| Monthly / 3 months / yearly (INR) | 1,499 / 3,999 / 11,999 | 2,999 / 7,499 / 23,999 | 5,999 / 13,999 / 41,999 |
+| Stations included | 5 | 15 | 40 |
+| Extra station per month | 149 | 119 | 99 |
+
+* `sql/20261222_plans_2027.sql` creates them and makes them live; run it after this service is deployed. `sql/20261222_plans_2027_rollback.sql` undoes it.
+* A **station** is a linked PC or a paired console TV (`shared_stations`). Older plans count PCs only and keep TVs free.
+* `insights` (owner analytics) and `marketing` (Instagram, Meta ads) are sold separately. Plans from before 2027 have no `plan_version` and still include both.
+* Older plans are flagged `legacy`: hidden from the public list, but a cafe on one can keep renewing it at its price, up to 30 days after it ends.
+* A cafe can move the same plan to a longer billing period; the longer period starts when the paid one ends.
+* Moving from an older plan to a new one may drop features. The preview lists them in `dropped_features`.
 
 Base plan prices support monthly, quarterly and yearly amounts. Extra-PC prices are monthly per PC and are multiplied by the number of months in the selected cycle. The configured totals are used directly; this implementation does not infer GST or fabricate a tax breakdown.
 

@@ -14,6 +14,8 @@ RULES = [
  (r'/api/vendor/(\d+)/passes', 'passes'),
  (r'/api/vendor/(\d+)/(?:knowYourGamer/stats|payment-methods/stats)', 'analytics'),
  (r'/api/transactionReport/(\d+)', 'analytics'),
+ (r'/api/cafe/(\d+)/(?:analytics|insights)', 'insights'),
+ (r'/api/vendors/(\d+)/instagram', 'marketing'),
 ]
 
 def require_feature(vendor_id,feature):
@@ -36,4 +38,5 @@ def enforce_entitlements():
     for pattern,feature in RULES:
         match=re.match(pattern+'(?:/|$)',request.path)
         if not match: continue
+        if feature=='marketing' and request.method=='DELETE': continue  # disconnecting an account is always allowed
         return require_feature(int(match[1]),feature)
