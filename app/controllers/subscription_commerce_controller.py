@@ -165,6 +165,10 @@ def invoice(vendor_id,checkout_id):
             'Period start':snapshot['period_start'],'Period end':snapshot['period_end'],
             'Payment reference':row.payment_id or ('No payment required' if paid else 'Not paid'),
             'Details':snapshot.get('activation_error') or snapshot['description'],'Total (INR)':f"{snapshot['amount_paise']/100:.2f}"}
+    full=snapshot.get('list_amount_paise') or 0
+    if terms.get('discount') and full>snapshot['amount_paise']:
+        total=fields.pop('Total (INR)')
+        fields.update({'Regular price (INR)':f"{full/100:.2f}",f"Discount ({terms['discount']['label']})":f"-{(full-snapshot['amount_paise'])/100:.2f}",'Total (INR)':total})
     lines=''.join(f'<tr><th>{escape(str(k))}</th><td>{escape(str(v))}</td></tr>' for k,v in fields.items())
     html=f'''<!doctype html><html><head><meta charset="utf-8"><title>{escape(title)}</title>
     <style>body{{font:16px Arial;margin:40px;color:#172033}}table{{border-collapse:collapse;width:100%;max-width:800px}}td,th{{text-align:left;padding:12px;border-bottom:1px solid #ddd}}@media print{{button{{display:none}}}}</style></head>

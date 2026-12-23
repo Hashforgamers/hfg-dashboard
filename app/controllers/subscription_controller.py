@@ -119,7 +119,8 @@ def choose_to_keep_plan(vendor_id):
 @bp_subs.get('/')
 def get_subscription(vendor_id):
     """Get current subscription status for vendor"""
-    from app.services.subscription_commerce import paid_through, live_mandate
+    from app.services.subscription_commerce import paid_through, live_mandate, next_amount
+    from app.services import subscription_discount as discounts
     from app.services import subscription_autopay
 
     def autopay_view(vid):
@@ -136,8 +137,9 @@ def get_subscription(vendor_id):
     # A retired plan is hidden from the public list; only cafes that hold it still see it.
     kept = renewable_legacy(vendor_id, sub)
     legacy_plan = public_package(kept) if kept else None
+    discount = discounts.public(discounts.current(vendor_id))
     if not sub:
-        return jsonify({"status": "none", "has_active": False, "autopay": autopay_view(vendor_id), "legacy_plan": legacy_plan}), 200
+        return jsonify({"status": "none", "has_active": False, "discount": discount, "autopay": autopay_view(vendor_id), "legacy_plan": legacy_plan}), 200
     
     is_active, _ = is_subscription_active(vendor_id)
     from app.services.subscription_commerce import terms
@@ -165,6 +167,8 @@ def get_subscription(vendor_id):
         "remaining_capacity": max(0,purchased["pc_limit"]-linked),
         "paid_through": paid_through(sub).isoformat(),
         "autopay": autopay_view(vendor_id),
+        "next_amount_paise": next_amount(sub),
+        "discount": discount,
     }), 200
 
 

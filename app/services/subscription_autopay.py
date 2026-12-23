@@ -26,6 +26,7 @@ from app.models.subscription_mandate import SubscriptionMandate, SubscriptionGat
 from app.models.vendor import Vendor
 from app.services import razorpay_service as gateway
 from app.services import subscription_commerce as commerce
+from app.services import subscription_discount as discounts
 from app.services.subscription_service import get_active_subscription, _as_utc
 
 LIVE = ('authenticated', 'active', 'pending')
@@ -51,7 +52,7 @@ def from_unix(value):
 
 def gateway_plan(terms):
     cycle = terms['billing_cycle']
-    amount = int(terms['recurring_paise'])
+    amount = discounts.charge(terms)
     key = f"{cycle}:{amount}:{terms['package_code']}:{terms['pc_limit']}"[:160]
     row = db.session.get(SubscriptionGatewayPlan, key)
     if row:
@@ -110,15 +111,25 @@ def start(row):
     action = snapshot['action']
     if action not in ('new', 'renew', 'upgrade'):
         raise ValueError('Autopay is not available for this purchase')
-    if int(terms['recurring_paise']) < 100:
+    if discounts.charge(terms) < 100:
         raise ValueError('Autopay is only available for paid plans')
     if action != 'new' and not current:
         raise ValueError('Subscription changed since this preview. Generate a new preview.')
+    count = TOTAL_COUNT[terms['billing_cycle']]
+    discount = discounts.by_terms(terms)
+    if discount and discounts.remaining(discount) is not None:
+        # Razorpay cannot raise the price by itself, so autopay ends with the discount.
+        left = discounts.remaining(discount)
+        if left < 1:
+            raise ValueError('This discount has ended. Review a fresh preview.')
+        if left == 1 and not commerce.live_mandate(row.vendor_id):
+            raise ValueError('This discount is for one payment. Pay once, then turn on autopay at the regular price.')
+        count = min(count, left)
     now = utcnow()
     cycle = terms['billing_cycle']
     payload = {
         'plan_id': gateway_plan(terms),
-        'total_count': TOTAL_COUNT[cycle],
+        'total_count': count,
         'quantity': 1,
         'customer_notify': 1,
         'notes': {'purpose': 'subscription_autopay', 'checkout_id': row.id, 'vendor_id': str(row.vendor_id)},
@@ -143,7 +154,7 @@ def start(row):
         subscription_id=current.id if current else None,
         gateway_subscription_id=created['id'], gateway_plan_id=payload['plan_id'],
         kind=action, status=created.get('status') or 'created', billing_cycle=cycle,
-        amount_paise=int(terms['recurring_paise']), upfront_paise=upfront, terms=terms,
+        amount_paise=discounts.charge(terms), upfront_paise=upfront, terms=terms,
         start_at=start_at, short_url=created.get('short_url'), created_at=now, updated_at=now)
     db.session.add(mandate)
     row.state = 'mandate_pending'
@@ -155,6 +166,7 @@ def _receipt(mandate, sub, payment, period_start, period_end, description, error
     now = utcnow()
     vendor = db.session.get(Vendor, mandate.vendor_id)
     snapshot = dict(terms=mandate.terms, action='autopay_renewal', amount_paise=int(payment['amount']), currency='INR',
+                    list_amount_paise=int(mandate.terms.get('recurring_paise') or payment['amount']),
                     period_start=period_start.isoformat(), period_end=period_end.isoformat(),
                     base_subscription_id=sub.id if sub else None, base_period_end=None,
                     customer=dict(vendor_id=mandate.vendor_id, cafe_name=vendor.cafe_name if vendor else ''),
@@ -175,7 +187,7 @@ def _package_id(mandate):
 
 
 def _extend(sub, mandate, period_start, period_end):
-    saved = commerce.terms(sub)
+    saved = discounts.strip(commerce.terms(sub))
     paid = max(commerce.paid_through(sub), period_end)
     saved.update(mandate.terms)
     saved['paid_through'] = paid.isoformat()
@@ -218,6 +230,7 @@ def apply_charge(mandate, payment, period_start, period_end):
                      error='The plan was changed by Hash while autopay was on; Hash will review this debit')
             return
     _extend(sub, mandate, period_start, period_end)
+    discounts.consume(mandate.terms)
     sub.unit_amount = int(payment['amount']) / 100
     if checkout.state in ('mandate_pending', 'mandate') and mandate.kind in ('new', 'renew'):
         # The purchase the cafe reviewed becomes the invoice for its first debit.
@@ -361,6 +374,8 @@ def sync(mandate, entity=None):
         mandate.last_error = 'The last automatic debit failed. Razorpay will retry it.'
     elif status == 'halted':
         mandate.last_error = 'Automatic debits stopped after repeated failures.'
+    elif status == 'completed' and mandate.terms.get('discount'):
+        mandate.last_error = 'Your discounted payments are complete, so autopay has ended. Turn it on again to renew at the regular price.'
     elif status in ('active', 'authenticated'):
         mandate.last_error = None
     db.session.commit()

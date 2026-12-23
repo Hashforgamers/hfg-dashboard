@@ -12,6 +12,7 @@ from app.models.vendor import Vendor
 from app.models.console_link_session import ConsoleLinkSession
 from app.services.subscription_service import get_active_subscription, _as_utc, get_package_price_for_cycle
 from app.services.pricing_math import money
+from app.services import subscription_discount as discounts
 
 FEATURES = {'kiosk':'PC kiosk', 'pricing':'Console pricing', 'cafe_wallet':'Cafe wallet',
             'passes':'Passes', 'food':'Food and extras', 'analytics':'Analytics',
@@ -101,9 +102,14 @@ def plan_notice(vendor_id, sub):
     charge = (mandate.charge_at or mandate.start_at) if mandate else None
     return dict(package_code=package.code, package_name=saved['package_name'], can_keep=can_keep,
                 kept=can_keep and choice.get('choice')=='keep' and choice.get('package_code')==package.code,
-                recurring_paise=int(mandate.amount_paise if mandate else saved.get('recurring_paise') or 0),
+                recurring_paise=int(mandate.amount_paise) if mandate else next_amount(sub),
                 billing_cycle=saved.get('billing_cycle'), autopay=bool(mandate),
                 renews_at=_as_utc(charge or paid_through(sub)).isoformat())
+
+
+def next_amount(sub):
+    """What the cafe pays for its next period if it renews by itself."""
+    return discounts.charge(discounts.apply(sub.vendor_id,terms(sub)))
 
 
 def keep_plan(vendor_id):
@@ -178,7 +184,7 @@ def preview(vendor_id, data):
         if cycle not in CYCLES: raise ValueError('Invalid existing billing cycle')
         # Preserve purchased capacity, features and base price even if the catalog changed.
         recurring = old['recurring_paise'] + paise(extra_price)*extra*CYCLES[cycle]
-        target = dict(old, pc_limit=old['pc_limit']+extra,
+        target = dict(discounts.strip(old), pc_limit=old['pc_limit']+extra,
                       extra_pcs=old.get('extra_pcs',0)+extra,
                       recurring_paise=recurring, extra_pc_monthly=float(extra_price))
     if target['pc_limit']>10000: raise ValueError('Total PC capacity cannot exceed 10000')
@@ -227,7 +233,14 @@ def preview(vendor_id, data):
             target['cycle_end']=cycle_end.isoformat()
     target.setdefault('cycle_start',start.isoformat())
     target.setdefault('cycle_end',end.isoformat())
-    snapshot=dict(terms=target,action=action,cycle_changed=bool(current and action=='renew' and cycle!=terms(current)['billing_cycle']),
+    # Everything above compares catalog prices; a sales discount only changes what is charged.
+    target=discounts.apply(vendor_id,target); full_charge=charge
+    if target.get('discounted_paise'):
+        charge=max(discounts.scale(charge,target),100)
+        # A plan at one price cannot debit a different one later, so a single discounted payment is
+        # paid once and autopay is turned on afterwards at the normal price.
+        target['discount']['autopay']=target['discount']['payments_left']!=1 or live_mandate(vendor_id) is not None
+    snapshot=dict(terms=target,action=action,list_amount_paise=full_charge,cycle_changed=bool(current and action=='renew' and cycle!=terms(current)['billing_cycle']),
                   dropped_features=dropped,amount_paise=charge,currency='INR',
                   period_start=start.isoformat(),period_end=end.isoformat(),base_subscription_id=current.id if current else None,
                   base_period_end=current.current_period_end.isoformat() if current else None,
@@ -291,7 +304,7 @@ def activate(row, payment=None, order_bound=True):
     if action=='renew' and current:
         # Extend the current entitlement; the invoice separately records the purchased future period.
         sub=current;sub.current_period_end=billing_datetime(row.snapshot['period_end'])
-        saved=terms(sub);saved.setdefault('cycle_start',_as_utc(sub.current_period_start).isoformat());saved.setdefault('cycle_end',row.snapshot['base_period_end']);saved['recurring_paise']=target['recurring_paise'];saved['billing_cycle']=target['billing_cycle'];saved['paid_through']=row.snapshot['period_end']
+        saved=discounts.strip(terms(sub));saved.update({key:target[key] for key in discounts.KEYS if key in target});saved.setdefault('cycle_start',_as_utc(sub.current_period_start).isoformat());saved.setdefault('cycle_end',row.snapshot['base_period_end']);saved['recurring_paise']=target['recurring_paise'];saved['billing_cycle']=target['billing_cycle'];saved['paid_through']=row.snapshot['period_end']
         if row.snapshot.get('cycle_changed'):
             # Later upgrades are prorated over the new, longer cycle.
             saved['cycle_start']=row.snapshot['period_start'];saved['cycle_end']=row.snapshot['period_end']
@@ -306,6 +319,7 @@ def activate(row, payment=None, order_bound=True):
             unit_amount=Decimal(row.snapshot['amount_paise'])/100,currency='INR',
             external_ref=payment['id'] if payment else 'free:'+row.id,commercial_terms=target)
         db.session.add(sub);db.session.flush()
+    if action!='upgrade': discounts.consume(target)  # an upgrade pays for part of a period, not a whole one
     row.subscription_id=sub.id;row.payment_id=payment['id'] if payment else None;row.paid_at=now;row.state='paid'
     db.session.commit()
     return row
