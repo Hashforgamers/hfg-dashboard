@@ -6,7 +6,7 @@ Adds three things on top of app/services/pc_remote.py (which keeps the allow-lis
   idle / launching / playing, the game and the foreground app) whenever it changes and
   every 60 s while a game runs. The PCs list shows it live. Kiosks that don't report it
   yet get a best guess from the running programs in their last inventory.
-* **Remote desktop.** A manager/owner opens a session on a PC: the dashboard and the PC
+* **Remote desktop.** Anyone whose role has ``pc.control`` in Team Access opens a session on a PC: the dashboard and the PC
   connect with WebRTC (screen video PC -> admin, mouse/keyboard/clipboard/files admin -> PC
   on data channels). On the cafe LAN the media goes straight between the admin PC and the
   gaming PC; this server only relays the handshake (offer/answer/ICE candidates), enforces
@@ -43,14 +43,15 @@ DASHBOARD_ACTIVITY_EVENT = 'pc.activity.updated'
 DASHBOARD_TRANSFER_EVENT = 'pc.file_transfer.updated'
 
 MODES = {
-    # mode: (label, minimum role)
-    'view': ('Watch screen live', 'staff'),
-    'control': ('Remote control', 'manager'),
-    'files': ('Send files', 'manager'),
+    # mode: (label, needs the pc.control permission)
+    'view': ('Watch screen live', False),
+    'control': ('Remote control', True),
+    'files': ('Send files', True),
 }
 ROLE_RANK = {'staff': 1, 'manager': 2, 'owner': 3}
 # Full access (kiosk steps aside: no lock screen, session QR or PIN) needs at least this role.
 UNLOCK_ROLE = 'manager'
+NO_CONTROL = 'Your role can\'t {}. The owner can turn on "PC Remote Control & Files" in Team Access.'
 ACTIVITY_STATES = ('idle', 'launching', 'playing', 'session', 'screensaver', 'locked')
 STORES = ('steam', 'epic', 'riot', 'battlenet', 'ea_app', 'ubisoft', 'gog', 'xbox', 'rockstar', 'local')
 DESTS = {
@@ -368,16 +369,16 @@ def _kiosk_request(row, names=None):
             'expires_at': stamp(row['expires_at']), 'server_time': stamp(utcnow())}
 
 
-def start_session(vendor_id, actor, role, data):
+def start_session(vendor_id, actor, role, data, can_control):
     require_ready()
     if not isinstance(data, dict):
         raise CafeError('Supply a JSON object')
     mode = data.get('mode', 'control')
     if mode not in MODES:
         raise CafeError('mode must be control, view or files')
-    label, minimum = MODES[mode]
-    if not role_allows(role, minimum):
-        raise CafeError(f'Only a {minimum} or above can use "{label}"', 403)
+    label, needs_control = MODES[mode]
+    if needs_control and not can_control:
+        raise CafeError(NO_CONTROL.format('send files to PCs' if mode == 'files' else 'control PCs'), 403)
     console_id = data.get('console_id')
     if type(console_id) is not int:
         raise CafeError('console_id must be a PC id')
@@ -622,11 +623,11 @@ def _safe_name(value, name='name', limit=200, required=True):
     return value
 
 
-def create_transfer(vendor_id, actor, role, data):
+def create_transfer(vendor_id, actor, role, data, can_control):
     """Registers one file before the dashboard sends it on the session's data channel."""
     require_ready()
-    if not role_allows(role, 'manager'):
-        raise CafeError('Only a manager or above can send files to a PC', 403)
+    if not can_control:
+        raise CafeError(NO_CONTROL.format('send files to PCs'), 403)
     if not isinstance(data, dict):
         raise CafeError('Supply a JSON object')
     row = _own_session(vendor_id, data.get('session_id'), actor, role)

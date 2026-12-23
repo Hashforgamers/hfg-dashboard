@@ -426,12 +426,27 @@ def reset_permissions(vendor_id: int):
     return jsonify({"matrix": matrix}), 200
 
 
+@bp_access.get("/session")
+@jwt_required()
+def current_staff_session(vendor_id: int):
+    """What the signed-in person may do right now; the dashboard renews its token when this differs."""
+    from app.controllers.cafe_wallet_controller import staff_session
+    from app.services.cafe_wallet_service import CafeError
+    try:
+        actor, role = staff_session(vendor_id)
+    except CafeError as error:
+        db.session.rollback()
+        return jsonify(error=error.message), error.status
+    return jsonify(vendor_id=vendor_id, staff={
+        **actor, "role": role, "permissions": sorted(get_role_permissions(vendor_id).get(role, []))}), 200
+
+
 @bp_access.post("/session/refresh")
 @jwt_required()
 def refresh_staff_session(vendor_id: int):
     from datetime import datetime
     from app.models.cafe_wallet import CafeStaffSession
-    from app.controllers.cafe_wallet_controller import staff_actor
+    from app.controllers.cafe_wallet_controller import staff_session
 
     claims = get_jwt()
     # Lock the same row used by logout and expiry before checking its status.
@@ -440,7 +455,9 @@ def refresh_staff_session(vendor_id: int):
         return jsonify(error="Unlock your staff session again"), 401
     from app.services.cafe_wallet_service import CafeError
     try:
-        actor = staff_actor(vendor_id, 'dashboard.view')
+        # Any active member may renew: requiring a page permission here would sign people out
+        # whenever the owner turns that page off for their role.
+        actor, _role = staff_session(vendor_id)
     except CafeError as error:
         db.session.rollback()
         return jsonify(error=error.message), error.status

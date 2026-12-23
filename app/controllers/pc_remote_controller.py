@@ -1,7 +1,8 @@
 """PC remote management API (PCs, PC Games, Screen wall in hash-dashboard).
 
 Cafe routes: named staff session with ``gaming.manage``; each action also needs a
-minimum role (see app/services/pc_remote.py). Kiosk routes: the PC's link
+minimum role (see app/services/pc_remote.py), and remote control / sending files need
+``pc.control`` (Team Access). Kiosk routes: the PC's link
 ``session_token`` (same bearer as /api/kiosk/session).
 """
 from flask import Blueprint, Response, jsonify, request
@@ -52,20 +53,26 @@ def _cafe(vendor_id):
     return actor, _role(vendor_id)
 
 
+def _can_control(vendor_id, role):
+    """Team Access > "PC Remote Control & Files" for this role."""
+    from app.services.rbac_service import get_role_permissions
+    return 'pc.control' in get_role_permissions(vendor_id).get(role, [])
+
+
 # ---- dashboard
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-fleet')
 @jwt_required()
 def fleet(vendor_id):
     _actor, role = _cafe(vendor_id)
-    return jsonify(service.fleet(vendor_id, role))
+    return jsonify(service.fleet(vendor_id, role, _can_control(vendor_id, role)))
 
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-actions')
 @jwt_required()
 def actions(vendor_id):
     _actor, role = _cafe(vendor_id)
-    return jsonify(service.catalog(role))
+    return jsonify(service.catalog(role, _can_control(vendor_id, role)))
 
 
 @bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-commands')
@@ -204,7 +211,7 @@ pc_control = _Control()
 @jwt_required()
 def start_remote_session(vendor_id):
     actor, role = _cafe(vendor_id)
-    return jsonify(pc_control.start_session(vendor_id, actor, role, _body())), 201
+    return jsonify(pc_control.start_session(vendor_id, actor, role, _body(), _can_control(vendor_id, role))), 201
 
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-remote-sessions')
@@ -234,7 +241,7 @@ def end_remote_session(vendor_id, session_id):
 @jwt_required()
 def create_file_transfer(vendor_id):
     actor, role = _cafe(vendor_id)
-    return jsonify(pc_control.create_transfer(vendor_id, actor, role, _body())), 201
+    return jsonify(pc_control.create_transfer(vendor_id, actor, role, _body(), _can_control(vendor_id, role))), 201
 
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-file-transfers')
