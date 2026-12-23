@@ -9,6 +9,8 @@ from flask import Flask, jsonify
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import func, text
 
+from app.services import saved_gamers as saved_gamers_module
+from app.services.saved_gamers import saved_gamers
 from app.services.squad_gamers import friend_visits, players_by_booking
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,12 +67,14 @@ def api():
         route.decorator_list = []
     scope = dict(db=db, User=User, Slot=Slot, AvailableGame=AvailableGame, Booking=Booking, Transaction=Transaction,
                  jsonify=jsonify, text=text, current_app=app, datetime=datetime, date=date, timedelta=timedelta,
-                 func=func, friend_visits=friend_visits, players_by_booking=players_by_booking)
+                 func=func, saved_gamers=saved_gamers, friend_visits=friend_visits, players_by_booking=players_by_booking)
     exec(compile(ast.Module(body=routes, type_ignores=[]), 'routes.py', 'exec'), scope)
     app.add_url_rule('/vendor/<int:vendor_id>/knowYourGamer/<int:user_id>', view_func=scope['get_gamer_profile'])
     app.add_url_rule('/vendor/<int:vendor_id>/knowYourGamer/stats', view_func=scope['get_your_gamers_stats'])
     app.add_url_rule('/vendor/<int:vendor_id>/knowYourGamer', view_func=scope['get_your_gamers'])
+    saved_gamers_module._ready = False
     with app.app_context():
+        db.session.execute(text('DROP TABLE IF EXISTS cafe_member_profiles'))
         db.drop_all()
         db.create_all()
         db.session.add_all([
@@ -163,3 +167,48 @@ def test_gamers_list_includes_friends(squad):
     assert (rows['Vihan']['totalSlots'], rows['Vihan']['totalAmount'], rows['Vihan']['averagePerSlot'], rows['Vihan']['contact']) == (1, 0, 0, '8888888888')
     assert (rows['Riya']['totalSlots'], rows['Riya']['totalAmount'], rows['Riya']['averagePerSlot']) == (3, 350, 117)
     assert 'paidSlots' not in rows['Riya']
+
+
+@pytest.fixture
+def saved(squad):
+    """Karan was saved at cafe 1's desk and hasn't played; his Hash account has an email the desk didn't type."""
+    squad.db.session.execute(text('''CREATE TABLE cafe_member_profiles (vendor_id int, user_id int, phone varchar(10),
+        email varchar(254), created_at timestamp)'''))
+    squad.db.session.add_all([squad.Contact(id=3, phone='+917777777777', email='private@example.test'), squad.User(id=2003, name='Karan', contact_id=3)])
+    squad.db.session.flush()
+    squad.db.session.execute(text("INSERT INTO cafe_member_profiles VALUES (1,2003,'7777777777',NULL,'2026-12-23'),(1,2001,NULL,NULL,'2026-12-01')"))
+    squad.db.session.commit()
+    return squad
+
+
+def _on(api, day):
+    """Fix today's date for the stats' "this month"."""
+    class Now(datetime):
+        @classmethod
+        def utcnow(cls):
+            return cls(*day)
+    api.scope['datetime'] = Now
+
+
+@pytest.mark.skipif(not os.getenv('GAMERS_TEST_URI'), reason='casting a timestamp to a date needs Postgres')
+def test_gamer_saved_at_the_desk_is_listed_before_playing(saved):
+    rows = {r['name']: r for r in saved.client.get('/vendor/1/knowYourGamer').json}
+    assert set(rows) == {'Riya', 'Vihan', 'Karan'}
+    karan = rows['Karan']
+    assert (karan['contact'], karan['totalSlots'], karan['totalAmount'], karan['netRevenue']) == ('7777777777', 0, 0, 0)
+    assert karan['lastVisit'] is None and karan['addedOn'] == '2026-12-23'
+    assert rows['Riya']['totalSlots'] == 3 and 'addedOn' not in rows['Riya']
+    profile = saved.client.get('/vendor/1/knowYourGamer/2003').json
+    assert profile['history'] == [] and profile['added_on'] == '2026-12-23' and profile['summary']['last_visit'] is None
+    assert profile['phone'] == '7777777777' and profile['email'] is None
+    assert saved.client.get('/vendor/2/knowYourGamer/2003').status_code == 404
+    _on(saved, (2026, 12, 24))
+    assert saved.client.get('/vendor/1/knowYourGamer/stats').json['totalGamers'] == 3
+
+
+@pytest.mark.skipif(not os.getenv('GAMERS_TEST_URI'), reason='casting a timestamp to a date needs Postgres')
+def test_new_cafe_with_only_saved_gamers_has_a_list(saved):
+    saved.db.session.execute(text("INSERT INTO cafe_member_profiles VALUES (5,2003,'7777777777',NULL,'2026-12-23')"))
+    saved.db.session.commit()
+    assert [r['name'] for r in saved.client.get('/vendor/5/knowYourGamer').json] == ['Karan']
+    assert saved.client.get('/vendor/6/knowYourGamer').json == []
