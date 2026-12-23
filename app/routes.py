@@ -448,11 +448,18 @@ def _group_checkout_transactions(rows):
         if len(charges) == 1 or len(booking_ids) != len(charges):
             result.extend(charges)
             continue
-        summary = dict(charges[0], bookingId=min(booking_ids))
+        summary = dict(charges[0], bookingId=min(booking_ids),
+                       transactionIds=[tx_id for charge in charges for tx_id in charge["transactionIds"]])
         for field in money_fields:
             summary[field] = round(fsum(float(charge[field] or 0) for charge in charges), 2)
         result.append(summary)
     return result
+
+
+def _split_of(txn):
+    """The payment this row was split from: hfg-booking stores each way of paying as its own row."""
+    root = str(getattr(txn, "reference_id", None) or "").partition("split:")
+    return int(root[2]) if not root[0] and root[1] and root[2].isdigit() else None
 
 
 def _settlement_fields(amount, app_fee, use_case, mode, status, source):
@@ -620,6 +627,8 @@ def _transaction_report_row(txn, user_name):
 
     return {
         "id": txn.id,
+        "transactionIds": [txn.id],  # what Edit payment changes; a grouped charge lists all of them
+        "splitOf": _split_of(txn),
         "bookingId": txn.booking_id,
         "slotDate": stamp_date,
         "playDate": txn.booked_date.isoformat() if txn.booked_date else None,

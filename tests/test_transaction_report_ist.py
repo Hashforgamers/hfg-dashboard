@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS', '_settlement_fields'}
+NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS', '_settlement_fields', '_group_checkout_transactions', '_split_of'}
 _spec = importlib.util.spec_from_file_location('settlement_math', ROOT / 'app/services/settlement_math.py')
 settlement_math = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(settlement_math)
@@ -38,6 +38,26 @@ def test_report_rows_say_who_collected_the_money():
                       'collectedBy': 'hash', 'hashOwesCafe': 490}
     cash = h['_settlement_fields'](15, 0, 'cash', 'cash', 'completed', 'dashboard')
     assert cash['collectedBy'] == 'cafe' and cash['hashOwesCafe'] == 0
+
+
+def test_grouped_charge_lists_every_payment_behind_it():
+    h = helpers()
+    fields = ('userId', 'slotDate', 'playDate', 'modeOfPayment', 'paymentUseCase', 'settlementStatus', 'sourceChannel', 'staffId', 'gstRate')
+    money = ('amount', 'originalAmount', 'discountedAmount', 'baseAmount', 'mealsAmount', 'controllerAmount', 'waiveOffAmount',
+             'appFeeAmount', 'netAmount', 'taxableAmount', 'cgstAmount', 'sgstAmount', 'igstAmount', 'totalWithTax', 'hashOwesCafe')
+
+    def charge(tx_id, booking_id, mode='cash'):
+        return ({**dict.fromkeys(fields), **dict.fromkeys(money, 50), 'id': tx_id, 'transactionIds': [tx_id],
+                 'bookingId': booking_id, 'bookingType': 'direct', 'modeOfPayment': mode}, 900, 3)
+    grouped, upi = h['_group_checkout_transactions']([charge(1, 10), charge(2, 11), charge(3, 11, 'upi')])
+    assert grouped['transactionIds'] == [1, 2] and grouped['amount'] == 100 and grouped['bookingId'] == 10
+    assert upi['transactionIds'] == [3]
+
+
+def test_split_copy_names_the_payment_it_came_from():
+    split_of = helpers()['_split_of']
+    refs = {'split:71': 71, 'settlement-abc': None, None: None, 'split:': None}
+    assert {ref: split_of(SimpleNamespace(reference_id=ref)) for ref in refs} == refs
 
 
 def test_excel_history_rows_are_already_local():
