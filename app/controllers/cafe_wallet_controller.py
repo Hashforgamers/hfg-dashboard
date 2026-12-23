@@ -38,7 +38,8 @@ def conflict(error):
     return jsonify(error='Conflicting operation. Retry with the same idempotency key.'), 409
 
 
-def staff_actor(vendor_id, permission):
+def staff_session(vendor_id):
+    """(actor, current role) of the named staff session on this request."""
     claims = get_jwt()
     actor = claims.get('staff') or {}
     from app.services.demo_mode import is_demo_claims, is_demo_vendor
@@ -47,7 +48,7 @@ def staff_actor(vendor_id, permission):
         # gets this far on a write (app/services/demo_mode.py answers 403 first).
         sub = claims.get('sub') if isinstance(claims.get('sub'), dict) else {}
         if sub.get('type') == 'vendor' and str(sub.get('id')) == str(vendor_id):
-            return {'id': f'owner-{vendor_id}', 'name': 'Demo owner'}
+            return {'id': f'owner-{vendor_id}', 'name': 'Demo owner'}, 'owner'
     if claims.get('scope') != 'vendor_access' or claims.get('vendor_id') != vendor_id or not actor.get('id'):
         raise CafeError('A named staff session for this cafe is required', 403)
     session = db.session.get(CafeStaffSession, claims.get('jti'))
@@ -60,10 +61,16 @@ def staff_actor(vendor_id, permission):
         if not member:
             raise CafeError('Staff account is disabled', 403)
         role = member.role
+    return {'id': str(actor['id']), 'name': str(actor['name'])}, role
+
+
+def staff_actor(vendor_id, permission):
+    actor, role = staff_session(vendor_id)
     required = [permission] if isinstance(permission, str) else permission
-    if not any(item in get_role_permissions(vendor_id).get(role, []) for item in required):
+    # The owner always has every permission (see rbac_service), so only other roles need the matrix.
+    if role != 'owner' and not any(item in get_role_permissions(vendor_id).get(role, []) for item in required):
         raise CafeError('Permission denied', 403)
-    return {'id': str(actor['id']), 'name': str(actor['name'])}
+    return actor
 
 
 def agent_link(token=None):

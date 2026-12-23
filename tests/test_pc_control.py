@@ -159,7 +159,7 @@ def test_roles_busy_pc_takeover_refusal_and_expiry(api, monkeypatch):
         client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
         staff = auth(staff_token(e, 'staff'))
         denied = client.post('/api/cafe/1/pc-remote-sessions', headers=staff, json={'console_id': 1, 'mode': 'control'})
-        assert denied.status_code == 403 and 'manager' in denied.json['error']
+        assert denied.status_code == 403 and 'Team Access' in denied.json['error']
         view = client.post('/api/cafe/1/pc-remote-sessions', headers=staff, json={'console_id': 1, 'mode': 'view'})
         assert view.status_code == 201
         set_role(e, 'manager'); manager = auth(staff_token(e, 'manager'))
@@ -293,3 +293,30 @@ def test_full_access_unlock_is_opt_in_and_manager_only(api):
         staff = auth(staff_token(e, 'staff'))
         assert client.post('/api/cafe/1/pc-commands', headers=staff, json={'action': 'unlock_pc', 'console_ids': [1]}).status_code == 403
         assert client.post('/api/cafe/1/pc-commands', headers=staff, json={'action': 'lock_pc', 'console_ids': [1]}).status_code == 201
+
+
+def test_owner_can_give_and_take_pc_control_per_role(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        staff = auth(staff_token(e, 'staff'))  # signed in before the owner changes anything
+        start = lambda who, **kw: client.post('/api/cafe/1/pc-remote-sessions', headers=who, json=dict({'console_id': 1, 'mode': 'control'}, **kw))
+        assert client.get('/api/cafe/1/pc-fleet', headers=staff).json['catalog']['can_control'] is False
+        matrix = client.get('/api/vendor/1/access/role-permissions', headers=owner).json['matrix']
+        matrix['staff'].append('pc.control')
+        assert client.put('/api/vendor/1/access/role-permissions', headers=owner, json={'matrix': matrix}).status_code == 200
+        assert client.get('/api/cafe/1/pc-fleet', headers=staff).json['catalog']['can_control'] is True
+        opened = start(staff)
+        assert opened.status_code == 201
+        sid = opened.json['session_id']
+        client.post(f'/api/kiosk/remote-sessions/{sid}/signal', headers=PC1, json={'type': 'answer', 'sdp': OFFER})
+        assert client.post('/api/cafe/1/pc-file-transfers', headers=staff,
+                           json={'session_id': sid, 'name': 'c.txt', 'size_bytes': 1}).status_code == 201
+        # The whole Windows desktop stays manager and above.
+        assert start(staff, unlock_pc=True).status_code == 403
+        # Off for managers too when the owner says so.
+        matrix['manager'].remove('pc.control')
+        client.put('/api/vendor/1/access/role-permissions', headers=owner, json={'matrix': matrix})
+        set_role(e, 'manager')
+        assert start(auth(staff_token(e, 'manager'))).status_code == 403

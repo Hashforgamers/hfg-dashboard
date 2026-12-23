@@ -34,7 +34,13 @@ ALL_PERMISSIONS: List[Permission] = [
     "wallet.topup",
     "wallet.refund",
     "wallet.adjust",
+    "pc.control",
 ]
+
+# Added after cafes had already saved their own matrix. A save always stores every permission for
+# the owner, so an owner row without one of these means the matrix is older than the permission:
+# the role defaults apply until the next save.
+LATE_PERMISSIONS = ("pc.control",)
 
 DEFAULT_ROLE_PERMISSIONS: Dict[Role, List[Permission]] = {
     "owner": ALL_PERMISSIONS,
@@ -55,6 +61,7 @@ DEFAULT_ROLE_PERMISSIONS: Dict[Role, List[Permission]] = {
         "tournaments.manage",
         "reviews.manage",
         "cafe.switch",
+        "pc.control",
     ],
     "staff": [
         "wallet.topup",
@@ -103,6 +110,12 @@ def get_role_permissions(vendor_id: int) -> Dict[str, List[str]]:
     for row in rows:
         if row.role in grouped and row.permission in ALL_PERMISSIONS:
             grouped[row.role].append(row.permission)
+
+    for permission in LATE_PERMISSIONS:
+        if permission not in grouped["owner"]:
+            for role, defaults in DEFAULT_ROLE_PERMISSIONS.items():
+                if permission in defaults and permission not in grouped[role]:
+                    grouped[role].append(permission)
 
     return _normalize_matrix(grouped)
 
@@ -342,15 +355,29 @@ def claim_vendor_id(claims: dict) -> Optional[int]:
     return None
 
 
+def staff_role(vendor_id: int, staff: dict) -> Optional[str]:
+    """Current role of a vendor_access token's staff member, or None when disabled or deleted."""
+    if staff.get("role") == "owner":
+        return "owner"
+    try:
+        staff_id = int(staff.get("id"))
+    except (TypeError, ValueError):
+        return None
+    member = VendorStaff.query.filter_by(id=staff_id, vendor_id=vendor_id, is_active=True).first()
+    return member.role if member else None
+
+
 def claims_permissions(claims: dict, vendor_id: int) -> List[str]:
     if not claims:
         return []
 
     scope = claims.get("scope")
     if scope == "vendor_access":
-        staff = claims.get("staff") or {}
-        perms = staff.get("permissions") or []
-        return [p for p in perms if p in ALL_PERMISSIONS]
+        # The token's own list is a snapshot from sign-in; the owner may have changed access since.
+        if claim_vendor_id(claims) != vendor_id:
+            return []
+        role = staff_role(vendor_id, claims.get("staff") or {})
+        return get_role_permissions(vendor_id).get(role, []) if role else []
 
     # Backward compatibility: owner login token can act as full access for matching vendor.
     claim_vid = claim_vendor_id(claims)

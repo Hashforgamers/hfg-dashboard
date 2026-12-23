@@ -314,14 +314,14 @@ def role_allows(role, minimum):
     return ROLE_RANK.get(role or '', 0) >= ROLE_RANK[minimum]
 
 
-def catalog(role):
+def catalog(role, can_control):
     """The action list the dashboard shows, with what this role may do."""
     return {'groups': [{'key': k, 'label': v} for k, v in GROUPS],
             'actions': [{'key': key, 'label': a[0], 'group': a[1], 'min_role': a[2], 'during_session': a[3],
                          'allowed': role_allows(role, a[2])} for key, a in ACTIONS.items()],
             'stores': list(STORES), 'launchers': list(LAUNCHER_KEYS),
             'cleanup_targets': list(CLEANUP_TARGETS), 'default_cleanup': list(DEFAULT_CLEANUP),
-            'role': role}
+            'role': role, 'can_control': can_control}
 
 
 def _pcs(vendor_id):
@@ -1004,7 +1004,7 @@ def _pc_summary(inventory):
 
 # ----------------------------------------------------------------- dashboard reads
 
-def fleet(vendor_id, role):
+def fleet(vendor_id, role, can_control):
     require_ready()
     names = _pcs(vendor_id)
     links = _links(vendor_id)
@@ -1090,7 +1090,7 @@ def fleet(vendor_id, role):
     # Half-deleted PCs are not part of the cafe any more; 'linked' ones still hold a kiosk licence.
     leftovers = [{'console_id': cid, 'console_name': name, 'linked': cid in links}
                  for cid, name in sorted(_console_names(vendor_id, leftovers=True).items())]
-    return {'items': items, 'leftovers': leftovers, 'catalog': catalog(role), 'server_time': stamp(now),
+    return {'items': items, 'leftovers': leftovers, 'catalog': catalog(role, can_control), 'server_time': stamp(now),
             'online_seconds': ONLINE_SECONDS}
 
 
