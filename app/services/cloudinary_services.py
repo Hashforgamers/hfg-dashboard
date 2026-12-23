@@ -11,6 +11,8 @@ from flask import current_app
 from datetime import datetime
 from werkzeug.utils import secure_filename
 
+from app.services import menu_photos
+
 
 class CloudinaryMenuImageService:
     """
@@ -49,10 +51,18 @@ class CloudinaryMenuImageService:
             return False
 
     @staticmethod
-    def upload_menu_item_image(image_file, vendor_id, category_name, item_name):
-        """Upload menu item image to Cloudinary"""
+    def upload_menu_item_image(image_file, vendor_id, category_name, item_name, photo_url=None):
+        """Upload menu item image to Cloudinary: a file from staff, or a suggested photo's link."""
         try:
-            if not image_file or image_file.filename == '':
+            has_file = bool(image_file and image_file.filename)
+            if not has_file and photo_url and not menu_photos.accepts(photo_url):
+                return {
+                    'success': False,
+                    'error': 'Pick one of the suggested photos, or upload your own',
+                    'url': None,
+                    'public_id': None
+                }
+            if not has_file and not photo_url:
                 return {
                     'success': False,
                     'error': 'No image file provided',
@@ -76,21 +86,18 @@ class CloudinaryMenuImageService:
 
             current_app.logger.info(f"Uploading menu item image: {folder_path}/{public_id}")
 
+            shape = {"width": 400, "height": 300, "crop": "fill", "gravity": "center"}
+            if not has_file and menu_photos.is_product_photo(photo_url):
+                shape = {"width": 400, "height": 300, "crop": "pad", "background": "auto"}
+
             upload_result = cloudinary.uploader.upload(
-                image_file,
+                image_file if has_file else photo_url,
                 folder=folder_path,
                 public_id=public_id,
                 resource_type="image",
                 overwrite=False,
                 quality="auto:best",
-                transformation=[
-                    {
-                        "width": 400,
-                        "height": 300,
-                        "crop": "fill",
-                        "gravity": "center"
-                    }
-                ]
+                transformation=[shape]
             )
 
             if 'secure_url' in upload_result and 'public_id' in upload_result:

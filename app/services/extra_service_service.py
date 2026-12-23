@@ -9,6 +9,7 @@ from app.services.cloudinary_services import CloudinaryMenuImageService
 from flask import current_app
 from sqlalchemy.orm import joinedload
 from app.services import form_validation as fv
+from app.services import menu_photos
 
 class ExtraServiceService:
 
@@ -358,7 +359,10 @@ class ExtraServiceService:
 
         # Handle image upload if provided
             menu_images = []
-            if image_file and image_file.filename:
+            image_error = None
+            has_file = bool(image_file and image_file.filename)
+            photo_url = None if has_file else str(data.get('photo_url') or '').strip()
+            if has_file or photo_url:
                 current_app.logger.info(f"Processing image upload for menu item: {name}")
             
             # Use the dedicated Cloudinary service
@@ -366,7 +370,8 @@ class ExtraServiceService:
                     image_file=image_file,
                     vendor_id=vendor_id,
                     category_name=category.name,
-                    item_name=name
+                    item_name=name,
+                    photo_url=photo_url
                 )
             
                 if upload_result['success']:
@@ -376,7 +381,8 @@ class ExtraServiceService:
                    menu_image = ExtraServiceMenuImage(
                        menu_id=menu_item.id,
                        image_url=upload_result['url'],
-                       public_id=upload_result['public_id']
+                       public_id=upload_result['public_id'],
+                       alt_text=menu_photos.credit_for(photo_url)
                     )
                 
                    db.session.add(menu_image)
@@ -392,6 +398,7 @@ class ExtraServiceService:
                 else:
                    current_app.logger.error(f"Failed to upload image: {upload_result['error']}")
                 # Continue without image if upload fails
+                   image_error = 'The item was saved, but its photo could not be added. Edit the item to try again.'
 
             db.session.commit()
             current_app.logger.info(f"Menu item created successfully: {name} (ID: {menu_item.id})")
@@ -420,6 +427,7 @@ class ExtraServiceService:
             return {
                'success': True,
                 'message': 'Menu item created successfully',
+                'image_error': image_error,
                 'menu_item': result
             }, 201
 
@@ -657,13 +665,16 @@ class ExtraServiceService:
 
             remove_image = str(data.get('remove_image') or '').strip().lower() in {'1', 'true', 'yes'}
             old_public_ids = []
-            if (image_file and image_file.filename) or remove_image:
-                if image_file and image_file.filename:
+            has_file = bool(image_file and image_file.filename)
+            photo_url = None if has_file else str(data.get('photo_url') or '').strip()
+            if has_file or photo_url or remove_image:
+                if has_file or photo_url:
                     upload_result = CloudinaryMenuImageService.upload_menu_item_image(
                         image_file=image_file,
                         vendor_id=vendor_id,
                         category_name=category.name if category else '',
-                        item_name=menu_item.name
+                        item_name=menu_item.name,
+                        photo_url=photo_url
                     )
                     if not upload_result.get('success'):
                         db.session.rollback()
@@ -671,10 +682,11 @@ class ExtraServiceService:
                 old_public_ids = [img.public_id for img in menu_item.images if img.public_id]
                 # delete-orphan cascade removes the old rows
                 menu_item.images = []
-                if image_file and image_file.filename:
+                if has_file or photo_url:
                     menu_item.images.append(ExtraServiceMenuImage(
                         image_url=upload_result['url'],
-                        public_id=upload_result['public_id']
+                        public_id=upload_result['public_id'],
+                        alt_text=menu_photos.credit_for(photo_url)
                     ))
 
             db.session.commit()

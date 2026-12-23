@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import requests
+from flask_jwt_extended import jwt_required
 from .models.transaction import Transaction
 from app.extension.extensions import db
 from sqlalchemy import cast, Date, text, func
@@ -70,6 +71,7 @@ from app.models.extraServiceCategory import ExtraServiceCategory
 from app.models.bookingExtraService import BookingExtraService
 from app.models.extraServiceMenu import ExtraServiceMenu
 from app.services.extra_service_service import ExtraServiceService
+from app.services import menu_photos
 from app.models.console_link_session import ConsoleLinkSession
 from app.services.console_catalog_service import (
     get_merged_console_catalog,
@@ -4928,6 +4930,12 @@ def get_extra_services(vendor_id):
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+@dashboard_service.route('/vendor/<int:vendor_id>/extra-services/photo-suggestions', methods=['GET'])
+@jwt_required()  # searches count against our limits on the photo sites
+def get_menu_photo_suggestions(vendor_id):
+    """Photos to pick from for a menu item name (?name=Sprite)."""
+    return jsonify({"success": True, "photos": menu_photos.suggest(request.args.get('name'))}), 200
+
 @dashboard_service.route('/vendor/<int:vendor_id>/extra-services/category', methods=['POST'])
 def create_category(vendor_id):
     """Create new service category"""
@@ -4951,6 +4959,7 @@ def create_menu_item(vendor_id, category_id):
                 'stock_quantity': request.form.get('stock_quantity'),
                 'stock_unit': request.form.get('stock_unit'),
                 'low_stock_threshold': request.form.get('low_stock_threshold'),
+                'photo_url': request.form.get('photo_url'),
             }
             image_file = request.files.get('image')
         else:
@@ -4989,7 +4998,7 @@ def update_menu_item(vendor_id, category_id, menu_id):
         if request.content_type and request.content_type.startswith('multipart/form-data'):
             data = {
                 key: request.form.get(key)
-                for key in ('name', 'price', 'description', 'stock_quantity', 'stock_unit', 'low_stock_threshold', 'remove_image')
+                for key in ('name', 'price', 'description', 'stock_quantity', 'stock_unit', 'low_stock_threshold', 'remove_image', 'photo_url')
                 if key in request.form
             }
             image_file = request.files.get('image')
