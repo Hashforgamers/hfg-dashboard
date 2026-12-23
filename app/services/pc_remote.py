@@ -57,6 +57,7 @@ OPEN = ('queued', 'sent', 'accepted', 'running')
 TERMINAL = ('succeeded', 'failed', 'rejected', 'expired', 'cancelled')
 KIOSK_STATUSES = ('accepted', 'running', 'succeeded', 'failed', 'rejected')
 ROLE_RANK = {'staff': 1, 'manager': 2, 'owner': 3}
+NO_UNLOCK = 'Your role can\'t unlock the whole PC. The owner can turn on "Unlock Whole PC" in Team Access.'
 
 STORES = ('steam', 'epic', 'riot', 'battlenet', 'ea_app', 'ubisoft', 'gog', 'xbox', 'rockstar', 'local')
 LAUNCHER_KEYS = ('steam', 'epic', 'riot', 'battlenet', 'ea_app', 'ubisoft', 'xbox', 'gog', 'rockstar')
@@ -233,7 +234,8 @@ ACTIONS = {
     'sync_time':          ('Sync clock', 'pc', 'staff', 'allow', _no_params, 10),
     'wake_pc':            ('Turn on (Wake-on-LAN)', 'power', 'staff', 'allow', _no_params, 5),
     'restart_kiosk_app':  ('Restart kiosk app', 'power', 'manager', 'refuse', _no_params, 10),
-    # Admin full access without a remote session (e.g. staff at the PC): kiosk steps aside, no PIN/QR.
+    # Full access without a remote session (e.g. staff at the PC): kiosk steps aside, no PIN/QR.
+    # Allowed by pc.unlock in Team Access, not by the role here (see _allowed).
     'unlock_pc':          ('Unlock whole PC for admin', 'pc', 'manager', 'refuse', _no_params, 5),
     'lock_pc':            ('Lock PC back into kiosk', 'pc', 'staff', 'allow', _no_params, 5),
     'restart_pc':         ('Restart PC', 'power', 'manager', 'refuse', _no_params, 10),
@@ -314,11 +316,16 @@ def role_allows(role, minimum):
     return ROLE_RANK.get(role or '', 0) >= ROLE_RANK[minimum]
 
 
-def catalog(role, can_control):
+def _allowed(action, role, can_unlock):
+    """Unlocking the whole PC follows Team Access (``pc.unlock``); every other action its minimum role."""
+    return can_unlock if action == 'unlock_pc' else role_allows(role, ACTIONS[action][2])
+
+
+def catalog(role, can_control, can_unlock):
     """The action list the dashboard shows, with what this role may do."""
     return {'groups': [{'key': k, 'label': v} for k, v in GROUPS],
             'actions': [{'key': key, 'label': a[0], 'group': a[1], 'min_role': a[2], 'during_session': a[3],
-                         'allowed': role_allows(role, a[2])} for key, a in ACTIONS.items()],
+                         'allowed': _allowed(key, role, can_unlock)} for key, a in ACTIONS.items()],
             'stores': list(STORES), 'launchers': list(LAUNCHER_KEYS),
             'cleanup_targets': list(CLEANUP_TARGETS), 'default_cleanup': list(DEFAULT_CLEANUP),
             'role': role, 'can_control': can_control}
@@ -451,7 +458,7 @@ def _lan_share(row, target_console_id):
 
 # ----------------------------------------------------------------- dashboard: commands
 
-def create(vendor_id, actor, role, data):
+def create(vendor_id, actor, role, data, can_unlock=False):
     """Queues one allow-listed action on one or more PCs and pushes it to them."""
     require_ready()
     if not isinstance(data, dict):
@@ -460,7 +467,9 @@ def create(vendor_id, actor, role, data):
     if action not in ACTIONS:
         raise CafeError('Unknown PC action')
     label, _group, minimum, busy_rule, check, ttl = ACTIONS[action]
-    if not role_allows(role, minimum):
+    if not _allowed(action, role, can_unlock):
+        if action == 'unlock_pc':
+            raise CafeError(NO_UNLOCK, 403)
         raise CafeError(f'Only a {minimum} or above can use "{label}"', 403)
     params = data.get('params') or {}
     if not isinstance(params, dict):
@@ -1004,7 +1013,7 @@ def _pc_summary(inventory):
 
 # ----------------------------------------------------------------- dashboard reads
 
-def fleet(vendor_id, role, can_control):
+def fleet(vendor_id, role, can_control, can_unlock):
     require_ready()
     names = _pcs(vendor_id)
     links = _links(vendor_id)
@@ -1090,7 +1099,7 @@ def fleet(vendor_id, role, can_control):
     # Half-deleted PCs are not part of the cafe any more; 'linked' ones still hold a kiosk licence.
     leftovers = [{'console_id': cid, 'console_name': name, 'linked': cid in links}
                  for cid, name in sorted(_console_names(vendor_id, leftovers=True).items())]
-    return {'items': items, 'leftovers': leftovers, 'catalog': catalog(role, can_control), 'server_time': stamp(now),
+    return {'items': items, 'leftovers': leftovers, 'catalog': catalog(role, can_control, can_unlock), 'server_time': stamp(now),
             'online_seconds': ONLINE_SECONDS}
 
 

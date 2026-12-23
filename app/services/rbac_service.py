@@ -37,13 +37,14 @@ ALL_PERMISSIONS: List[Permission] = [
     "pc.control",
     "pc.kiosk",
     "tv.manage",
+    "pc.unlock",
 ]
 
 # Added after cafes had already saved their own matrix. A save always stores every permission for
 # the owner, so an owner row without one of these means the matrix is older than the permission:
 # until the next save each role gets it if it holds the permission named here (the one that used to
 # cover it), or by the role defaults when that is None.
-LATE_PERMISSIONS = {"pc.control": None, "pc.kiosk": "gaming.manage", "tv.manage": "gaming.manage"}
+LATE_PERMISSIONS = {"pc.control": None, "pc.unlock": None, "pc.kiosk": "gaming.manage", "tv.manage": "gaming.manage"}
 
 DEFAULT_ROLE_PERMISSIONS: Dict[Role, List[Permission]] = {
     "owner": ALL_PERMISSIONS,
@@ -65,6 +66,7 @@ DEFAULT_ROLE_PERMISSIONS: Dict[Role, List[Permission]] = {
         "reviews.manage",
         "cafe.switch",
         "pc.control",
+        "pc.unlock",
         "pc.kiosk",
         "tv.manage",
     ],

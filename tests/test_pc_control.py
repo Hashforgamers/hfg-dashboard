@@ -272,7 +272,7 @@ def test_before_the_migration_control_routes_are_503(env, monkeypatch):
         assert 'pc_control_v1' not in client.get('/api/kiosk/session', headers=PC1).json['capabilities']
 
 
-def test_full_access_unlock_is_opt_in_and_manager_only(api):
+def test_full_access_unlock_is_opt_in_and_off_for_staff_by_default(api):
     e = api
     with e.app.app_context():
         client = e.app.test_client()
@@ -299,7 +299,7 @@ def test_owner_can_give_and_take_pc_control_per_role(api):
     e = api
     with e.app.app_context():
         client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
-        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL + ['unlock_pc']))
         staff = auth(staff_token(e, 'staff'))  # signed in before the owner changes anything
         start = lambda who, **kw: client.post('/api/cafe/1/pc-remote-sessions', headers=who, json=dict({'console_id': 1, 'mode': 'control'}, **kw))
         assert client.get('/api/cafe/1/pc-fleet', headers=staff).json['catalog']['can_control'] is False
@@ -313,10 +313,24 @@ def test_owner_can_give_and_take_pc_control_per_role(api):
         client.post(f'/api/kiosk/remote-sessions/{sid}/signal', headers=PC1, json={'type': 'answer', 'sdp': OFFER})
         assert client.post('/api/cafe/1/pc-file-transfers', headers=staff,
                            json={'session_id': sid, 'name': 'c.txt', 'size_bytes': 1}).status_code == 201
-        # The whole Windows desktop stays manager and above.
-        assert start(staff, unlock_pc=True).status_code == 403
+        # The whole Windows desktop has its own toggle.
+        command = lambda: client.post('/api/cafe/1/pc-commands', headers=staff, json={'action': 'unlock_pc', 'console_ids': [1]})
+        offered = lambda: next(a['allowed'] for a in client.get('/api/cafe/1/pc-fleet', headers=staff).json['catalog']['actions']
+                               if a['key'] == 'unlock_pc')
+        assert start(staff, unlock_pc=True).status_code == 403 and command().status_code == 403 and offered() is False
+        matrix['staff'].append('pc.unlock')
+        client.put('/api/vendor/1/access/role-permissions', headers=owner, json={'matrix': matrix})
+        unlocked = start(staff, unlock_pc=True)
+        assert unlocked.status_code == 201 and unlocked.json['unlock_pc'] is True
+        assert events(e, 'kiosk.remote_control.requested', 'kiosk_link_1')[-1]['unlock_pc'] is True
+        assert command().status_code == 201 and offered() is True
+        # Other manager actions stay with managers.
+        assert client.post('/api/cafe/1/pc-commands', headers=staff, json={'action': 'restart_pc', 'console_ids': [1]}).status_code == 403
         # Off for managers too when the owner says so.
         matrix['manager'].remove('pc.control')
+        matrix['manager'].remove('pc.unlock')
         client.put('/api/vendor/1/access/role-permissions', headers=owner, json={'matrix': matrix})
         set_role(e, 'manager')
-        assert start(auth(staff_token(e, 'manager'))).status_code == 403
+        manager = auth(staff_token(e, 'manager'))
+        assert start(manager).status_code == 403
+        assert client.post('/api/cafe/1/pc-commands', headers=manager, json={'action': 'unlock_pc', 'console_ids': [1]}).status_code == 403
