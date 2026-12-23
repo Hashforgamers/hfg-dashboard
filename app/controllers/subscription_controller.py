@@ -1,6 +1,6 @@
 from flask import Blueprint, Response, request, jsonify, current_app
 from flask_jwt_extended import jwt_required
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 
 from app.services.subscription_service import (
     get_active_subscription, 
@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 
 
 bp_subs = Blueprint('subscriptions', __name__)
+IST = timezone(timedelta(hours=5, minutes=30))
 
 ALLOWED_BILLING_CYCLES = {"monthly", "quarterly", "yearly"}
 
@@ -55,7 +56,9 @@ def _parse_period_datetime(value, *, end_of_day=False):
         return None
     try:
         if len(raw) == 10:
-            parsed = datetime.combine(datetime.fromisoformat(raw).date(), time.max if end_of_day else time.min)
+            day = datetime.fromisoformat(raw).date()
+            # A plan "to 22 Jan" ends when that day ends in India, not at 5:30 AM on the 23rd.
+            parsed = datetime.combine(day, time(23, 59, 59), IST) if end_of_day else datetime.combine(day, time.min)
         else:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:

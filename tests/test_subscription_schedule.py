@@ -193,3 +193,12 @@ def test_cafe_on_an_old_plan_is_asked_once(plans):
     assert notice['can_keep'] is False and notice['kept'] is False and keep(plans).status_code == 400
     buy(plans, 'hash_growth')
     assert status(plans)['plan_notice'] is None
+
+
+def test_a_plan_given_to_a_date_ends_that_day_in_india(admin):
+    day = today() + timedelta(days=30)
+    response = admin.test_client().post('/api/vendors/1/subscription/change', headers=KEY, json={
+        'package_code': 'base', 'period_start': str(today()), 'period_end': str(day), 'unit_amount': 999})
+    assert response.status_code == 200, response.json
+    assert response.json['period_end'][:10] == str(day)
+    assert schedule.ist_date(datetime.fromisoformat(get(admin)['next_date'])) == day
