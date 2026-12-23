@@ -208,6 +208,32 @@ class _Control:
 
 pc_control = _Control()
 
+# ---- whole PC sessions. Only "Unlock Whole PC" is needed: the front desk starts sessions without the PC Kiosk page.
+
+@bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-whole-sessions')
+@jwt_required()
+def list_whole_sessions(vendor_id):
+    from app.services import pc_whole_session
+    staff_actor(vendor_id, 'pc.unlock')
+    return jsonify(pc_whole_session.overview(vendor_id))
+
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-whole-sessions')
+@jwt_required()
+def create_whole_session(vendor_id):
+    from app.services import pc_whole_session
+    actor = staff_actor(vendor_id, 'pc.unlock')
+    return jsonify(pc_whole_session.create(vendor_id, actor, _role(vendor_id), _body())), 201
+
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-whole-sessions/<int:console_id>/end')
+@jwt_required()
+def end_whole_session(vendor_id, console_id):
+    from app.services import pc_whole_session
+    actor = staff_actor(vendor_id, 'pc.unlock')
+    return jsonify(pc_whole_session.end(vendor_id, actor, console_id))
+
+
 @bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-remote-sessions')
 @jwt_required()
 def start_remote_session(vendor_id):

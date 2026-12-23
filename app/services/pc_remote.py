@@ -600,6 +600,26 @@ def create(vendor_id, actor, role, data, can_unlock=False):
     return {'batch_id': batch_id, 'action': action, 'commands': commands, 'skipped': skipped}
 
 
+def queue(vendor_id, console_id, link_id, action, params, ttl, actor, role):
+    """Adds one command the server itself decided on. The caller commits, then calls push()."""
+    now = utcnow()
+    row = {'id': str(uuid.uuid4()), 'batch_id': str(uuid.uuid4()), 'vendor_id': vendor_id, 'console_id': console_id,
+           'link_id': link_id, 'action': action, 'params': json.dumps(params), 'requested_by_id': (actor or {}).get('id'),
+           'requested_by': (actor or {}).get('name'), 'requested_role': role, 'created_at': now,
+           'expires_at': now + timedelta(minutes=ttl)}
+    return dict(db.session.execute(text("""
+        INSERT INTO pc_remote_commands (id, batch_id, vendor_id, console_id, link_id, action, params, status,
+            requested_by_id, requested_by, requested_role, forced, created_at, expires_at)
+        VALUES (:id, :batch_id, :vendor_id, :console_id, :link_id, :action, CAST(:params AS jsonb), 'queued',
+            :requested_by_id, :requested_by, :requested_role, false, :created_at, :expires_at) RETURNING *"""), row).mappings().one())
+
+
+def push(row):
+    """Sends a committed queue() command to its PC and tells the dashboard."""
+    _emit(COMMAND_EVENT, _kiosk_payload(row), f"kiosk_link_{row['link_id']}")
+    _emit(DASHBOARD_COMMAND_EVENT, _dashboard_event(_public(row)), f"vendor_{row['vendor_id']}")
+
+
 def _relay(vendor_id, links, inventories, exclude):
     """An online, linked PC (not being woken) that can send Wake-on-LAN."""
     online = _presence(vendor_id)

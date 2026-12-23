@@ -686,6 +686,7 @@ def tick():
             except Exception:
                 db.session.rollback();current_app.logger.exception('Could not record reconciliation failure runtime=%s',rid)
     dispatch()
+    _whole_pc_sweep()
 
 
 def dispatch():
@@ -738,6 +739,15 @@ def _console_tv_stop_due(row,now):
         with db.session.begin_nested(): return expiry_due(row,now)
     except Exception:
         current_app.logger.exception('Console TV expiry check failed runtime=%s',row.id);return False
+
+
+def _whole_pc_sweep():
+    """PCs handed over for a session: unlock once it runs, lock when it ends. No-op before its migration."""
+    try:
+        from app.services.pc_whole_session import sweep
+        sweep()
+    except Exception:
+        db.session.rollback();current_app.logger.exception('Whole PC sweep failed')
 
 
 def _console_tv_sweep():
