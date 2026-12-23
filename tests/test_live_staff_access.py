@@ -49,3 +49,28 @@ def test_matrix_saved_before_pc_control_existed_keeps_managers_connected(env):
         assert 'pc.control' in old['manager'] and 'pc.control' not in old['staff']
         env.rbac.set_role_permissions(1, dict(old, manager=['gaming.manage']))
         assert env.rbac.get_role_permissions(1)['manager'] == ['gaming.manage']  # turned off stays off
+
+
+def test_pc_kiosk_and_ps_tv_are_granted_separately(env):
+    from app.models.vendorRolePermission import VendorRolePermission as Row
+    with env.app.app_context():
+        # A matrix saved before the two toggles existed: they follow Manage Gaming Console.
+        env.db.session.add_all([Row(vendor_id=1, role=r, permission='gaming.manage') for r in ('owner', 'manager')])
+        env.db.session.commit()
+        old = env.rbac.get_role_permissions(1)
+        assert {'pc.kiosk', 'tv.manage'} <= set(old['manager']) and old['staff'] == []
+        env.rbac.set_role_permissions(1, dict(old, staff=['pc.kiosk']))
+        assert env.rbac.get_role_permissions(1)['staff'] == ['pc.kiosk']  # one without the other, no gaming.manage
+
+
+def test_device_routes_use_current_access_not_the_token_list(env):
+    import pytest
+    from app.services.kiosk_security import KioskError, vendor_identity
+    with env.app.app_context():
+        token = staff_token(env)
+        assert vendor_identity(token, permission='tv.manage')['vendor_id'] == 1
+    save(env, 'staff', ['pc.kiosk'])
+    with env.app.app_context():
+        assert vendor_identity(token, permission='pc.kiosk')['vendor_id'] == 1
+        with pytest.raises(KioskError):
+            vendor_identity(token, permission='tv.manage')

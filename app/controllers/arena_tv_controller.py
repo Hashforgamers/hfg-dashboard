@@ -105,7 +105,7 @@ def tv_alerts():
 
 @bp_arena_tv.post('/api/dashboard/tv-alerts/<alert_id>/resolve')
 def resolve_tv_alert(alert_id):
-    vendor_id, actor = _staff('gaming.manage')
+    vendor_id, actor = _staff('tv.manage')
     return _private(alerts.resolve(vendor_id, _uuid(alert_id), actor))
 
 
@@ -116,13 +116,13 @@ def help_requests():
 
 @bp_arena_tv.post('/api/dashboard/help-requests/<request_id>/acknowledge')
 def acknowledge_help_request(request_id):
-    vendor_id, actor = _staff('gaming.manage')
+    vendor_id, actor = _staff('tv.manage')
     return _private(requests_.move_help(vendor_id, _uuid(request_id), 'ACKNOWLEDGED', actor))
 
 
 @bp_arena_tv.post('/api/dashboard/help-requests/<request_id>/resolve')
 def resolve_help_request(request_id):
-    vendor_id, actor = _staff('gaming.manage')
+    vendor_id, actor = _staff('tv.manage')
     return _private(requests_.move_help(vendor_id, _uuid(request_id), 'RESOLVED', actor))
 
 

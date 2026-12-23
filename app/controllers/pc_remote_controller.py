@@ -1,6 +1,6 @@
 """PC remote management API (PCs, PC Games, Screen wall in hash-dashboard).
 
-Cafe routes: named staff session with ``gaming.manage``; each action also needs a
+Cafe routes: named staff session with ``pc.kiosk``; each action also needs a
 minimum role (see app/services/pc_remote.py), and remote control / sending files need
 ``pc.control`` (Team Access). Kiosk routes: the PC's link
 ``session_token`` (same bearer as /api/kiosk/session).
@@ -49,7 +49,7 @@ def _role(vendor_id):
 
 
 def _cafe(vendor_id):
-    actor = staff_actor(vendor_id, 'gaming.manage')
+    actor = staff_actor(vendor_id, 'pc.kiosk')
     return actor, _role(vendor_id)
 
 

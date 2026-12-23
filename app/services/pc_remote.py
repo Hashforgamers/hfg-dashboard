@@ -8,7 +8,7 @@ Security model (read this before adding an action):
   Every script the kiosk runs ships inside the signed kiosk build
   (see the kiosk spec, "pc-remote-management"), never from this server.
 * **Authenticated and role-gated.** Cafe routes need a named staff session with
-  ``gaming.manage``; each action also has a minimum role (staff < manager < owner).
+  ``pc.kiosk``; each action also has a minimum role (staff < manager < owner).
   The PC side authenticates with its link ``session_token`` and can only read and
   answer its own commands.
 * **Audited.** ``pc_remote_commands`` keeps one row per PC per request: who asked,

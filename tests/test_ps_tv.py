@@ -34,12 +34,14 @@ def migrate(e):
 def tv(tv_v1, monkeypatch):
     e = tv_v1
     _load(monkeypatch, 'app.services.console_tv_settings', 'app/services/console_tv_settings.py')
+    # staff_token() below makes up a staff member; live access is covered in test_live_staff_access.py.
+    monkeypatch.setattr(e.rbac, 'claims_permissions', lambda claims, vendor_id: claims['staff']['permissions'])
     with e.app.app_context():
         migrate(e)
     return e
 
 
-def staff_token(e, role, vendor_id=1, permissions=('gaming.manage', 'dashboard.view')):
+def staff_token(e, role, vendor_id=1, permissions=('tv.manage', 'dashboard.view')):
     now = datetime.utcnow()
     return jwt.encode({'sub': 'staff-7', 'scope': 'vendor_access', 'type': 'access', 'vendor_id': vendor_id,
                        'staff': {'id': 7, 'name': 'Riya', 'role': role, 'permissions': list(permissions)},

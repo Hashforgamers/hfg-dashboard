@@ -66,7 +66,7 @@ def cafe_reports(vendor_id):
 @bp_kiosk_pc_settings.post('/api/cafe/<int:vendor_id>/kiosk-pcs/troubleshoot')
 @jwt_required()
 def cafe_troubleshoot(vendor_id):
-    actor = staff_actor(vendor_id, 'gaming.manage')
+    actor = staff_actor(vendor_id, 'pc.kiosk')
     data = _body()
     console_id = data.get('console_id')
     if console_id is not None and type(console_id) is not int:

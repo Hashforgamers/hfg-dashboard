@@ -123,6 +123,10 @@ def env(monkeypatch):
         module = types.ModuleType(name)
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
+    # staff() below makes up a staff member; live access is covered in test_live_staff_access.py.
+    rbac = types.ModuleType('app.services.rbac_service')
+    rbac.claims_permissions = lambda claims, vendor_id: claims['staff']['permissions']
+    monkeypatch.setitem(sys.modules, rbac.__name__, rbac)
     ext = types.ModuleType('app.extension.extensions')
     ext.db = db
     monkeypatch.setitem(sys.modules, ext.__name__, ext)
