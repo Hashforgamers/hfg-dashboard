@@ -38,6 +38,7 @@ from app.models.paymentMethod import PaymentMethod
 from app.models.paymentVendorMap import PaymentVendorMap
 from app.models.bookingExtraService import BookingExtraService
 from app.models.bookingSquadMember import BookingSquadMember
+from app.services.saved_gamers import saved_gamers
 from app.services.squad_gamers import friend_visits, players_by_booking
 from app.models.vendorTaxProfile import VendorTaxProfile
 
@@ -4137,12 +4138,13 @@ def upload_vendor_document_by_type(vendor_id):
 def get_your_gamers(vendor_id):
     try:
         transactions = Transaction.query.filter_by(vendor_id=vendor_id).all()
-        if not transactions:
+        saved = saved_gamers(db.session, vendor_id)
+        if not transactions and not saved:
             return jsonify([])
 
         # Prepare sets for bulk fetch
         friends = friend_visits(db.session, vendor_id)
-        user_ids = list({t.user_id for t in transactions} | {f["user_id"] for f in friends})
+        user_ids = list({t.user_id for t in transactions} | {f["user_id"] for f in friends} | set(saved))
         booking_ids = list({t.booking_id for t in transactions})
         trans_ids = list({t.id for t in transactions})
         promo_table = f"VENDOR_{vendor_id}_PROMO_DETAIL"
@@ -4156,7 +4158,7 @@ def get_your_gamers(vendor_id):
             SELECT transaction_id, discount_applied
             FROM {promo_table}
             WHERE transaction_id = ANY(:ids)
-        """), {"ids": trans_ids}).fetchall()
+        """), {"ids": trans_ids}).fetchall() if trans_ids else []
 
         promo_dict = {row.transaction_id: row.discount_applied for row in promo_results}
 
@@ -4210,6 +4212,13 @@ def get_your_gamers(vendor_id):
                 summary["totalSlots"] += 1
                 summary["lastVisit"] = max(summary["lastVisit"], friend["visited_on"])
 
+        # Saved at the Front Desk and not played yet: no visits, no money.
+        for user_id, details in saved.items():
+            if user_id in users and user_id not in user_summary:
+                summary = _summary_for(users[user_id], None)
+                summary["contact"] = details["phone"] or summary["contact"]
+                summary["addedOn"] = details["added_on"].isoformat() if details["added_on"] else None
+
         # Final formatting
         result = []
         for user in user_summary.values():
@@ -4250,7 +4259,8 @@ def get_gamer_profile(vendor_id, user_id):
             .all()
         )
         friend_rows = friend_visits(db.session, vendor_id, user_id)
-        if not transactions and not friend_rows:
+        saved = saved_gamers(db.session, vendor_id, user_id).get(user_id)
+        if not transactions and not friend_rows and not saved:
             return jsonify({"message": "This gamer has no history at this cafe"}), 404
 
         booking_ids = list({t.booking_id for t in transactions if t.booking_id} | {f["booking_id"] for f in friend_rows})
@@ -4365,13 +4375,18 @@ def get_gamer_profile(vendor_id, user_id):
         else:
             tier = "Silver"
         contact = user_obj.contact_info
+        phone, email = (contact.phone, contact.email) if contact else (None, None)
+        if not history and saved:
+            # Not a customer yet: show only what the desk typed, not the rest of their Hash account.
+            phone, email = saved["phone"], saved["email"]
         return jsonify({
             "id": user_obj.id,
             "name": user_obj.name,
             "game_username": user_obj.game_username,
             "avatar_path": user_obj.avatar_path,
-            "phone": contact.phone if contact else None,
-            "email": contact.email if contact else None,
+            "phone": phone,
+            "email": email,
+            "added_on": saved["added_on"].isoformat() if saved and saved["added_on"] else None,
             "membershipTier": tier,
             "summary": {
                 "sessions": sessions,
@@ -4436,14 +4451,16 @@ def get_your_gamers_stats(vendor_id):
             return (total_minutes / len(rows)) / 60.0
 
         friends = friend_visits(db.session, vendor_id)
+        saved = saved_gamers(db.session, vendor_id)
 
         def _count_gamers(start=None, end=None):
-            """Payers and the friends who played with them, each once."""
+            """Payers, the friends who played with them and gamers saved at the desk, each once."""
             query = db.session.query(Transaction.user_id).filter(Transaction.vendor_id == vendor_id)
             if start:
                 query = query.filter(Transaction.booking_date >= start, Transaction.booking_date < end)
             ids = {row[0] for row in query.distinct() if row[0]}
-            return len(ids | {f["user_id"] for f in friends if not start or start <= f["booked_on"] < end})
+            ids |= {f["user_id"] for f in friends if not start or start <= f["booked_on"] < end}
+            return len(ids | {uid for uid, s in saved.items() if not start or start <= s["added_on"] < end})
 
         total_gamers = _count_gamers()
         current_gamers = _count_gamers(current_start, current_end_exclusive)
