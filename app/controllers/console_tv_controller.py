@@ -136,7 +136,7 @@ def list_console_devices(vendor_id):
 
 @bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/pairing/approve')
 def approve_console_device(vendor_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     from app.services.subscription_entitlements import require_feature
     blocked = require_feature(vendor_id, 'kiosk')
     if blocked:
@@ -155,7 +155,7 @@ def console_device_events(vendor_id, device_id):
 
 @bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/commands')
 def console_device_command(vendor_id, device_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     return _private(tv.admin_command(vendor_id, device_id, _body(), actor, actor['role']), 202)
 
 
@@ -163,7 +163,7 @@ def console_device_command(vendor_id, device_id):
 
 @bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/commands')
 def console_devices_bulk_command(vendor_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     return _private(tv.bulk_command(vendor_id, _body(), actor, actor['role']), 202)
 
 
@@ -179,7 +179,7 @@ def console_tv_settings_read(vendor_id):
 
 @bp_console_tv.put('/api/vendors/<int:vendor_id>/console-devices/settings')
 def console_tv_settings_save(vendor_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     if not tv.role_allows(actor['role'], 'manager'):
         raise KioskError('role_not_allowed', 403)
     return _private(tv.save_settings(vendor_id, _body(), actor))
@@ -205,32 +205,32 @@ def console_tv_app(vendor_id):
 
 @bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/commands/<command_id>/verify')
 def console_device_verify(vendor_id, device_id, command_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     return _private(tv.confirm_command(vendor_id, device_id, command_id, _body(), actor))
 
 
 @bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/revoke')
 def revoke_console_device(vendor_id, device_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     return _private(tv.revoke(vendor_id, device_id, actor))
 
 
 @bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/reassign')
 def reassign_console_device(vendor_id, device_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     return _private(tv.reassign(vendor_id, device_id, _body(), actor))
 
 
 @bp_console_tv.put('/api/vendors/<int:vendor_id>/console-devices/stations/<int:console_id>/display')
 def configure_station_display(vendor_id, console_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     return _private(tv.set_station_input(vendor_id, console_id, _body(), actor))
 
 
 # ------------------------------------------------------------- PS TV fleet (sql/20261224_ps_tv_fleet.sql)
 
 def _manager(vendor_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     if not tv.role_allows(actor['role'], 'manager'):
         raise KioskError('role_not_allowed', 403)
     return actor
@@ -238,13 +238,13 @@ def _manager(vendor_id):
 
 @bp_console_tv.post('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/commands/<command_id>/cancel')
 def console_device_cancel(vendor_id, device_id, command_id):
-    actor = admin(vendor_id, 'gaming.manage')
+    actor = admin(vendor_id, 'tv.manage')
     return _private(tv.cancel_command(vendor_id, device_id, command_id, actor, actor['role']))
 
 
 @bp_console_tv.get('/api/vendors/<int:vendor_id>/console-devices/<int:device_id>/reports')
 def console_device_reports(vendor_id, device_id):
-    admin(vendor_id, 'gaming.manage')
+    admin(vendor_id, 'tv.manage')
     return _private(tv.device_reports(vendor_id, device_id))
 
 

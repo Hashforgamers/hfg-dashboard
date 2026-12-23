@@ -18,7 +18,10 @@ def staff_jwt(permissions):
 
 
 @pytest.fixture
-def app():
+def app(monkeypatch):
+    # staff_jwt() makes up a staff member; live access is covered in test_live_staff_access.py.
+    from app.services import rbac_service
+    monkeypatch.setattr(rbac_service, 'claims_permissions', lambda claims, vendor_id: claims['staff']['permissions'])
     app = Flask(__name__)
     app.config['JWT_SECRET_KEY'] = SECRET
     with app.app_context():

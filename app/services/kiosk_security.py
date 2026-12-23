@@ -63,10 +63,12 @@ def vendor_identity(token, permission='gaming.manage'):
     if isinstance(subject, dict) and subject.get('type') == 'vendor':
         vendor_id = positive_id(subject.get('id'))
     elif claims.get('scope') == 'vendor_access' and claims.get('type') == 'access':
-        allowed = (permission,) if isinstance(permission, str) else tuple(permission)
-        if not set(allowed) & set((claims.get('staff') or {}).get('permissions', [])):
-            raise KioskError('permission_denied', 403)
+        from app.services.rbac_service import claims_permissions
         vendor_id = positive_id(claims.get('vendor_id'))
+        allowed = {permission} if isinstance(permission, str) else set(permission)
+        # Current access, not the list frozen in the token at sign-in.
+        if not allowed & set(claims_permissions(claims, vendor_id)):
+            raise KioskError('permission_denied', 403)
     else:
         raise KioskError('vendor_token_required', 403)
     return {'kind': 'vendor', 'vendor_id': vendor_id}

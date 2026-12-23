@@ -35,12 +35,15 @@ ALL_PERMISSIONS: List[Permission] = [
     "wallet.refund",
     "wallet.adjust",
     "pc.control",
+    "pc.kiosk",
+    "tv.manage",
 ]
 
 # Added after cafes had already saved their own matrix. A save always stores every permission for
 # the owner, so an owner row without one of these means the matrix is older than the permission:
-# the role defaults apply until the next save.
-LATE_PERMISSIONS = ("pc.control",)
+# until the next save each role gets it if it holds the permission named here (the one that used to
+# cover it), or by the role defaults when that is None.
+LATE_PERMISSIONS = {"pc.control": None, "pc.kiosk": "gaming.manage", "tv.manage": "gaming.manage"}
 
 DEFAULT_ROLE_PERMISSIONS: Dict[Role, List[Permission]] = {
     "owner": ALL_PERMISSIONS,
@@ -62,6 +65,8 @@ DEFAULT_ROLE_PERMISSIONS: Dict[Role, List[Permission]] = {
         "reviews.manage",
         "cafe.switch",
         "pc.control",
+        "pc.kiosk",
+        "tv.manage",
     ],
     "staff": [
         "wallet.topup",
@@ -71,6 +76,8 @@ DEFAULT_ROLE_PERMISSIONS: Dict[Role, List[Permission]] = {
         "gamers.view",
         "store.manage",
         "games.manage",
+        "pc.kiosk",
+        "tv.manage",
     ],
 }
 
@@ -111,10 +118,11 @@ def get_role_permissions(vendor_id: int) -> Dict[str, List[str]]:
         if row.role in grouped and row.permission in ALL_PERMISSIONS:
             grouped[row.role].append(row.permission)
 
-    for permission in LATE_PERMISSIONS:
+    for permission, parent in LATE_PERMISSIONS.items():
         if permission not in grouped["owner"]:
             for role, defaults in DEFAULT_ROLE_PERMISSIONS.items():
-                if permission in defaults and permission not in grouped[role]:
+                granted = parent in grouped[role] if parent else permission in defaults
+                if granted and permission not in grouped[role]:
                     grouped[role].append(permission)
 
     return _normalize_matrix(grouped)
