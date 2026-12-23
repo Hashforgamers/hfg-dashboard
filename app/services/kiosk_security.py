@@ -242,7 +242,7 @@ def vendor_assignment(fn):
     """Protect the dashboard assignment path that can otherwise bypass redemption."""
     @wraps(fn)
     def wrapped():
-        identity = vendor_identity(bearer_token())
+        identity = vendor_identity(bearer_token(), ('gaming.manage', 'booking.manage'))
         body = request.get_json(silent=True) or {}
         if not isinstance(body, dict):
             raise KioskError('invalid_json', 400)
