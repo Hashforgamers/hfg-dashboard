@@ -128,6 +128,11 @@ def start(row):
     if action != 'new':
         # Debits continue from the end of the period already paid for.
         start_at = max(commerce.paid_through(current), now + timedelta(minutes=30))
+        if snapshot.get('reschedule'):
+            # Hash moved the date (subscription_schedule): start there, and close the approval
+            # before the current autopay debits so the cafe can never pay twice.
+            start_at = commerce.billing_datetime(snapshot['period_start'])
+            payload['expire_by'] = int(commerce.billing_datetime(snapshot['reschedule']['approve_by']).timestamp())
         payload['start_at'] = int(start_at.timestamp())
         if action == 'upgrade':
             upfront = int(snapshot['amount_paise'])
@@ -249,7 +254,25 @@ def _supersede(mandate):
             old_checkout.state = 'abandoned'
 
 
+def _drop_reschedules(mandate):
+    """The current autopay has debited, so a date change nobody approved is out of date."""
+    rows = SubscriptionCheckout.query.filter_by(vendor_id=mandate.vendor_id, state='mandate_pending').all()
+    for row in rows:
+        other = mandate_for_checkout(row.id)
+        if not row.snapshot.get('reschedule') or not other or other.id == mandate.id:
+            continue
+        try:
+            gateway.cancel_subscription(other.gateway_subscription_id)
+        except Exception as error:  # usually already expired at Razorpay
+            current_app.logger.warning('Cancel of outdated date change %s failed: %s', other.gateway_subscription_id, error)
+        other.status = 'cancelled'; other.cancelled_at = utcnow(); other.updated_at = utcnow()
+        row.state = 'abandoned'
+
+
 def _stop_access_extension(mandate):
+    live = commerce.live_mandate(mandate.vendor_id)
+    if live and live.id != mandate.id and live.subscription_id == mandate.subscription_id:
+        return  # replaced by another autopay on the same plan, which keeps the access
     sub = db.session.get(Subscription, mandate.subscription_id) if mandate.subscription_id else None
     if not sub or sub.status not in OPEN:
         return
@@ -259,12 +282,26 @@ def _stop_access_extension(mandate):
     sub.cancel_at_period_end = True
 
 
+def _apply_reschedule(mandate):
+    """The cafe approved a later date: keep its access until the debit on that date."""
+    checkout = db.session.get(SubscriptionCheckout, mandate.checkout_id)
+    sub = db.session.get(Subscription, mandate.subscription_id) if mandate.subscription_id else None
+    if not checkout or not checkout.snapshot.get('reschedule') or not sub or sub.status not in OPEN:
+        return
+    start_at = _as_utc(mandate.start_at)
+    if start_at > commerce.paid_through(sub):
+        sub.commercial_terms = dict(commerce.terms(sub), paid_through=start_at.isoformat())
+
+
 def sync(mandate, entity=None):
     """Pull the Razorpay subscription and its paid invoices, then apply them. Caller holds the vendor lock."""
     entity = entity or gateway.fetch_subscription(mandate.gateway_subscription_id)
     previous = mandate.status
     status = entity.get('status') or previous
     if previous == 'cancelled' and status in ('created',) + LIVE:
+        if status in LIVE:
+            # Our cancel never reached Razorpay and the cafe approved the old link since.
+            gateway.cancel_subscription(mandate.gateway_subscription_id)
         status = 'cancelled'  # we cancelled locally; Razorpay will catch up
     now = utcnow()
     mandate.status = status
@@ -277,6 +314,7 @@ def sync(mandate, entity=None):
     if status in LIVE + ('halted', 'completed') and not mandate.authorized_at:
         mandate.authorized_at = now
         _supersede(mandate)
+        _apply_reschedule(mandate)
     checkout = db.session.get(SubscriptionCheckout, mandate.checkout_id)
 
     if status != 'created':
@@ -299,6 +337,7 @@ def sync(mandate, entity=None):
             period_end = from_unix(invoice.get('billing_end')) or mandate.current_end \
                 or period_start + relativedelta(months=commerce.CYCLES[mandate.billing_cycle])
             apply_charge(mandate, payment, period_start, period_end)
+            _drop_reschedules(mandate)
             db.session.flush()
 
     sub = db.session.get(Subscription, mandate.subscription_id) if mandate.subscription_id else None
@@ -314,6 +353,8 @@ def sync(mandate, entity=None):
         sub.cancel_at_period_end = False
     if status in ENDED:
         _stop_access_extension(mandate)
+    if checkout and checkout.state == 'mandate_pending' and status in ('expired', 'cancelled'):
+        checkout.state = 'abandoned'  # never authorised; do not block the next purchase
     if checkout and checkout.state == 'mandate_pending' and status in LIVE:
         checkout.state = 'mandate'  # authorised; first debit / upgrade charge recorded separately
     if status == 'pending':

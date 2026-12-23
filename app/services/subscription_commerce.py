@@ -85,6 +85,41 @@ def renewable_legacy(vendor_id, current=None):
     return sub.package
 
 
+def plan_notice(vendor_id, sub):
+    """What to ask a cafe whose plan is no longer sold, or None when nothing needs an answer.
+
+    can_keep: the plan is closed to new cafes but this one may stay on it. Otherwise it is
+    withdrawn and the cafe has to choose another plan before the paid period ends."""
+    if not sub or not sub.package: return None
+    package = sub.package
+    if package.active and not is_legacy(package): return None
+    if not any(not is_legacy(row) for row in Package.query.filter_by(active=True).filter(Package.code!='early_onboard')):
+        return None  # nothing to move to yet
+    saved = terms(sub); choice = saved.get('plan_choice') or {}
+    can_keep = bool(package.active)
+    mandate = live_mandate(vendor_id)
+    charge = (mandate.charge_at or mandate.start_at) if mandate else None
+    return dict(package_code=package.code, package_name=saved['package_name'], can_keep=can_keep,
+                kept=can_keep and choice.get('choice')=='keep' and choice.get('package_code')==package.code,
+                recurring_paise=int(mandate.amount_paise if mandate else saved.get('recurring_paise') or 0),
+                billing_cycle=saved.get('billing_cycle'), autopay=bool(mandate),
+                renews_at=_as_utc(charge or paid_through(sub)).isoformat())
+
+
+def keep_plan(vendor_id):
+    """Record that the cafe chose to stay on a plan that is no longer sold. Caller holds the vendor lock."""
+    sub = get_active_subscription(vendor_id); notice = plan_notice(vendor_id, sub)
+    if not notice: raise ValueError('Your plan is still on sale. There is nothing to choose.')
+    if not notice['can_keep']: raise ValueError('This plan has been withdrawn. Choose one of the current plans.')
+    sub.commercial_terms = dict(terms(sub), plan_choice=dict(choice='keep', package_code=notice['package_code'], at=utcnow().isoformat()))
+    db.session.commit()
+    return plan_notice(vendor_id, sub)
+
+
+def add_cycle(start, cycle):
+    return start+relativedelta(months=CYCLES[cycle])
+
+
 def terms(sub):
     if sub.commercial_terms:
         saved = dict(sub.commercial_terms)
