@@ -212,6 +212,8 @@ def create_app():
     app.register_blueprint(bp_extensions)
     from app.controllers.delay_strikes_controller import bp_delay_strikes
     app.register_blueprint(bp_delay_strikes)
+    from app.controllers.admin_devices_controller import bp_admin_devices
+    app.register_blueprint(bp_admin_devices)
     from app.controllers.kiosk_pc_settings_controller import bp_kiosk_pc_settings
     app.register_blueprint(bp_kiosk_pc_settings)
     from app.controllers.pc_remote_controller import bp_pc_remote

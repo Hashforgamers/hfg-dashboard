@@ -1,7 +1,7 @@
-from app.services.kiosk_security import vendor_required
+from app.services.kiosk_security import KioskError, vendor_required
 from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy.exc import SQLAlchemyError
-from app.services.link_service import list_vendor_pcs, create_link, close_link
+from app.services.link_service import list_vendor_pcs, create_link
 from app.services.subscription_service import get_vendor_pc_limit
 from app.models.console_link_session import ConsoleLinkSession
 from app.models.console import Console
@@ -113,13 +113,21 @@ def unlink_pc(vendor_id):
         if data.get('session_id') is None and data.get('console_id') is None:
             return jsonify({"error": "Either session_id or console_id is required"}), 400
 
-        closed = close_link(
-            session_id=data.get('session_id'),
-            console_id=data.get('console_id'),
-            vendor_id=vendor_id,
-            reason="manual"
-        )
-        return jsonify({"closed": closed}), 200
+        console_id = data.get('console_id')
+        if console_id is None:
+            link = ConsoleLinkSession.query.filter_by(
+                id=data['session_id'], vendor_id=vendor_id, status='active').first()
+            if link is None:
+                return jsonify({"closed": 0, "message": "This PC is not linked."}), 200
+            console_id = link.console_id
+        from app.services.device_links import unlink
+        result = unlink(vendor_id, {'id': 'dashboard', 'name': 'Cafe dashboard'}, [console_id])
+        body = {"closed": len(result['unlinked'])}
+        if result['skipped']:
+            body["message"] = result['skipped'][0]['reason']
+        return jsonify(body), 200
+    except KioskError:
+        raise
     except SQLAlchemyError as e:
         current_app.logger.exception("Database error while unlinking PC for vendor_id=%s", vendor_id)
         return jsonify({"error": "Failed to unlink PC due to a database issue", "details": str(e)}), 500
