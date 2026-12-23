@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS', '_settlement_fields', '_group_checkout_transactions'}
+NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS', '_settlement_fields', '_group_checkout_transactions', '_split_of'}
 _spec = importlib.util.spec_from_file_location('settlement_math', ROOT / 'app/services/settlement_math.py')
 settlement_math = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(settlement_math)
@@ -52,6 +52,12 @@ def test_grouped_charge_lists_every_payment_behind_it():
     grouped, upi = h['_group_checkout_transactions']([charge(1, 10), charge(2, 11), charge(3, 11, 'upi')])
     assert grouped['transactionIds'] == [1, 2] and grouped['amount'] == 100 and grouped['bookingId'] == 10
     assert upi['transactionIds'] == [3]
+
+
+def test_split_copy_names_the_payment_it_came_from():
+    split_of = helpers()['_split_of']
+    refs = {'split:71': 71, 'settlement-abc': None, None: None, 'split:': None}
+    assert {ref: split_of(SimpleNamespace(reference_id=ref)) for ref in refs} == refs
 
 
 def test_excel_history_rows_are_already_local():

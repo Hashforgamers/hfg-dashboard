@@ -456,6 +456,12 @@ def _group_checkout_transactions(rows):
     return result
 
 
+def _split_of(txn):
+    """The payment this row was split from: hfg-booking stores each way of paying as its own row."""
+    root = str(getattr(txn, "reference_id", None) or "").partition("split:")
+    return int(root[2]) if not root[0] and root[1] and root[2].isdigit() else None
+
+
 def _settlement_fields(amount, app_fee, use_case, mode, status, source):
     """Who collected the money and what Hash owes for it (see settlement_math)."""
     settled = settlement_math.settle_row(amount, app_fee, use_case, mode, status, source)
@@ -622,6 +628,7 @@ def _transaction_report_row(txn, user_name):
     return {
         "id": txn.id,
         "transactionIds": [txn.id],  # what Edit payment changes; a grouped charge lists all of them
+        "splitOf": _split_of(txn),
         "bookingId": txn.booking_id,
         "slotDate": stamp_date,
         "playDate": txn.booked_date.isoformat() if txn.booked_date else None,
