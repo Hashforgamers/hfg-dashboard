@@ -2,7 +2,7 @@
 
 Cafe routes: named staff session with ``pc.kiosk``; each action also needs a
 minimum role (see app/services/pc_remote.py), and remote control / sending files need
-``pc.control`` (Team Access). Kiosk routes: the PC's link
+``pc.control`` and unlocking the whole PC ``pc.unlock`` (Team Access). Kiosk routes: the PC's link
 ``session_token`` (same bearer as /api/kiosk/session).
 """
 from flask import Blueprint, Response, jsonify, request
@@ -53,10 +53,11 @@ def _cafe(vendor_id):
     return actor, _role(vendor_id)
 
 
-def _can_control(vendor_id, role):
-    """Team Access > "PC Remote Control & Files" for this role."""
+def _pc_access(vendor_id, role):
+    """(remote control and files, unlock the whole PC) for this role, from Team Access."""
     from app.services.rbac_service import get_role_permissions
-    return 'pc.control' in get_role_permissions(vendor_id).get(role, [])
+    granted = get_role_permissions(vendor_id).get(role, [])
+    return 'pc.control' in granted, 'pc.unlock' in granted
 
 
 # ---- dashboard
@@ -65,21 +66,21 @@ def _can_control(vendor_id, role):
 @jwt_required()
 def fleet(vendor_id):
     _actor, role = _cafe(vendor_id)
-    return jsonify(service.fleet(vendor_id, role, _can_control(vendor_id, role)))
+    return jsonify(service.fleet(vendor_id, role, *_pc_access(vendor_id, role)))
 
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-actions')
 @jwt_required()
 def actions(vendor_id):
     _actor, role = _cafe(vendor_id)
-    return jsonify(service.catalog(role, _can_control(vendor_id, role)))
+    return jsonify(service.catalog(role, *_pc_access(vendor_id, role)))
 
 
 @bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-commands')
 @jwt_required()
 def create_command(vendor_id):
     actor, role = _cafe(vendor_id)
-    return jsonify(service.create(vendor_id, actor, role, _body())), 201
+    return jsonify(service.create(vendor_id, actor, role, _body(), _pc_access(vendor_id, role)[1])), 201
 
 
 @bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-wallpapers')
@@ -211,7 +212,7 @@ pc_control = _Control()
 @jwt_required()
 def start_remote_session(vendor_id):
     actor, role = _cafe(vendor_id)
-    return jsonify(pc_control.start_session(vendor_id, actor, role, _body(), _can_control(vendor_id, role))), 201
+    return jsonify(pc_control.start_session(vendor_id, actor, role, _body(), *_pc_access(vendor_id, role))), 201
 
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-remote-sessions')
@@ -241,7 +242,7 @@ def end_remote_session(vendor_id, session_id):
 @jwt_required()
 def create_file_transfer(vendor_id):
     actor, role = _cafe(vendor_id)
-    return jsonify(pc_control.create_transfer(vendor_id, actor, role, _body(), _can_control(vendor_id, role))), 201
+    return jsonify(pc_control.create_transfer(vendor_id, actor, role, _body(), _pc_access(vendor_id, role)[0])), 201
 
 
 @bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-file-transfers')

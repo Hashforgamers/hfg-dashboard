@@ -48,9 +48,6 @@ MODES = {
     'control': ('Remote control', True),
     'files': ('Send files', True),
 }
-ROLE_RANK = {'staff': 1, 'manager': 2, 'owner': 3}
-# Full access (kiosk steps aside: no lock screen, session QR or PIN) needs at least this role.
-UNLOCK_ROLE = 'manager'
 NO_CONTROL = 'Your role can\'t {}. The owner can turn on "PC Remote Control & Files" in Team Access.'
 ACTIVITY_STATES = ('idle', 'launching', 'playing', 'session', 'screensaver', 'locked')
 STORES = ('steam', 'epic', 'riot', 'battlenet', 'ea_app', 'ubisoft', 'gog', 'xbox', 'rockstar', 'local')
@@ -162,10 +159,6 @@ def _json(value):
         except ValueError:
             return None
     return value
-
-
-def role_allows(role, minimum):
-    return ROLE_RANK.get(role or '', 0) >= ROLE_RANK[minimum]
 
 
 def _text(value, name, limit, required=False):
@@ -369,13 +362,14 @@ def _kiosk_request(row, names=None):
             'expires_at': stamp(row['expires_at']), 'server_time': stamp(utcnow())}
 
 
-def start_session(vendor_id, actor, role, data, can_control):
+def start_session(vendor_id, actor, role, data, can_control, can_unlock):
     require_ready()
     if not isinstance(data, dict):
         raise CafeError('Supply a JSON object')
     mode = data.get('mode', 'control')
     if mode not in MODES:
         raise CafeError('mode must be control, view or files')
+    from app.services import pc_remote
     label, needs_control = MODES[mode]
     if needs_control and not can_control:
         raise CafeError(NO_CONTROL.format('send files to PCs' if mode == 'files' else 'control PCs'), 403)
@@ -392,15 +386,15 @@ def start_session(vendor_id, actor, role, data, can_control):
         raise CafeError('Full access is only for remote control')
     if keep and not unlock:
         raise CafeError('keep_unlocked needs unlock_pc')
-    if unlock and not role_allows(role, UNLOCK_ROLE):
-        raise CafeError(f'Only a {UNLOCK_ROLE} or above can unlock the whole PC', 403)
+    if unlock and not can_unlock:
+        # Full access: the kiosk steps aside, with no lock screen, session QR or PIN.
+        raise CafeError(pc_remote.NO_UNLOCK, 403)
     name, link_id = _pc(vendor_id, console_id)
     if link_id is None:
         raise CafeError(f'{name} is not linked to the kiosk app', 409)
     feature = 'receive_file' if mode == 'files' else 'remote_control'
     if not _supports(vendor_id, link_id, feature):
         raise CafeError(f'{name} needs the latest kiosk app for {label.lower()}.', 409)
-    from app.services import pc_remote
     if mode == 'control' and not force and pc_remote._busy(vendor_id, console_id):
         raise CafeError(f'A gamer is playing on {name}. Take control anyway?', 409)
     _expire(link_id=link_id)

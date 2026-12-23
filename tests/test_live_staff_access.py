@@ -46,7 +46,7 @@ def test_matrix_saved_before_pc_control_existed_keeps_managers_connected(env):
         env.db.session.add_all([Row(vendor_id=1, role=r, permission='gaming.manage') for r in ('owner', 'manager', 'staff')])
         env.db.session.commit()
         old = env.rbac.get_role_permissions(1)
-        assert 'pc.control' in old['manager'] and 'pc.control' not in old['staff']
+        assert {'pc.control', 'pc.unlock'} <= set(old['manager']) and not {'pc.control', 'pc.unlock'} & set(old['staff'])
         env.rbac.set_role_permissions(1, dict(old, manager=['gaming.manage']))
         assert env.rbac.get_role_permissions(1)['manager'] == ['gaming.manage']  # turned off stays off
 
