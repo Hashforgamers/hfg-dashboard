@@ -168,6 +168,7 @@ def staff_sessions(vendor_id):
     rows=RuntimeSession.query.filter_by(vendor_id=vendor_id).filter((RuntimeSession.ended_at.is_(None)) | (RuntimeSession.status=='ended_unsettled')).order_by(RuntimeSession.started_at.desc()).limit(100).all()
     from app.models.user import User
     from app.models.console import Console
+    from app.services.session_end_decision import station_name
     try:
         from app.services import console_tv
         tv_names=console_tv.tv_link_names(vendor_id)
@@ -175,7 +176,7 @@ def staff_sessions(vendor_id):
     items=[]
     for row in rows:
         snap=service.snapshot(row);user=db.session.get(User,row.user_id);console=db.session.get(Console,row.console_id)
-        snap.update(gamer_name=getattr(user,'name',None) or 'Guest',console_name=getattr(console,'console_name',None) or f'PC {row.console_id}')
+        snap.update(gamer_name=getattr(user,'name',None) or 'Guest',console_name=station_name(console,row.console_id))
         tv_name=tv_names.get(row.link_id)
         if tv_name: snap.update(console_name=tv_name,device_type='CONSOLE_TV')
         pending=ExtensionQuote.query.filter(ExtensionQuote.runtime_id==row.id,ExtensionQuote.status.in_(['approval_pending','conflict_pending'])).order_by(ExtensionQuote.starts_at.desc()).first()

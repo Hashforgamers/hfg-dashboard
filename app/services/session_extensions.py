@@ -92,7 +92,7 @@ def snapshot(row):
         'server_time':stamp(now),'started_at':stamp(row.started_at),'paid_until':stamp(row.paid_until),
         'reserved_until':stamp(row.reserved_until),'stop_at':stamp(row.stop_at),'auto_lock_at_end':False,
         'play_allowed':row.ended_at is None and (row.stop_at is None or now<row.stop_at),
-        'last_seen_at':stamp(row.last_seen_at),'ended_at':stamp(row.ended_at),'extension':{'mode':row.credit_mode,'rolling_enabled':row.rolling,'reason_code':row.reason,'request_id':pending.id if pending else None,'status':pending.status if pending else row.status,'requested_price_paise':pending.amount if pending else None,'credit_basis':row.credit_basis},
+        'last_seen_at':stamp(row.last_seen_at),'ended_at':stamp(row.ended_at),'extension':{'mode':row.credit_mode,'rolling_enabled':row.rolling,'reason_code':row.reason,'request_id':pending.id if pending else None,'status':pending.status if pending else row.status,'requested_price_paise':desk_amount(row,pending.amount) if pending else None,'credit_basis':row.credit_basis},
         'billing':{'currency':'INR','payment_method':'pay_at_desk' if row.source_kind=='booking' else 'cafe_wallet',
           'has_extension':bool(parts),'payment_status':'reconciliation_required' if row.reason=='billing_unavailable' else 'amount_due' if total-funded-collected-waived>0 else 'extension_reserved' if row.ended_at is None and any(p.amount>p.funding+p.credit_paid for p in parts) else 'settled' if row.ended_at else 'prepaid',
           'total_paise':total,'wallet_funded_paise':funded,'collected_paise':collected,
@@ -210,7 +210,7 @@ def quote(row):
     db.session.add(q);db.session.flush()
     w=runtime_wallet(row);fund=min(amount,max(0,w.balance-w.reserved)) if row.source_kind=='self_qr' else 0
     return q,{'quote_id':q.id,'revision':row.revision,'expires_at':stamp(q.expires_at),'interval_start':stamp(start),
-        'interval_end':stamp(end),'price_paise':amount,'wallet_funded_paise':fund,'credit_paise':amount-fund,
+        'interval_end':stamp(end),'price_paise':desk_amount(row,amount),'wallet_funded_paise':fund,'credit_paise':desk_amount(row,amount)-fund,
         'self_qr_credit_mode':settings(row.vendor_id)['self_qr_credit_mode'],
         'credit_limit_paise':settings(row.vendor_id)['credit_limit_paise'],
         'requires_owner_approval':row.source_kind=='self_qr' and amount>fund and settings(row.vendor_id)['self_qr_credit_mode']=='owner_approval'}
@@ -280,7 +280,7 @@ def grant(row,q,owner=False):
     row.reserved_until=q.ends_at;row.status='active';row.reason=None;row.stop_at=None;q.status='granted'
     decisions=_decisions()
     if decisions: decisions.clear(row,'The gamer added time on the PC.')
-    notice(row,'extension_granted',price_paise=q.amount,credit_authorized_paise=credit)
+    notice(row,'extension_granted',price_paise=desk_amount(row,q.amount),credit_authorized_paise=desk_amount(row,credit))
     if credit and row.source_kind=='self_qr': notice(row,'credit_authorized',amount_paise=credit,credit_basis=basis)
     changed(row,availability_changed=True);return True
 
@@ -292,7 +292,12 @@ def accrue(row,now=None,close=False):
         seconds=max(0,min((now-part.starts_at).total_seconds(),(part.ends_at-part.starts_at).total_seconds()))
         duration=max(1,math.ceil((part.ends_at-part.starts_at).total_seconds()))
         used=part.amount if now>=part.ends_at else min(part.amount,(part.amount*math.ceil(seconds)+duration-1)//duration)
-        used=max(part.charged,used)
+        used=desk_amount(row,max(part.charged,used))
+        if used>part.amount:
+            # Only a time quote accepted on the PC is priced in paise. Its amount is what the next
+            # quote is compared with for a price change, so it stays exact until this part is over.
+            if close or now>=part.ends_at: part.amount=used
+            else: used=part.amount
         # New wallet funds pay future usage; never retroactively reclassify credit.
         if row.source_kind=='self_qr' and now>=part.starts_at:
             remaining=part.amount-part.charged if not close else used-part.charged
@@ -341,6 +346,12 @@ def console_slot_rate(vendor_id,console_id):
     slot_seconds=max(lengths,key=lambda span:(lengths[span],-span)) if lengths else 3600
     return int(money(game.single_slot_price)*100),slot_seconds
 
+def desk_amount(row,paise):
+    """PC extra time on a booking is collected at the desk, so it is a whole rupee, rounded
+    up like the desk's own overtime (hfg-booking overtime_quote.price_overtime). QR sessions
+    are captured from the cafe wallet and keep paise."""
+    return paise if row.source_kind=='self_qr' else -(-paise//100)*100
+
 def rate_card_capped(row,start,end,amount):
     """The cafe's rate-card price for this stretch when it is lower than the
     slot-rate amount (None when slot pricing failed). It is never used to
@@ -356,7 +367,7 @@ def overtime_amount(row,start,end):
     except CafeError as exc:amount,error=None,exc
     amount=rate_card_capped(row,start,end,amount)
     if amount is None:raise error
-    return amount
+    return desk_amount(row,amount)
 
 def slot_overtime_amount(row,start,end):
     """Price play from start to end: the schedule-aware pricer first, the console's per-slot rate as fallback."""

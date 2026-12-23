@@ -165,6 +165,12 @@ def clear(row, message):
         row.reason = None
 
 
+def station_name(console, console_id):
+    """The station name the dashboard shows (consoles.model_number), else "PC <number>"."""
+    name = str(getattr(console, 'model_number', None) or '').strip()
+    return name or f"PC {getattr(console, 'console_number', None) or console_id}"
+
+
 def _console_name(console_id):
     try:
         from app.services import console_tv
@@ -174,12 +180,7 @@ def _console_name(console_id):
     if tv_name:
         return tv_name
     from app.models.console import Console
-    console = db.session.get(Console, console_id)
-    name = getattr(console, 'console_name', None)
-    if name:
-        return name
-    number = getattr(console, 'console_number', None)
-    return f'PC {number or console_id}'
+    return station_name(db.session.get(Console, console_id), console_id)
 
 
 def _gamer_name(user_id):

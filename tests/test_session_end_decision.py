@@ -113,6 +113,53 @@ def test_alert_then_hold_is_granted_and_billed_per_second(env, monkeypatch):
         assert 0 < due < part.amount
 
 
+def test_cards_show_the_station_name_not_the_console_id(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        from app.models.console import Console
+        e.db.session.execute(text('ALTER TABLE consoles ADD COLUMN model_number varchar')); e.db.session.commit()
+        monkeypatch.setattr(Console, 'model_number', 'PC02', raising=False)
+        rid, boundary, _ = booking_runtime(e, monkeypatch)
+        tick(e, monkeypatch, rid, boundary - timedelta(minutes=4))
+        items = e.app.test_client().get('/api/cafe/1/extensions', headers=auth(staff_token(e, 'owner'))).json['items']
+        assert [i['console_name'] for i in items if i['runtime_id'] == rid] == ['PC02']
+        events = [c for c in sys.modules['app.services.websocket_service'].socketio.emit.call_args_list
+                  if c.args and c.args[0] == 'session.end_decision']
+        assert events[-1].args[1]['console_name'] == 'PC02'
+        assert ed().station_name(types.SimpleNamespace(model_number=' ', console_number=2), 794) == 'PC 2'
+
+
+def test_extra_time_is_whole_rupees_rounded_up(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch)
+        tick(e, monkeypatch, rid, boundary - timedelta(minutes=4))
+        tick(e, monkeypatch, rid, boundary - timedelta(seconds=80))
+        seen = []
+        for seconds in (15, 45, 200, 410):  # Rs 50 per 30 min: 0.42, 1.25, 5.56, 11.39
+            row = tick(e, monkeypatch, rid, boundary + timedelta(seconds=seconds))
+            seen.append(se().snapshot(row)['billing']['amount_due_paise'])
+        assert seen == [100, 200, 600, 1200]
+        row = locked(e, rid); se().finish(row, boundary + timedelta(seconds=411)); e.db.session.commit()
+        assert se().snapshot(get(e, rid))['billing']['amount_due_paise'] == 1200
+
+
+def test_time_accepted_on_the_pc_is_quoted_and_billed_in_whole_rupees(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch, hold=False)
+        monkeypatch.setattr(se(), 'next_price', lambda row: (boundary, boundary + timedelta(minutes=30), 4980))
+        monkeypatch.setattr(se(), 'quoted_amount', lambda row, q: 4980)
+        clock(monkeypatch, boundary - timedelta(minutes=2))
+        row = locked(e, rid); row.last_seen_at = boundary - timedelta(minutes=2)
+        q, shown = se().quote(row)
+        assert shown['price_paise'] == shown['credit_paise'] == 5000 and q.amount == 4980
+        assert se().grant(row, q); e.db.session.commit()
+        clock(monkeypatch, boundary + timedelta(minutes=30))
+        row = locked(e, rid); se().finish(row, boundary + timedelta(minutes=30)); e.db.session.commit()
+        assert se().snapshot(get(e, rid))['billing']['amount_due_paise'] == 5000
+
+
 def test_hold_is_clipped_to_the_next_booking(env, monkeypatch):
     e = env
     with e.app.app_context():
