@@ -35,6 +35,7 @@ RBAC_ROUTE_RULES = [
     ("DELETE", r"^/api/vendor/(?P<vendor_id>\d+)/extras/category/\d+$", "extras.manage"),
     ("PUT", r"^/api/vendor/(?P<vendor_id>\d+)/extras/category/\d+/menu/\d+$", "extras.manage"),
     ("DELETE", r"^/api/vendor/(?P<vendor_id>\d+)/extras/category/\d+/menu/\d+$", "extras.manage"),
+    ("GET", r"^/api/vendor/(?P<vendor_id>\d+)/extra-services/photo-suggestions$", "extras.manage"),
     ("PATCH", r"^/api/vendor/(?P<vendor_id>\d+)/extra-services/category/\d+/menu/\d+/inventory$", "extras.manage"),
     *[(method, r"^/api/vendor/(?P<vendor_id>\d+)/extra-services/category/\d+/menu/\d+$", "extras.manage") for method in ("PUT", "PATCH")],
 
