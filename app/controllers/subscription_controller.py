@@ -87,6 +87,32 @@ def _subscription_status_snapshot(sub):
     }
 
 
+def _plan_notice(vendor_id, sub):
+    """The dashboard polls /status to decide its lock, so a notice must never break it."""
+    from app.services.subscription_commerce import plan_notice
+    try:
+        return plan_notice(vendor_id, sub)
+    except Exception:
+        current_app.logger.exception("Plan notice unavailable for vendor %s", vendor_id)
+        db.session.rollback()
+        return None
+
+
+@bp_subs.post('/plan-choice')
+def choose_to_keep_plan(vendor_id):
+    """The cafe answers the "your plan is no longer sold" question by staying on it."""
+    from app.services import subscription_commerce as commerce
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('choice') != 'keep':
+        return jsonify(error='choice must be "keep". To move, buy one of the current plans.'), 400
+    try:
+        commerce.lock_vendor(vendor_id)
+        return jsonify(plan_notice=commerce.keep_plan(vendor_id))
+    except ValueError as error:
+        db.session.rollback()
+        return jsonify(error=str(error)), 400
+
+
 @bp_subs.get('/')
 def get_subscription(vendor_id):
     """Get current subscription status for vendor"""
@@ -165,6 +191,7 @@ def check_subscription_status(vendor_id):
         "server_time_utc": now_utc.isoformat() + "Z",
         "active_subscription": _subscription_status_snapshot(sub),
         "latest_subscription": _subscription_status_snapshot(latest_sub),
+        "plan_notice": _plan_notice(vendor_id, sub),
     }
     return jsonify(payload), 200
 

@@ -117,3 +117,20 @@ The verified file is `HashDashPC_Setup_v1.0.0.exe` (34,804,132 bytes). The execu
 `tests/test_subscription_commerce.py` and `tests/test_subscription_checkout.py` cover real Flask routes/models with mocked payment-provider responses. Set `SUBSCRIPTION_TEST_DATABASE_URL` to an isolated PostgreSQL database to include concurrent webhook/link and migration-rerun checks. Each test creates and removes its own schema. Never point test fixtures at production.
 
 Frontend tests cover preview-before-payment, using the server order amount, invoice access and pending-payment recovery. Admin-auth tests cover missing credentials, malformed headers, invalid credentials and valid server-side sign-in. Production provider/webhook and physical Windows installation still require deployment smoke tests.
+
+## Next charge date (super admin)
+
+`hfg-onboard` forwards to these with the shared `SUPER_ADMIN_API_KEY`:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/admin/subscriptions/cafes/{vendor_id}/schedule` | Next charge date, amount, autopay state and any change waiting for approval |
+| POST | `/api/admin/subscriptions/cafes/{vendor_id}/schedule` | `{date: "YYYY-MM-DD"}` moves it. `result` is `changed` or `needs_approval` |
+| POST | `/api/admin/subscriptions/cafes/{vendor_id}/schedule/withdraw` | Drop a change the cafe has not approved |
+
+* Autopay off: the paid period ends on the new date, immediately.
+* Autopay on: Razorpay does not allow editing UPI or eMandate subscriptions, and only offers on domestic cards, so a replacement subscription starting on the new date (10 AM IST) is created and `pending.link` is its approval page. The old autopay stays on until the cafe approves, then it is cancelled. The link expires an hour before whichever debit is first, and is dropped if the old autopay debits, so the cafe is never charged twice.
+
+## Plans that are no longer sold
+
+`GET /status` returns `plan_notice` when the cafe's plan is `legacy` (`can_keep: true`) or inactive (`can_keep: false`) and another plan is on sale. `hash-dashboard` asks the cafe whether to continue. `POST /plan-choice {"choice": "keep"}` records that it stays; the answer is stored in `commercial_terms.plan_choice`. Nothing is cut off or changed by the notice itself: autopay continues until the cafe moves or turns it off.
