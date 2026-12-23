@@ -401,6 +401,24 @@ def _label_meal_sales(rows):
         row["label"] = _meal_sale_label(items.get(tx_id))
 
 
+def _attach_staff_family(vendor_id, rows):
+    """Name the employee and their family member on every charge of a staff family booking.
+
+    hfg-booking writes staff_family_bookings (20261224_staff_family.sql)."""
+    if not db.session.execute(text("SELECT to_regclass('staff_family_bookings')")).scalar():
+        return
+    families = {f["booking_id"]: f for f in db.session.execute(text(
+        "SELECT booking_id, staff_id, staff_name, staff_role, member_name, relation "
+        "FROM staff_family_bookings WHERE vendor_id=:v"), {"v": vendor_id}).mappings()}
+    for row, _, _ in rows:
+        family = families.get(row["bookingId"])
+        if family:
+            row["staffFamily"] = {
+                "staffId": family["staff_id"], "staffName": family["staff_name"], "staffRole": family["staff_role"],
+                "memberName": family["member_name"], "relation": family["relation"],
+            }
+
+
 def _group_checkout_transactions(rows):
     """Combine slot charges from the same checkout for the report."""
     from math import fsum
@@ -682,6 +700,7 @@ def get_transaction_report(to_date, from_date, vendor_id):
             result.append((row, txn.access_code_id, txn.game_id))
 
         _label_meal_sales(result)
+        _attach_staff_family(vendor_id, result)
         report = _group_checkout_transactions(result) + _cafe_wallet_report_rows(vendor_id, from_date, to_date)
         _attach_shift_names(vendor_id, from_date, to_date, report)
         report.sort(key=lambda row: (row.get("slotDate") or "", row.get("_sortStamp") or ""), reverse=True)
