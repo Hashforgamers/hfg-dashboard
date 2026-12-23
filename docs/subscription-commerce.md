@@ -134,3 +134,21 @@ Frontend tests cover preview-before-payment, using the server order amount, invo
 ## Plans that are no longer sold
 
 `GET /status` returns `plan_notice` when the cafe's plan is `legacy` (`can_keep: true`) or inactive (`can_keep: false`) and another plan is on sale. `hash-dashboard` asks the cafe whether to continue. `POST /plan-choice {"choice": "keep"}` records that it stays; the answer is stored in `commercial_terms.plan_choice`. Nothing is cut off or changed by the notice itself: autopay continues until the cafe moves or turns it off.
+
+## Sales discounts
+
+Run `sql/20261224_subscription_discounts.sql` first. Until then checkout works as before and giving a discount is refused.
+
+| Method | Path | Use |
+|---|---|---|
+| POST | `/api/admin/subscriptions/cafes/{vendor_id}/discount` | `{kind: "percent", percent}` or `{kind: "fixed", price, package_code, billing_cycle}`, plus `payments` (null means until removed) and `reason`. Replaces an earlier discount |
+| POST | `/api/admin/subscriptions/cafes/{vendor_id}/discount/approval` | Create the autopay approval link again |
+| POST | `/api/admin/subscriptions/cafes/{vendor_id}/discount/remove` | Stop it for future purchases |
+
+`GET …/schedule` includes `discount.current` and `discount.history`.
+
+* `terms.recurring_paise` stays the catalog price. `terms.discounted_paise` is what is charged, and `terms.discount` names the discount. Reasons and staff names are never sent to the cafe.
+* A percentage covers the plan and its extra PCs. A fixed price replaces only the plan price. A mid-period upgrade is reduced by the same share.
+* Every full period paid uses one discounted payment. Upgrades use none.
+* Autopay at a discount ends with the discount, because Razorpay cannot raise the price later without the cafe's approval. The cafe is then asked to turn it on again at the regular price. With one payment left and no autopay running, only paying once is offered.
+* If autopay is already on, the old price is debited until the cafe approves a replacement autopay (same mechanism as a date change). Removing a discount does not change an autopay the cafe already approved.

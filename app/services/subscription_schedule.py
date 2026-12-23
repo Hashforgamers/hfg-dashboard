@@ -20,6 +20,7 @@ from app.models.vendor import Vendor
 from app.services import razorpay_service as gateway
 from app.services import subscription_autopay as autopay
 from app.services import subscription_commerce as commerce
+from app.services import subscription_discount as discounts
 from app.services.subscription_service import _as_utc
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -69,7 +70,7 @@ def view(vendor_id):
     mandate = commerce.live_mandate(vendor_id)
     row, request = pending_request(vendor_id)
     terms = commerce.terms(sub) if sub else {}
-    amount = int(mandate.amount_paise) if mandate else int(terms.get('recurring_paise') or 0)
+    amount = int(mandate.amount_paise) if mandate else commerce.next_amount(sub) if sub else 0
     if mandate:
         mode, when = 'autopay', _next_charge(mandate, sub)
     elif sub:
@@ -84,9 +85,12 @@ def view(vendor_id):
         autopay_status=mandate.status if mandate else None,
         paid_through=_iso(commerce.paid_through(sub)) if sub else None,
         access_until=_iso(sub.current_period_end) if sub else None,
+        # autopay_waiting: autopay still debits another price than the one agreed, and no approval link is out.
+        discount=dict(discounts.admin_view(vendor_id), autopay_waiting=bool(
+            mandate and not row and discounts.charge(_agreed_terms(vendor_id, mandate)) != int(mandate.amount_paise))),
         plan_notice=commerce.plan_notice(vendor_id, sub) if sub else None,
-        pending=dict(date=row.snapshot['period_start'], approve_by=row.snapshot['reschedule'].get('approve_by'),
-                     link=request.short_url) if row and request else None)
+        pending=dict(kind=row.snapshot['reschedule'].get('kind', 'date'), date=row.snapshot['period_start'], approve_by=row.snapshot['reschedule'].get('approve_by'),
+                     link=request.short_url, amount_paise=int(request.amount_paise)) if row and request else None)
 
 
 def parse_date(value):
@@ -149,7 +153,7 @@ def change(vendor_id, value, actor):
     if not sub:
         raise ValueError('This cafe has no active plan. Give it a plan first.')
     if mandate:
-        _request_approval(vendor_id, sub, mandate, day, actor)
+        _request_approval(vendor_id, sub, mandate, actor, day=day)
         return 'needs_approval'
     _move_period(sub, day, actor)
     return 'changed'
@@ -177,41 +181,77 @@ def _move_period(sub, day, actor):
     current_app.logger.info('Cafe %s: %s moved the plan end from %s to %s', sub.vendor_id, actor, current, end)
 
 
-def _request_approval(vendor_id, sub, mandate, day, actor):
+def _agreed_terms(vendor_id, mandate):
+    """The autopay's plan at today's deal: the current discount, else the one it was approved with."""
+    terms = discounts.apply(vendor_id, mandate.terms)
+    if 'discount' in terms or 'discount' not in mandate.terms:
+        return terms
+    approved = discounts.by_terms(mandate.terms)
+    return dict(mandate.terms) if approved and discounts.remaining(approved) != 0 else terms
+
+
+def _request_approval(vendor_id, sub, mandate, actor, day=None, start_at=None):
+    """Ask the cafe to approve autopay again from a new day, or at a new price from start_at."""
     now = commerce.utcnow()
     if mandate.status == 'pending':
         raise ValueError('The last automatic debit failed and Razorpay is retrying it. Change the date after it is paid.')
     old_charge = _as_utc(_next_charge(mandate, sub))
-    if ist_date(old_charge) == day:
+    if day and ist_date(old_charge) == day:
         raise ValueError(f'The next deduction is already on {_label(day)}')
-    start_at = datetime.combine(day, CHARGE_TIME, IST).astimezone(timezone.utc)
+    if day:
+        start_at = datetime.combine(day, CHARGE_TIME, IST).astimezone(timezone.utc)
+    start_at = start_at or old_charge
     approve_by = min(start_at, old_charge) - APPROVAL_MARGIN
     if approve_by - now < APPROVAL_MARGIN:
-        if start_at <= old_charge:
+        if day and start_at <= old_charge:
             raise ValueError('Choose a later date. The cafe needs time to approve it before the deduction.')
         raise ValueError(f'The next deduction is on {_label(old_charge)}, too soon for the cafe to approve a change. '
                          'Change the date after it, or turn off autopay.')
-    terms = dict(mandate.terms)
+    terms = _agreed_terms(vendor_id, mandate)
+    amount = discounts.charge(terms)
     end = commerce.add_cycle(start_at, mandate.billing_cycle)
-    terms.update(cycle_start=start_at.isoformat(), cycle_end=end.isoformat(), recurring_paise=int(mandate.amount_paise),
-                 billing_cycle=mandate.billing_cycle)
+    terms.update(cycle_start=start_at.isoformat(), cycle_end=end.isoformat(), billing_cycle=mandate.billing_cycle)
     vendor = db.session.get(Vendor, vendor_id)
     package_id = db.session.get(SubscriptionCheckout, mandate.checkout_id).package_id
     row = SubscriptionCheckout(
         id=str(uuid4()), vendor_id=vendor_id, package_id=package_id, state='preview', created_at=now, expires_at=approve_by,
         snapshot=dict(terms=terms, action='renew', cycle_changed=False, dropped_features=[],
-                      amount_paise=int(mandate.amount_paise), currency='INR',
+                      amount_paise=amount, list_amount_paise=int(terms['recurring_paise']), currency='INR',
                       period_start=start_at.isoformat(), period_end=end.isoformat(),
                       base_subscription_id=sub.id, base_period_end=_as_utc(sub.current_period_end).isoformat(),
                       base_paid_through=commerce.paid_through(sub).isoformat(),
                       customer=dict(vendor_id=vendor_id, cafe_name=vendor.cafe_name if vendor else ''),
-                      description=f'Next deduction moved from {_label(old_charge)} to {_label(day)}',
+                      description=(f'Next deduction moved from {_label(old_charge)} to {_label(day)}' if day else 'New autopay price agreed with Hash'),
                       tax_note='Total payable as configured by Hash. No separate tax breakdown is applied.',
-                      reschedule=dict(from_date=old_charge.isoformat(), approve_by=approve_by.isoformat())))
+                      reschedule=dict(kind='date' if ist_date(start_at) != ist_date(old_charge) else 'price', from_date=old_charge.isoformat(), approve_by=approve_by.isoformat())))
     db.session.add(row)
     db.session.flush()
     autopay.start(row)
     current_app.logger.info('Cafe %s: %s asked to move the next debit from %s to %s', vendor_id, actor, old_charge, start_at)
+
+
+def offer_price(vendor_id, actor):
+    """Autopay keeps its old price until the cafe approves the discounted one. Asks for that.
+
+    Returns False when there is nothing to approve."""
+    commerce.lock_vendor(vendor_id)
+    row, _ = pending_request(vendor_id)
+    start_at = commerce.billing_datetime(row.snapshot['period_start']) if row else None  # keep a date already being asked for
+    _clear_unfinished(vendor_id)
+    commerce.lock_vendor(vendor_id)
+    mandate = commerce.live_mandate(vendor_id)
+    if mandate:
+        autopay.sync(mandate)
+        commerce.lock_vendor(vendor_id)
+        mandate = commerce.live_mandate(vendor_id)
+    sub = open_subscription(vendor_id)
+    if start_at and mandate and sub and ist_date(start_at) == ist_date(_as_utc(_next_charge(mandate, sub))):
+        start_at = None  # only the price was being asked for
+    if not mandate or not sub or (not start_at and discounts.charge(_agreed_terms(vendor_id, mandate)) == int(mandate.amount_paise)):
+        db.session.rollback()
+        return False
+    _request_approval(vendor_id, sub, mandate, actor, start_at=start_at)
+    return True
 
 
 def withdraw(vendor_id):
