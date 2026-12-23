@@ -448,7 +448,8 @@ def _group_checkout_transactions(rows):
         if len(charges) == 1 or len(booking_ids) != len(charges):
             result.extend(charges)
             continue
-        summary = dict(charges[0], bookingId=min(booking_ids))
+        summary = dict(charges[0], bookingId=min(booking_ids),
+                       transactionIds=[tx_id for charge in charges for tx_id in charge["transactionIds"]])
         for field in money_fields:
             summary[field] = round(fsum(float(charge[field] or 0) for charge in charges), 2)
         result.append(summary)
@@ -620,6 +621,7 @@ def _transaction_report_row(txn, user_name):
 
     return {
         "id": txn.id,
+        "transactionIds": [txn.id],  # what Edit payment changes; a grouped charge lists all of them
         "bookingId": txn.booking_id,
         "slotDate": stamp_date,
         "playDate": txn.booked_date.isoformat() if txn.booked_date else None,
