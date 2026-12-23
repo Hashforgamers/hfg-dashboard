@@ -1,11 +1,12 @@
 """Photo suggestions for menu items, looked up by the item's name.
 
 Packaged drinks and snacks come from Open Food Facts (real product photos, no key).
-Cooked and generic food comes from Pexels, which needs PEXELS_API_KEY; without the key
+Cooked and generic food comes from Pixabay, which needs PIXABAY_API_KEY; without the key
 only Open Food Facts is used. Google Images is not a source: most of it is copyrighted.
 
 Both services limit how often we may search (Open Food Facts: 10 a minute per server,
-Pexels: 200 an hour), so answers are cached and searches past the limit are skipped.
+Pixabay: 100 a minute, and it asks for answers to be kept 24 hours), so answers are cached
+and searches past the limit are skipped.
 
 When staff pick a photo the dashboard sends its link back as ``photo_url``. Only links on
 the two photo hosts are accepted (``accepts``), and Cloudinary makes our own copy.
@@ -26,9 +27,9 @@ CACHE_SECONDS = 24 * 3600
 CACHE_ITEMS = 1000
 
 FOOD_FACTS = 'openfoodfacts'
-PEXELS = 'pexels'
-HOSTS = {'images.openfoodfacts.org': FOOD_FACTS, 'images.pexels.com': PEXELS}
-CREDITS = {FOOD_FACTS: 'Photo: Open Food Facts contributors, CC BY-SA', PEXELS: 'Photo: Pexels'}
+PIXABAY = 'pixabay'
+HOSTS = {'images.openfoodfacts.org': FOOD_FACTS, 'pixabay.com': PIXABAY}
+CREDITS = {FOOD_FACTS: 'Photo: Open Food Facts contributors, CC BY-SA', PIXABAY: 'Photo: Pixabay'}
 
 # How people here write a name -> what the photo sites call it.
 BRAND_NAMES = {
@@ -38,14 +39,14 @@ BRAND_NAMES = {
 }
 # Cooked or generic food, where a stock photo beats a packet -> the search that finds it.
 DISHES = {
-    'maggi': 'masala noodles bowl', 'maggie': 'masala noodles bowl', 'noodles': 'noodles', 'chowmein': 'chow mein',
-    'fries': 'french fries', 'burger': 'burger', 'pizza': 'pizza', 'sandwich': 'sandwich', 'momo': 'momos dumplings',
-    'momos': 'momos dumplings', 'pasta': 'pasta', 'roll': 'kathi roll', 'wrap': 'wrap food', 'nuggets': 'chicken nuggets',
+    'maggi': 'noodles', 'maggie': 'noodles', 'noodles': 'noodles', 'chowmein': 'chow mein',
+    'fries': 'french fries', 'burger': 'burger', 'pizza': 'pizza', 'sandwich': 'sandwich', 'momo': 'dumplings',
+    'momos': 'dumplings', 'pasta': 'pasta', 'roll': 'kathi roll', 'wrap': 'wrap', 'nuggets': 'chicken nuggets',
     'samosa': 'samosa', 'pakoda': 'pakora', 'pakora': 'pakora', 'vada': 'vada pav', 'bhaji': 'pav bhaji',
     'dosa': 'dosa', 'idli': 'idli', 'paneer': 'paneer', 'biryani': 'biryani', 'rice': 'fried rice', 'thali': 'indian thali',
-    'chai': 'indian chai tea', 'tea': 'tea cup', 'coffee': 'coffee', 'shake': 'milkshake', 'milkshake': 'milkshake',
+    'chai': 'chai tea', 'tea': 'tea', 'coffee': 'coffee', 'shake': 'milkshake', 'milkshake': 'milkshake',
     'lassi': 'lassi', 'juice': 'fresh juice', 'mojito': 'mojito', 'lemonade': 'lemonade', 'popcorn': 'popcorn',
-    'omelette': 'omelette', 'omelet': 'omelette', 'egg': 'egg dish', 'toast': 'toast', 'waffle': 'waffle',
+    'omelette': 'omelette', 'omelet': 'omelette', 'egg': 'egg', 'toast': 'toast', 'waffle': 'waffle',
     'brownie': 'brownie', 'cake': 'cake', 'nachos': 'nachos', 'soup': 'soup', 'salad': 'salad', 'hotdog': 'hot dog',
 }
 _SIZE = re.compile(r'\b\d+(?:\.\d+)?\s*(?:ml|l|ltr|litres?|liters?|g|gm|gms|kg|pcs?|pieces?|oz)\b', re.I)
@@ -54,8 +55,8 @@ _FILLER = {'pack', 'packet', 'bottle', 'can', 'tin', 'small', 'medium', 'large',
 
 _lock = threading.Lock()
 _cache = OrderedDict()
-_calls = {FOOD_FACTS: deque(), PEXELS: deque()}
-_LIMITS = {FOOD_FACTS: (8, 60), PEXELS: (180, 3600)}
+_calls = {FOOD_FACTS: deque(), PIXABAY: deque()}
+_LIMITS = {FOOD_FACTS: (8, 60), PIXABAY: (90, 60)}
 
 
 class SourceBusy(Exception):
@@ -75,12 +76,12 @@ def clean_name(name):
 
 
 def dish_query(name):
-    """The stock-photo search for cooked food, or None when the name looks like a packaged product."""
+    """(full, plain) stock-photo searches for cooked food, or None when it looks like a packaged product."""
     words = name.split()
     for word in reversed(words):  # the dish is usually the last word: "cheese burger"
         if word in DISHES:
-            rest = [w for w in words if w != word]
-            return ' '.join(rest + [DISHES[word]])
+            rest = [w for w in words if w != word and w not in DISHES[word].split()]
+            return ' '.join(rest + [DISHES[word]]), DISHES[word]
     return None
 
 
@@ -131,23 +132,27 @@ def _food_facts(query):
     return [photo for _, photo in sorted(ranked, key=lambda row: row[0])][:MAX_PHOTOS]
 
 
-def _pexels(query):
-    key = current_app.config.get('PEXELS_API_KEY')
+def _pixabay(query, fallback=None):
+    key = current_app.config.get('PIXABAY_API_KEY')
     if not key:
         return []
-    _take_turn(PEXELS)
-    response = requests.get('https://api.pexels.com/v1/search', timeout=TIMEOUT, headers={'Authorization': key},
-                            params={'query': query, 'per_page': MAX_PHOTOS, 'orientation': 'landscape'})
+    _take_turn(PIXABAY)
+    response = requests.get('https://pixabay.com/api/', timeout=TIMEOUT, params={
+        'key': key, 'q': query[:100], 'image_type': 'photo', 'category': 'food', 'safesearch': 'true',
+        'per_page': MAX_PHOTOS})
     response.raise_for_status()
     photos = []
-    for item in (response.json() or {}).get('photos') or []:
-        src = item.get('src') or {}
-        if accepts(src.get('large')):
-            photos.append({'url': src['large'], 'thumb_url': src.get('tiny') or src['large'],
-                           'title': _text(item.get('alt')) or query, 'source': PEXELS,
-                           'credit': f"{_text(item.get('photographer')) or 'Photographer'} on Pexels",
-                           'source_url': item.get('url')})
-    return photos
+    for item in (response.json() or {}).get('hits') or []:
+        url = item.get('webformatURL')  # works for 24 hours; saving the item makes our own copy
+        if accepts(url):
+            photos.append({'url': url, 'thumb_url': item.get('previewURL') or url,
+                           'title': _text(item.get('tags')) or query, 'source': PIXABAY,
+                           'credit': f"{_text(item.get('user')) or 'Photographer'} on Pixabay",
+                           'source_url': item.get('pageURL')})
+    if len(photos) < ENOUGH and fallback and fallback != query:  # "peri peri fries" -> "french fries"
+        have = {photo['source_url'] for photo in photos}
+        photos += [photo for photo in _pixabay(fallback) if photo['source_url'] not in have]
+    return photos[:MAX_PHOTOS]
 
 
 def suggest(name):
@@ -162,9 +167,9 @@ def suggest(name):
             _cache.move_to_end(query)
             return saved[1]
     dish = dish_query(query)
-    sources = [(_food_facts, query), (_pexels, f'{query} food')]
+    sources = [(_food_facts, (query,)), (_pixabay, (query,))]
     if dish:
-        sources = [(_pexels, dish), (_food_facts, query)]
+        sources = [(_pixabay, dish), (_food_facts, (query,))]
     photos, complete = [], True
     # "Nescafe coffee" could be a cup or a jar, so a dish with more words in its name shows both.
     both = bool(dish) and len(query.split()) > 1
@@ -172,7 +177,7 @@ def suggest(name):
         if len(photos) >= ENOUGH and not both:
             break
         try:
-            photos = photos[:ENOUGH if both else MAX_PHOTOS] + search(words)
+            photos = photos[:ENOUGH if both else MAX_PHOTOS] + search(*words)
         except SourceBusy:
             complete = False
         except (requests.RequestException, ValueError, AttributeError, TypeError) as error:
@@ -196,6 +201,8 @@ def _source(url):
         parts = urlsplit(url)
         if parts.scheme != 'https' or parts.port or parts.username or parts.password:
             return None
+        if parts.hostname == 'pixabay.com' and not parts.path.startswith('/get/'):
+            return None  # only its image links, not its pages
         return HOSTS.get(parts.hostname)
     except ValueError:
         return None

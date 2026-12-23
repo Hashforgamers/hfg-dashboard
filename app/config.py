@@ -51,8 +51,8 @@ class Config:
     CLOUDINARY_API_KEY = os.getenv('CLOUDINARY_API_KEY')
     CLOUDINARY_API_SECRET = os.getenv('CLOUDINARY_API_SECRET')
 
-    # Menu item photo suggestions. Without the Pexels key only packaged products get photos.
-    PEXELS_API_KEY = os.getenv('PEXELS_API_KEY')
+    # Menu item photo suggestions. Without the Pixabay key only packaged products get photos.
+    PIXABAY_API_KEY = os.getenv('PIXABAY_API_KEY')
     OPEN_FOOD_FACTS_USER_AGENT = os.getenv('OPEN_FOOD_FACTS_USER_AGENT', '')
 
     KIOSK_WS_URL = os.getenv("KIOSK_WS_URL", "")

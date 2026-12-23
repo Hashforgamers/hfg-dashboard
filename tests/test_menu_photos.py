@@ -17,10 +17,10 @@ def off(code, name, brands=(), **extra):
             'image_front_url': f'{base}.400.jpg', 'image_front_small_url': f'{base}.200.jpg', **extra}
 
 
-def pexel(n):
-    base = f'https://images.pexels.com/photos/{n}/a.jpeg'
-    return {'url': f'https://www.pexels.com/photo/{n}/', 'photographer': 'Asha', 'alt': 'Fries',
-            'src': {'large': f'{base}?w=940', 'tiny': f'{base}?w=280'}}
+def stock(n):
+    return {'pageURL': f'https://pixabay.com/photos/{n}/', 'user': 'Asha', 'tags': 'fries, food',
+            'webformatURL': f'https://pixabay.com/get/{n}_640.jpg',
+            'previewURL': f'https://cdn.pixabay.com/photo/{n}_150.jpg'}
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def photos(monkeypatch):
         if isinstance(rows, Exception):
             raise rows
         return types.SimpleNamespace(raise_for_status=lambda: None,
-                                     json=lambda: {'hits' if food else 'photos': rows})
+                                     json=lambda: {'hits': rows})
     monkeypatch.setattr(module.requests, 'get', get)
     module.app = Flask(__name__)
     with module.app.app_context():
@@ -50,6 +50,9 @@ def test_names_are_cleaned_before_searching(photos):
     assert photos.clean_name('Cold Coffee') == 'cold coffee'
     assert photos.clean_name('Combo') == 'combo'
     assert photos.clean_name(None) == ''
+    assert photos.dish_query('french fries') == ('french fries', 'french fries')
+    assert photos.dish_query('cheese burger') == ('cheese burger', 'burger')
+    assert photos.dish_query('sprite') is None
 
 
 def test_products_match_every_word_and_put_indian_packs_first(photos):
@@ -61,16 +64,24 @@ def test_products_match_every_word_and_put_indian_packs_first(photos):
     assert found[2]['title'] == 'Zero'
 
 
-def test_dishes_use_pexels_first_and_products_without_a_key(photos):
+def test_dishes_use_pixabay_first_and_products_without_a_key(photos):
     photos.hits = [off('1', 'Fries')]
-    photos.stock = [pexel(n) for n in range(6)]
+    photos.stock = [stock(n) for n in range(6)]
     assert [p['source'] for p in photos.suggest('Fries')] == ['openfoodfacts']
     photos._cache.clear(); photos.asked.clear()
-    photos.app.config['PEXELS_API_KEY'] = 'secret-key'
+    photos.app.config['PIXABAY_API_KEY'] = 'secret-key'
     found = photos.suggest('Fries')
-    assert {p['source'] for p in found} == {'pexels'} and len(found) == 6
-    assert len(photos.asked) == 1 and photos.asked[0][1]['query'] == 'french fries'
+    assert {p['source'] for p in found} == {'pixabay'} and len(found) == 6
+    assert len(photos.asked) == 1 and photos.asked[0][1]['q'] == 'french fries'
     assert 'secret-key' not in repr(found)
+
+
+def test_a_dish_with_few_photos_falls_back_to_its_plain_name(photos):
+    photos.app.config['PIXABAY_API_KEY'] = 'secret-key'
+    photos.stock = [stock(1)]
+    found = photos.suggest('Peri Peri Fries')
+    assert [params.get('q') for _, params, _ in photos.asked] == ['peri peri french fries', 'french fries', 'peri peri fries']
+    assert len(found) == 1
 
 
 def test_answers_are_cached_but_failures_are_retried(photos):
@@ -93,9 +104,9 @@ def test_short_names_are_not_searched(photos):
 
 
 @pytest.mark.parametrize('url', [
-    'http://images.pexels.com/a.jpg', 'https://images.pexels.com.evil.test/a.jpg', 'https://evil.test/images.pexels.com',
-    'https://images.pexels.com@evil.test/a.jpg', 'https://169.254.169.254/latest', 'file:///etc/passwd',
-    'https://images.pexels.com:8443/a.jpg', 'https://[bad', '', None, 5])
+    'http://pixabay.com/get/a.jpg', 'https://pixabay.com.evil.test/get/a.jpg', 'https://evil.test/pixabay.com',
+    'https://pixabay.com@evil.test/get/a.jpg', 'https://169.254.169.254/latest', 'file:///etc/passwd',
+    'https://pixabay.com:8443/get/a.jpg', 'https://pixabay.com/photos/1/', 'https://[bad', '', None, 5])
 def test_only_links_on_the_two_photo_sites_are_accepted(photos, url):
     assert not photos.accepts(url)
 
@@ -122,7 +133,7 @@ def cloud(photos, monkeypatch):
 def test_picked_photo_is_copied_to_cloudinary_and_products_are_not_cropped(cloud):
     save = cloud.CloudinaryMenuImageService.upload_menu_item_image
     product = 'https://images.openfoodfacts.org/images/products/1/front.400.jpg'
-    dish = 'https://images.pexels.com/photos/1/a.jpeg'
+    dish = 'https://pixabay.com/get/1_640.jpg'
     assert save(None, 1, 'Drinks', 'Sprite', photo_url=product)['success']
     assert save(None, 1, 'Food', 'Fries', photo_url=dish)['success']
     assert [(source, o['transformation'][0]['crop']) for source, o in cloud.sent] == [(product, 'pad'), (dish, 'fill')]
