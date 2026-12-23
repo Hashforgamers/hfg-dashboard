@@ -63,7 +63,8 @@ def vendor_identity(token, permission='gaming.manage'):
     if isinstance(subject, dict) and subject.get('type') == 'vendor':
         vendor_id = positive_id(subject.get('id'))
     elif claims.get('scope') == 'vendor_access' and claims.get('type') == 'access':
-        if permission not in (claims.get('staff') or {}).get('permissions', []):
+        allowed = (permission,) if isinstance(permission, str) else tuple(permission)
+        if not set(allowed) & set((claims.get('staff') or {}).get('permissions', [])):
             raise KioskError('permission_denied', 403)
         vendor_id = positive_id(claims.get('vendor_id'))
     else:
@@ -76,7 +77,9 @@ def runtime_identity():
     if not token:
         raise KioskError('token_required')
     # Link tokens are opaque; JWTs have exactly three dot-separated parts.
-    return vendor_identity(token) if token.count('.') == 2 else linked_identity(token)
+    # Starting and ending a gamer's session is Front Desk work: staff with bookings access may do it
+    # even when the cafe has turned off Gaming Stations (console setup) for them.
+    return vendor_identity(token, ('gaming.manage', 'booking.manage')) if token.count('.') == 2 else linked_identity(token)
 
 
 def check_scope(identity, vendor_id, console_id=None, game_id=None):
@@ -239,7 +242,7 @@ def vendor_assignment(fn):
     """Protect the dashboard assignment path that can otherwise bypass redemption."""
     @wraps(fn)
     def wrapped():
-        identity = vendor_identity(bearer_token())
+        identity = vendor_identity(bearer_token(), ('gaming.manage', 'booking.manage'))
         body = request.get_json(silent=True) or {}
         if not isinstance(body, dict):
             raise KioskError('invalid_json', 400)
