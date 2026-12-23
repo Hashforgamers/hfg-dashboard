@@ -38,6 +38,7 @@ from app.models.paymentMethod import PaymentMethod
 from app.models.paymentVendorMap import PaymentVendorMap
 from app.models.bookingExtraService import BookingExtraService
 from app.models.bookingSquadMember import BookingSquadMember
+from app.services.squad_gamers import friend_visits, players_by_booking
 from app.models.vendorTaxProfile import VendorTaxProfile
 
 from .models.hardwareSpecification import HardwareSpecification
@@ -4140,7 +4141,8 @@ def get_your_gamers(vendor_id):
             return jsonify([])
 
         # Prepare sets for bulk fetch
-        user_ids = list({t.user_id for t in transactions})
+        friends = friend_visits(db.session, vendor_id)
+        user_ids = list({t.user_id for t in transactions} | {f["user_id"] for f in friends})
         booking_ids = list({t.booking_id for t in transactions})
         trans_ids = list({t.id for t in transactions})
         promo_table = f"VENDOR_{vendor_id}_PROMO_DETAIL"
@@ -4161,6 +4163,21 @@ def get_your_gamers(vendor_id):
         # Start building user summary
         user_summary = {}
 
+        def _summary_for(user_obj, visited_on):
+            return user_summary.setdefault(user_obj.id, {
+                "id": user_obj.id,
+                "name": user_obj.name,
+                "contact": user_obj.contact_info.phone if user_obj.contact_info else "N/A",
+                "totalSlots": 0,
+                "paidSlots": 0,
+                "totalAmount": 0.0,
+                "promoCodesUsed": 0,
+                "discountAvailed": 0.0,
+                "lastVisit": visited_on,
+                "membershipTier": "Silver",
+                "notes": "N/A"
+            })
+
         for trans in transactions:
             user_id = trans.user_id
             booking_id = trans.booking_id
@@ -4174,23 +4191,8 @@ def get_your_gamers(vendor_id):
             if not user_obj or (not booking and not imported_session):
                 continue
 
-            phone = user_obj.contact_info.phone if user_obj.contact_info else "N/A"
-
-            if user_id not in user_summary:
-                user_summary[user_id] = {
-                    "id": user_id,
-                    "name": user_obj.name,
-                    "contact": phone,
-                    "totalSlots": 0,
-                    "totalAmount": 0.0,
-                    "promoCodesUsed": 0,
-                    "discountAvailed": 0.0,
-                    "lastVisit": booked_date,
-                    "membershipTier": "Silver",
-                    "notes": "N/A"
-                }
-
-            summary = user_summary[user_id]
+            summary = _summary_for(user_obj, booked_date)
+            summary["paidSlots"] += 1
             summary["totalSlots"] += 1
             summary["totalAmount"] += amount
             summary["lastVisit"] = max(summary["lastVisit"], booked_date)
@@ -4200,6 +4202,14 @@ def get_your_gamers(vendor_id):
                 summary["promoCodesUsed"] += 1
                 summary["discountAvailed"] += float(discount)
 
+        # Friends on someone else's booking: they played, the main gamer's bill has the money.
+        for friend in friends:
+            user_obj = users.get(friend["user_id"])
+            if user_obj and friend["booking_id"] in bookings:
+                summary = _summary_for(user_obj, friend["visited_on"])
+                summary["totalSlots"] += 1
+                summary["lastVisit"] = max(summary["lastVisit"], friend["visited_on"])
+
         # Final formatting
         result = []
         for user in user_summary.values():
@@ -4208,7 +4218,8 @@ def get_your_gamers(vendor_id):
             discount = user["discountAvailed"]
             net = total_amount - discount
 
-            user["averagePerSlot"] = round(total_amount / total_slots) if total_slots else 0
+            paid_slots = user.pop("paidSlots")
+            user["averagePerSlot"] = round(total_amount / paid_slots) if paid_slots else 0
             user["netRevenue"] = round(net)
 
             if total_slots > 10:
@@ -4238,10 +4249,12 @@ def get_gamer_profile(vendor_id, user_id):
             .order_by(Transaction.booked_date.desc(), Transaction.booking_time.desc(), Transaction.id.desc())
             .all()
         )
-        if not transactions:
+        friend_rows = friend_visits(db.session, vendor_id, user_id)
+        if not transactions and not friend_rows:
             return jsonify({"message": "This gamer has no history at this cafe"}), 404
 
-        booking_ids = [t.booking_id for t in transactions if t.booking_id]
+        booking_ids = list({t.booking_id for t in transactions if t.booking_id} | {f["booking_id"] for f in friend_rows})
+        players = players_by_booking(db.session, booking_ids)
         bookings = {b.id: b for b in Booking.query.filter(Booking.id.in_(booking_ids)).all()} if booking_ids else {}
         slot_ids = {b.slot_id for b in bookings.values() if b.slot_id}
         slots = {s.id: s for s in Slot.query.filter(Slot.id.in_(slot_ids)).all()} if slot_ids else {}
@@ -4262,6 +4275,18 @@ def get_gamer_profile(vendor_id, user_id):
         def _fmt_time(value):
             return value.strftime("%H:%M") if value else None
 
+        def _played_with(booking_id):
+            return [p["name"] for p in players.get(booking_id, []) if p["user_id"] != user_id]
+
+        def _slot_minutes(slot):
+            if not (slot and slot.start_time and slot.end_time):
+                return None
+            start_dt = datetime.combine(date.today(), slot.start_time)
+            end_dt = datetime.combine(date.today(), slot.end_time)
+            if end_dt <= start_dt:
+                end_dt += timedelta(days=1)
+            return round((end_dt - start_dt).total_seconds() / 60)
+
         history = []
         total_amount = 0.0
         total_discount = 0.0
@@ -4272,14 +4297,8 @@ def get_gamer_profile(vendor_id, user_id):
             booking = bookings.get(t.booking_id) if t.booking_id else None
             slot = slots.get(booking.slot_id) if booking else None
             game = games.get(booking.game_id) if booking else None
-            minutes = None
-            if slot and slot.start_time and slot.end_time:
-                start_dt = datetime.combine(date.today(), slot.start_time)
-                end_dt = datetime.combine(date.today(), slot.end_time)
-                if end_dt <= start_dt:
-                    end_dt += timedelta(days=1)
-                minutes = round((end_dt - start_dt).total_seconds() / 60)
-                total_minutes += minutes
+            minutes = _slot_minutes(slot)
+            total_minutes += minutes or 0
             amount = float(t.amount or 0)
             discount = promo_dict.get(t.id, 0.0)
             total_amount += amount
@@ -4306,7 +4325,37 @@ def get_gamer_profile(vendor_id, user_id):
                 "source": t.source_channel,
                 "settlement_status": t.settlement_status,
                 "staff_name": t.initiated_by_staff_name,
+                "played_with": _played_with(t.booking_id),
+                "joined_as_friend": False,
             })
+
+        paid_sessions = len(history)
+        for friend in friend_rows:
+            booking = bookings.get(friend["booking_id"])
+            if not booking:
+                continue
+            slot = slots.get(booking.slot_id)
+            game = games.get(booking.game_id)
+            minutes = _slot_minutes(slot)
+            total_minutes += minutes or 0
+            visited_on = friend["visited_on"]
+            visit_days.add(visited_on)
+            if game:
+                game_counts[game.game_name] = game_counts.get(game.game_name, 0) + 1
+            history.append({
+                "transaction_id": None, "booking_id": booking.id,
+                "date": visited_on.isoformat(),
+                "start_time": _fmt_time(slot.start_time) if slot else None,
+                "end_time": _fmt_time(slot.end_time) if slot else None,
+                "duration_minutes": minutes, "console_type": game.game_name if game else None,
+                "status": booking.status, "amount": 0, "meals_amount": 0, "discount": 0,
+                "payment_mode": None, "booking_type": None, "source": None,
+                "settlement_status": None, "staff_name": None,
+                "played_with": _played_with(booking.id), "joined_as_friend": True,
+            })
+        if friend_rows:
+            # Stable: the gamer's own bookings keep their order within a day.
+            history.sort(key=lambda h: h["date"] or "", reverse=True)
 
         sessions = len(history)
         if sessions > 10:
@@ -4330,7 +4379,7 @@ def get_gamer_profile(vendor_id, user_id):
                 "total_amount": round(total_amount, 2),
                 "total_discount": round(total_discount, 2),
                 "net_revenue": round(total_amount - total_discount, 2),
-                "average_per_session": round(total_amount / sessions, 2) if sessions else 0,
+                "average_per_session": round(total_amount / paid_sessions, 2) if paid_sessions else 0,
                 "hours_played": round(total_minutes / 60, 1),
                 "first_visit": min(visit_days).isoformat() if visit_days else None,
                 "last_visit": max(visit_days).isoformat() if visit_days else None,
@@ -4386,33 +4435,19 @@ def get_your_gamers_stats(vendor_id):
 
             return (total_minutes / len(rows)) / 60.0
 
-        total_gamers = (
-            db.session.query(func.count(func.distinct(Transaction.user_id)))
-            .filter(Transaction.vendor_id == vendor_id)
-            .scalar()
-            or 0
-        )
+        friends = friend_visits(db.session, vendor_id)
 
-        current_gamers = (
-            db.session.query(func.count(func.distinct(Transaction.user_id)))
-            .filter(
-                Transaction.vendor_id == vendor_id,
-                Transaction.booking_date >= current_start,
-                Transaction.booking_date < current_end_exclusive,
-            )
-            .scalar()
-            or 0
-        )
-        previous_gamers = (
-            db.session.query(func.count(func.distinct(Transaction.user_id)))
-            .filter(
-                Transaction.vendor_id == vendor_id,
-                Transaction.booking_date >= previous_start,
-                Transaction.booking_date < previous_end_exclusive,
-            )
-            .scalar()
-            or 0
-        )
+        def _count_gamers(start=None, end=None):
+            """Payers and the friends who played with them, each once."""
+            query = db.session.query(Transaction.user_id).filter(Transaction.vendor_id == vendor_id)
+            if start:
+                query = query.filter(Transaction.booking_date >= start, Transaction.booking_date < end)
+            ids = {row[0] for row in query.distinct() if row[0]}
+            return len(ids | {f["user_id"] for f in friends if not start or start <= f["booked_on"] < end})
+
+        total_gamers = _count_gamers()
+        current_gamers = _count_gamers(current_start, current_end_exclusive)
+        previous_gamers = _count_gamers(previous_start, previous_end_exclusive)
 
         average_revenue = (
             db.session.query(func.avg(Transaction.amount))
