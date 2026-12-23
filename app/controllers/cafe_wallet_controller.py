@@ -544,6 +544,9 @@ def desk_activity(vendor_id):
     for row in queries[0].order_by(CafeAudit.created_at.desc(),CafeAudit.id.desc()).limit(limit).all():
         item = serialize(row)
         item['id'] = f'audit-{row.id}'
+        # A discarded transaction keeps a full copy of its rows for restoring; the page needs only the summary.
+        if isinstance(item.get('details'), dict) and 'rows' in item['details']:
+            item['details'] = {k: v for k, v in item['details'].items() if k != 'rows'}
         records.append(item)
     for row in queries[1].order_by(CafeLedger.created_at.desc(),CafeLedger.id.desc()).limit(limit).all():
         records.append(dict(id=f'payment-{row.id}', actor_name=row.actor_name, action=row.kind,

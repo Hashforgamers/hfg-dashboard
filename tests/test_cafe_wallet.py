@@ -781,3 +781,14 @@ def test_agent_qr_returns_dashboard_station_name(env):
     e=env;client=e.app.test_client()
     body=client.post('/api/cafe/agent/qr',headers=auth('agent-secret')).json
     assert body['console_id']==1 and body['console_name']=='PC 1'
+
+
+def test_discarded_transaction_shows_its_reason_but_not_the_saved_rows(env):
+    e=env
+    with e.app.app_context():
+        token=staff_token(e,role='owner')
+        e.db.session.add(e.m.CafeAudit(vendor_id=1,actor_id='1',actor_name='Bina',action='payment.discarded',
+            details={'booking_id':7,'amount':50000,'reason':'Test entry','rows':{'transactions':[{'id':1}]}}))
+        e.db.session.commit()
+    entry=[r for r in e.app.test_client().get('/api/cafe/1/activity',headers=auth(token)).json if r['action']=='payment.discarded'][0]
+    assert entry['details']=={'booking_id':7,'amount':50000,'reason':'Test entry'}

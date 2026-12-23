@@ -152,6 +152,15 @@ def _exists(table):
     return bool(db.session.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar())
 
 
+def _discarded_bookings(vendor_id):
+    if not _exists("cafe_activity_audit"):
+        return []
+    return [r[0] for r in db.session.execute(text("""
+        SELECT DISTINCT CAST(details->>'booking_id' AS int) FROM cafe_activity_audit
+        WHERE vendor_id = :v AND action = 'payment.discarded' AND details->>'booking_id' IS NOT NULL
+    """), {"v": vendor_id})]
+
+
 def load(vendor_id: int, days: int, today: date | None = None) -> dict:
     vendor_id = int(vendor_id)
     today = today or (datetime.utcnow() + IST_OFFSET).date()
@@ -212,20 +221,22 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
     sessions, food = [], []
     dash = f"VENDOR_{vendor_id}_DASHBOARD"
     if _exists(dash.lower()) or _exists(dash):
+        # The owner discarded these bills: their play time and food must not count either.
+        discarded = _discarded_bookings(vendor_id)
         sessions = [dict(r._mapping) for r in db.session.execute(text(f"""
             SELECT d.book_id, d.console_id, d.game_id, d.user_id, d.date, d.start_time, d.end_time,
                    d.book_status, b.status AS booking_status
             FROM {dash} d LEFT JOIN bookings b ON b.id = d.book_id
-            WHERE d.date BETWEEN :f AND :t
-        """), {"f": prev_start, "t": end})]
+            WHERE d.date BETWEEN :f AND :t AND NOT (COALESCE(d.book_id, 0) = ANY(CAST(:gone AS int[])))
+        """), {"f": prev_start, "t": end, "gone": discarded})]
         food = [dict(r._mapping) for r in db.session.execute(text(f"""
             SELECT m.name, d.date, SUM(e.quantity) AS qty, SUM(e.total_price) AS revenue
             FROM booking_extra_services e
             JOIN extra_service_menus m ON m.id = e.menu_item_id
             JOIN {dash} d ON d.book_id = e.booking_id
-            WHERE d.date BETWEEN :f AND :t
+            WHERE d.date BETWEEN :f AND :t AND NOT (d.book_id = ANY(CAST(:gone AS int[])))
             GROUP BY m.name, d.date
-        """), {"f": prev_start, "t": end})]
+        """), {"f": prev_start, "t": end, "gone": discarded})]
 
     timing = db.session.execute(text("""
         SELECT tm.opening_time, tm.closing_time FROM vendors v JOIN timing tm ON tm.id = v.timing_id WHERE v.id = :v
