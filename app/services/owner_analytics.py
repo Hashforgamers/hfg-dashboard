@@ -158,6 +158,9 @@ def _discarded_bookings(vendor_id):
     return [r[0] for r in db.session.execute(text("""
         SELECT DISTINCT CAST(details->>'booking_id' AS int) FROM cafe_activity_audit
         WHERE vendor_id = :v AND action = 'payment.discarded' AND details->>'booking_id' IS NOT NULL
+        -- unless the owner added the bill back
+        AND NOT EXISTS (SELECT 1 FROM cafe_activity_audit r WHERE r.vendor_id = :v AND r.action = 'payment.restored'
+            AND r.details->>'discard_id' = cafe_activity_audit.id::text)
     """), {"v": vendor_id})]
 
 
