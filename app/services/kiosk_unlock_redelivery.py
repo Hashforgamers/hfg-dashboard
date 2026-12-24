@@ -8,8 +8,11 @@ Now the same event is sent again, unchanged, to the kiosk's own link room:
 - when the kiosk (re)joins its socket room, and
 - from its lock-screen poll (GET /api/cafe/agent/session, every 5 s), at most every 15 s,
 while the booking is active, was started on this PC in the last few minutes, and the kiosk
-has not yet picked it up (no runtime session enrolled from this link). A kiosk that already
+has not yet picked it up (its session timer has not reported in). A kiosk that already
 runs the booking ignores the duplicate (same session key).
+
+The poll's own reply also carries the start (``poll_start``), so a PC whose socket is down
+still unlocks over plain HTTP.
 """
 from datetime import datetime, timedelta, timezone
 import threading
@@ -22,6 +25,9 @@ from app.extension.extensions import db
 
 REDELIVER_FOR = timedelta(minutes=10)
 POLL_GAP_SECONDS = 15
+# The kiosk's session timer reports in every 15 s. The start itself also stamps the runtime
+# (the server enrolls it), so only a report clearly after the start proves the PC is running it.
+PICKED_UP_AFTER = timedelta(seconds=10)
 
 _lock = threading.Lock()
 _last_poll = {}
@@ -54,17 +60,26 @@ def _ready():
         db.session.execute(text("SELECT to_regclass('pc_session_commands')")).scalar())
 
 
-def _picked_up(link, booking_id):
-    """The kiosk on this link enrolled the booking, so it is running it."""
+def _utc(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def picked_up(link, booking_id, issued):
+    """The kiosk on this link has reported in from the booking's timer since the start was sent.
+
+    The runtime row alone proves nothing: starting from the dashboard creates it on the server,
+    before the PC has heard anything."""
     try:
         from app.services.session_extensions import ready, RuntimeSession
     except ImportError:
         return False
     if not ready():
         return False
-    return db.session.query(RuntimeSession.id).filter_by(
-        source_kind='booking', source_id=str(booking_id), console_id=link.console_id,
-        link_id=link.id, ended_at=None).first() is not None
+    running = RuntimeSession.query.filter_by(console_id=link.console_id, link_id=link.id, source_kind='booking',
+                                             ended_at=None).populate_existing().all()
+    # A follow-on slot runs on inside the session of the booking before it.
+    return any((row.source_id == str(booking_id) or int(booking_id) in (row.booking_ids or []))
+               and row.last_seen_at and _utc(row.last_seen_at) > _utc(issued) + PICKED_UP_AFTER for row in running)
 
 
 def pending_unlock(link, now=None):
@@ -88,16 +103,14 @@ def pending_unlock(link, now=None):
             continue
         if window.get('status') != 'active':
             continue
-        issued = row['created_at']
-        if issued.tzinfo is None:
-            issued = issued.replace(tzinfo=timezone.utc)
+        issued = _utc(row['created_at'])
         try:
             started = datetime.fromisoformat(window['start_time']).astimezone(timezone.utc)
         except (KeyError, TypeError, ValueError):
             started = issued
         if now - max(issued, started) > REDELIVER_FOR:
             continue
-        if _picked_up(link, row['booking_id']):
+        if picked_up(link, row['booking_id'], issued):
             return None
         window['delivery'] = delivery(link.vendor_id, link.console_id, int(row['booking_id']))
         window['session_ref'] = {'kind': 'booking', 'id': str(row['booking_id'])}
@@ -106,24 +119,37 @@ def pending_unlock(link, now=None):
 
 
 def redeliver_unlock(link, why, throttle=True):
-    """Send a missed unlock_request again to this kiosk only. Never raises."""
+    """Send a missed unlock_request again to this kiosk only. Never raises.
+    Returns what was sent, or None."""
     if throttle:
         now = time.monotonic()
         with _lock:
-            if now - _last_poll.get(link.id, 0) < POLL_GAP_SECONDS:
-                return False
+            last = _last_poll.get(link.id)
+            if last is not None and now - last < POLL_GAP_SECONDS:
+                return None
             _last_poll[link.id] = now
     try:
         payload = pending_unlock(link)
         db.session.rollback()  # reads only; leave no transaction open
         if not payload:
-            return False
+            return None
         from app.services.websocket_service import socketio
         socketio.emit('unlock_request', payload, room=f'kiosk_link_{link.id}')
         current_app.logger.info('Unlock re-sent to PC console=%s booking=%s link=%s (%s)',
                                 link.console_id, payload.get('booking_id'), link.id, why)
-        return True
+        return payload
     except Exception:
         db.session.rollback()
         current_app.logger.exception('Unlock re-send failed console=%s', link.console_id)
-        return False
+        return None
+
+
+def poll_start(payload):
+    """The same start as a lock-screen poll reply, in the shape the kiosk already resumes:
+    an active ``existing_booking`` play session. The id is the start command's, so the kiosk
+    acts on each start once and a new "Start on PC" from the dashboard counts as a new one."""
+    command_id = ((payload or {}).get('delivery') or {}).get('command_id')
+    if not command_id:
+        return None
+    return {'id': f'start-{command_id}', 'state': 'active', 'kind': 'existing_booking',
+            'booking_ids': payload['booking_ids'], 'ends_at': payload['end_time']}
