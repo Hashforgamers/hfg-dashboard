@@ -1034,6 +1034,7 @@ def _pc_summary(inventory):
 # ----------------------------------------------------------------- dashboard reads
 
 def fleet(vendor_id, role, can_control, can_unlock):
+    from app.services.kiosk_pc_settings import open_problems
     require_ready()
     names = _pcs(vendor_id)
     links = _links(vendor_id)
@@ -1103,7 +1104,7 @@ def fleet(vendor_id, role, can_control, can_unlock):
             'busy': _busy(vendor_id, console_id) if link_id else False,
             'kiosk_state': (report or {}).get('kiosk_state'),
             'app_version': (inventory or {}).get('app_version') or (report_row['app_version'] if report_row else None),
-            'problems': [p for p in ((report or {}).get('problems') or []) if isinstance(p, dict)][:10],
+            'problems': open_problems(report)[:10],
             'inventory_at': stamp(inv_row['reported_at']) if inv_row else None,
             'summary': _pc_summary(inventory) if inventory else None,
             'supports': sorted(supported) if supported is not None else list(LEGACY_ACTIONS),

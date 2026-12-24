@@ -7,7 +7,8 @@ socket. Nothing here changes how a session is started, timed, billed or ended:
 * ``screensaver``   what an idle PC shows (attract screen) and after how long.
 * ``launchers``     which client launchers (Steam, Epic, Riot, Battle.net, EA app,
                     ...) a gamer may open inside a session, and what the kiosk
-                    cleans up when the session ends.
+                    cleans up when the session ends. ``paths`` says where a launcher's
+                    program is, for PCs where the kiosk can't find it by itself.
 * ``games``         game list caching, so a configured PC opens the launcher at once.
 * ``switching``     the transition screen shown while a game starts or the gamer
                     switches games.
@@ -26,6 +27,7 @@ answers with the defaults, so the code can deploy before or after the migration.
 from copy import deepcopy
 from datetime import datetime
 import json
+import re
 
 from flask import current_app
 from sqlalchemy import text
@@ -52,6 +54,43 @@ LAUNCHERS = (
     ('rockstar', 'Rockstar Games Launcher'),
 )
 LAUNCHER_KEYS = tuple(k for k, _ in LAUNCHERS)
+# How a kiosk finds each launcher (GET /api/kiosk/settings, launcher_catalog). When a launcher moves to
+# another folder, or a new one comes out, add it here: every kiosk picks it up without an app update.
+#   name     as in the kiosk's problem messages
+#   exe      the only program its path may point to: the kiosk starts it on every PC
+#   paths    where it is normally installed, tried in order
+#   schemes  its link handlers in the registry, which hold its real path
+# Xbox is not here, it is part of Windows.
+LAUNCHER_PLACES = {
+    'steam': {'name': 'Steam', 'exe': 'steam.exe', 'schemes': ['steam'],
+              'paths': ['%PROGRAMFILES(X86)%\\Steam\\steam.exe']},
+    'epic': {'name': 'Epic Games', 'exe': 'EpicGamesLauncher.exe', 'schemes': ['com.epicgames.launcher'],
+             # The first one is Epic's rebuilt launcher (October 2026), installed per Windows user.
+             'paths': ['%LOCALAPPDATA%\\Epic Games\\Launcher\\EpicGamesLauncher.exe',
+                       '%PROGRAMFILES(X86)%\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe',
+                       '%PROGRAMFILES(X86)%\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe',
+                       '%PROGRAMFILES%\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe',
+                       '%PROGRAMFILES%\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe']},
+    'riot': {'name': 'Riot Client', 'exe': 'RiotClientServices.exe', 'schemes': ['riotclient'],
+             'paths': ['C:\\Riot Games\\Riot Client\\RiotClientServices.exe']},
+    'battlenet': {'name': 'Battle.net', 'exe': 'Battle.net.exe', 'schemes': ['battlenet'],
+                  'paths': ['%PROGRAMFILES(X86)%\\Battle.net\\Battle.net.exe',
+                            '%PROGRAMFILES%\\Battle.net\\Battle.net.exe']},
+    'ea_app': {'name': 'EA app', 'exe': 'EADesktop.exe', 'schemes': ['link2ea', 'origin2'],
+               'paths': ['%PROGRAMFILES%\\Electronic Arts\\EA Desktop\\EA Desktop\\EADesktop.exe']},
+    'ubisoft': {'name': 'Ubisoft Connect', 'exe': 'UbisoftConnect.exe', 'schemes': ['uplay'],
+                'paths': ['%PROGRAMFILES(X86)%\\Ubisoft\\Ubisoft Game Launcher\\UbisoftConnect.exe']},
+    'gog': {'name': 'GOG Galaxy', 'exe': 'GalaxyClient.exe', 'schemes': ['goggalaxy'],
+            'paths': ['%PROGRAMFILES(X86)%\\GOG Galaxy\\GalaxyClient.exe']},
+    'rockstar': {'name': 'Rockstar Games', 'exe': 'Launcher.exe', 'schemes': ['rockstar'],
+                 'paths': ['%PROGRAMFILES%\\Rockstar Games\\Launcher\\Launcher.exe']},
+}
+LAUNCHER_PATH_MAX = 260
+CUSTOM_LAUNCHERS_MAX = 10
+# A drive letter, or a variable the kiosk expands (the launcher can be installed per Windows user).
+_LAUNCHER_PATH_START = re.compile(
+    r'^(?:[A-Z]:|%(?:LOCALAPPDATA|APPDATA|PROGRAMDATA|PROGRAMFILES|PROGRAMFILES\(X86\)|USERPROFILE|SYSTEMDRIVE)%)\\',
+    re.IGNORECASE)
 SCREENSAVER_STYLES = ('cafe_brand', 'slideshow', 'clock')
 
 DEFAULTS = {
@@ -71,6 +110,10 @@ DEFAULTS = {
         'close_on_session_end': True,
         'sign_out_on_session_end': False,
         'keep_running_between_sessions': True,
+        # {launcher key: full path of its exe}. Missing key = the kiosk finds it by itself.
+        'paths': {},
+        # Launchers not in LAUNCHERS that the cafe added: [{key, name, path}]. Always allowed.
+        'custom': [],
     },
     'games': {
         'cache_enabled': True,
@@ -155,6 +198,69 @@ def _url_list(value, name, limit=10):
     return out
 
 
+def _exe_path(value, label, exe=None):
+    """A full Windows path to ``exe`` (or to any .exe), or '' when empty."""
+    # Windows "Copy as path" puts quotes around it.
+    path = _text(value, f'{label} path', LAUNCHER_PATH_MAX + 4).strip('"').strip().replace('/', '\\')
+    if not path:
+        return ''
+    if len(path) > LAUNCHER_PATH_MAX:
+        raise CafeError(f'{label} path can be at most {LAUNCHER_PATH_MAX} characters')
+    start = _LAUNCHER_PATH_START.match(path)
+    rest = path[start.end():] if start else ''
+    if not start or re.search(r'[<>:"|?*%\x00-\x1f]', rest) or '..' in rest.split('\\'):
+        raise CafeError(f"{label} path must be a full path on the PC, like C:\\Folder\\{exe or 'Launcher.exe'}")
+    file = path.rsplit('\\', 1)[-1].lower()
+    if exe and file != exe.lower():
+        raise CafeError(f'{label} path must end with {exe}')
+    if not file.endswith('.exe') or file == '.exe':
+        raise CafeError(f'{label} path must end with the launcher program (.exe)')
+    return path
+
+
+def _launcher_paths(value, name):
+    """{key: exe path}; an empty path puts that launcher back to automatic."""
+    if not isinstance(value, dict):
+        raise CafeError(f'{name} must be an object')
+    if set(value) - set(LAUNCHER_PLACES):
+        raise CafeError(f'{name} can only have: {", ".join(LAUNCHER_PLACES)}')
+    out = {key: _exe_path(value[key], place['name'], place['exe']) for key, place in LAUNCHER_PLACES.items() if key in value}
+    return {key: path for key, path in out.items() if path}
+
+
+def _custom_launchers(value, name):
+    """Launchers the cafe added. The key is made here and stays with the launcher when it is renamed."""
+    if not isinstance(value, list) or len(value) > CUSTOM_LAUNCHERS_MAX:
+        raise CafeError(f'You can add at most {CUSTOM_LAUNCHERS_MAX} launchers')
+    taken = {label.lower() for _, label in LAUNCHERS} | {p['name'].lower() for p in LAUNCHER_PLACES.values()}
+    keys = {item.get('key') for item in value if isinstance(item, dict) and isinstance(item.get('key'), str)}
+    out, used = [], set()
+    for item in value:
+        if not isinstance(item, dict) or set(item) - {'key', 'name', 'path'}:
+            raise CafeError(f'{name} must list launchers with a name and a path')
+        title = _text(item.get('name'), 'Launcher name', 40)
+        if not title:
+            raise CafeError('Give the launcher a name')
+        if title.lower() in taken:
+            raise CafeError(f'{title} is already in the list')
+        taken.add(title.lower())
+        path = _exe_path(item.get('path'), title)
+        if not path:
+            raise CafeError(f'Set the path of {title}')
+        key = item.get('key')
+        if key is None:
+            base = 'custom_' + (re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_') or 'launcher')
+            key, n = base, 2
+            while key in keys:
+                key, n = f'{base}_{n}', n + 1
+            keys.add(key)
+        elif not isinstance(key, str) or not re.fullmatch(r'custom_[a-z0-9_]{1,60}', key) or key in used:
+            raise CafeError(f'{name} has an invalid key')
+        used.add(key)
+        out.append({'key': key, 'name': title, 'path': path})
+    return out
+
+
 # ----------------------------------------------------------------- validation
 
 def merge(current, patch):
@@ -197,6 +303,10 @@ def _check(section, name, value):
             if not isinstance(value, list) or any(item not in LAUNCHER_KEYS for item in value):
                 raise CafeError(f'{label} must list launchers from: {", ".join(LAUNCHER_KEYS)}')
             return [key for key in LAUNCHER_KEYS if key in value]
+        if name == 'paths':
+            return _launcher_paths(value, label)
+        if name == 'custom':
+            return _custom_launchers(value, label)
         return _bool(value, label)
     if section == 'games':
         if name == 'rescan_hours':
@@ -309,7 +419,8 @@ def read(vendor_id, include_meta=True):
     if include_meta:
         result.update(updated_by=row['updated_by'] if row else None,
                       updated_at=stamp(row['updated_at']) if row else None,
-                      launcher_catalog=[{'key': k, 'label': label} for k, label in LAUNCHERS],
+                      launcher_catalog=[{'key': k, 'label': label, 'exe': LAUNCHER_PLACES.get(k, {}).get('exe')}
+                                        for k, label in LAUNCHERS],
                       screensaver_styles=list(SCREENSAVER_STYLES),
                       ready=ready())
     return result
@@ -338,6 +449,9 @@ def write(vendor_id, data, actor, is_owner):
         raise CafeError('Someone else changed these settings. Reload and try again.', 409)
     current = normalized(_stored(row))
     merged = merge(current, patch)
+    # Any program can be added this way, and it starts on every PC of the cafe.
+    if merged['launchers']['custom'] != current['launchers']['custom'] and not is_owner:
+        raise CafeError('Only the owner can add or change your own launchers', 403)
     if end is not None:
         save_session_end(vendor_id, end)
     changed = merged != current or end is not None
@@ -489,12 +603,38 @@ def _console_names(vendor_id, leftovers=False):
     return names
 
 
+def open_problems(report):
+    """The report's problems, without launcher warnings its own launcher list no longer backs.
+
+    Kiosks up to 1.2.33 never take a problem back until the app restarts, so "Epic Games is
+    allowed but not installed" stayed after the launcher was found or was no longer allowed."""
+    report = report or {}
+    problems = [p for p in (report.get('problems') or []) if isinstance(p, dict)]
+    launchers = report.get('launchers')
+    if not isinstance(launchers, list):
+        return problems
+    known = {place['name'] for place in LAUNCHER_PLACES.values()}
+    missing = {LAUNCHER_PLACES.get(l.get('key'), {}).get('name') for l in launchers
+               if isinstance(l, dict) and l.get('installed') is False}
+
+    out = []
+    for problem in problems:
+        name, not_found, _ = str(problem.get('message') or '').partition(' is allowed but not installed')
+        if problem.get('code') == 'launcher_not_installed' and not_found and name in known:
+            if name not in missing:
+                continue
+            # The kiosk only knows it didn't find it: the launcher may well be installed elsewhere.
+            problem = dict(problem, message=f"{name} is allowed, but the kiosk can't find it")
+        out.append(problem)
+    return out
+
+
 def summary(report):
     """The few fields the dashboard shows per PC; the full report stays available."""
     report = report or {}
     games = report.get('games') or {}
     launchers = report.get('launchers') or []
-    problems = [p for p in (report.get('problems') or []) if isinstance(p, dict)][:20]
+    problems = open_problems(report)[:20]
     return {
         'kiosk_state': report.get('kiosk_state'),
         'settings_version': report.get('settings_version'),
@@ -502,7 +642,9 @@ def summary(report):
         'games_cache_built_at': games.get('cache_built_at'),
         'last_launch_ms': games.get('last_launch_ms'),
         'launchers': [{'key': l.get('key'), 'installed': l.get('installed'), 'running': l.get('running'),
-                       'signed_in': l.get('signed_in')} for l in launchers if isinstance(l, dict)][:20],
+                       'signed_in': l.get('signed_in'), 'path': l.get('path'), 'found_by': l.get('found_by')} for l in launchers if isinstance(l, dict)][:20],
+        # The kiosk uses launchers.paths (newer kiosks only; older ones ignore the setting).
+        'launcher_paths': bool(report.get('launcher_paths')),
         'problems': problems,
     }
 
@@ -531,3 +673,8 @@ def reports(vendor_id):
                       'request_id': row['request_id'] if row else None,
                       'summary': summary(report) if row else None, 'report': report})
     return {'items': items, 'settings_version': version, 'server_time': stamp(utcnow())}
+
+
+def launcher_catalog():
+    """Where the kiosk looks for each launcher (LAUNCHER_PLACES as a list)."""
+    return [dict(place, key=key) for key, place in LAUNCHER_PLACES.items()]
