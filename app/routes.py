@@ -3354,6 +3354,12 @@ def get_landing_page_vendor(vendor_id):
             ORDER BY MAX(t.booked_date) DESC
             LIMIT 50
         """), {"vendor_id": vendor_id, "since": today_ist - timedelta(days=30)}).fetchall()]
+        # PC extra time is billed by the kiosk runtime, not by a transaction, so a
+        # prepaid booking ended at the PC can still owe money: keep it here too.
+        from app.services.session_extensions import unpaid_ended_bookings
+        unpaid_runtimes = unpaid_ended_bookings(
+            vendor_id, datetime.utcnow() - timedelta(days=30), awaiting_payment_ids)
+        awaiting_payment_ids += [bid for bid in unpaid_runtimes if bid not in set(awaiting_payment_ids)]
         awaiting_payment_set = set(awaiting_payment_ids)
 
         # Fetch bookings from vendor-specific dashboard table (single query).
@@ -3627,6 +3633,11 @@ def get_landing_page_vendor(vendor_id):
             if is_terminal and booking_record_status == "completed" and int(row.book_id) in awaiting_payment_set:
                 # Session is over and the PC is free; only the bill is left.
                 slot_data["awaitingPayment"] = True
+                owed = unpaid_runtimes.get(int(row.book_id))
+                if owed:
+                    # The bill opens on the PC run that is still unpaid. A squad's
+                    # other unpaid PCs follow once this one is collected.
+                    slot_data["runtime"] = extension_snapshot(owed[0])
                 current_slots.append(slot_data)
                 if history_from_date <= row.date <= history_to_date:
                     history_bookings.append(booking_data)
