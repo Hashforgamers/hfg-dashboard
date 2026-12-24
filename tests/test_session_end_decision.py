@@ -500,3 +500,31 @@ def test_delay_push_failures_never_block(env, monkeypatch):
         assert models().DelayStrike.query.count() == 1
         moved = e.db.session.execute(text('SELECT start_time FROM vendor_1_dashboard WHERE book_id=1000')).scalar()
         assert moved == info['local_start'].time()
+
+
+def test_unpaid_pc_time_keeps_the_ended_booking_at_the_desk(env, monkeypatch):
+    """A prepaid booking ended from the kiosk after extra time still owes money:
+    the landing page lists it from here until the desk collects it."""
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch, hold=None)
+        since = boundary - timedelta(days=30)
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=6))
+        assert se().unpaid_ended_bookings(1, since) == {}  # still playing: the live row has it
+        row = get(e, rid)
+        se().stop(row, {'mode': 'now', 'revision': row.revision, 'idempotency_key': 'kiosk-stop-unpaid'})
+        e.db.session.commit(); row = get(e, rid)
+        assert row.ended_at and row.status == 'ended_unsettled'
+        assert e.db.session.execute(text('SELECT status FROM bookings WHERE id=999')).scalar() == 'completed'
+        assert {b: [r.id for r in rows] for b, rows in se().unpaid_ended_bookings(1, since).items()} == {999: [rid]}
+        assert se().unpaid_ended_bookings(2, since) == {}
+        # A chain is listed once, on the booking already awaiting payment.
+        row.booking_ids = [998, 999]; e.db.session.commit()
+        assert list(se().unpaid_ended_bookings(1, since)) == [999]
+        assert list(se().unpaid_ended_bookings(1, since, [998])) == [998]
+        due = se().snapshot(row)['billing']['amount_due_paise']
+        assert due > 0
+        se().receipt(row, {'amount_paise': due, 'revision': row.revision, 'method': 'card',
+                           'idempotency_key': 'desk-collects-pc-time'}, {'id': '1', 'name': 'Sam'})
+        e.db.session.commit()
+        assert se().unpaid_ended_bookings(1, since) == {}

@@ -578,6 +578,20 @@ def continue_session(row,qid,body):
         notice(row,'extension_conflict',request_id=q.id);changed(row)
     return q
 
+def unpaid_ended_bookings(vendor_id,since,awaiting=()):
+    """{booking_id: [runtime, ...]} for ended booking sessions whose PC extra time is
+    not collected (or not priced) yet. The booking itself may be fully paid, so its
+    own transactions cannot tell. A chain of bookings shares one runtime: it is
+    listed once, on a booking already awaiting payment when there is one."""
+    if not ready():return {}
+    awaiting={int(b) for b in awaiting};result={}
+    rows=RuntimeSession.query.filter_by(vendor_id=vendor_id,source_kind='booking',status='ended_unsettled').filter(
+        RuntimeSession.ended_at>=since).order_by(RuntimeSession.ended_at.desc()).limit(50).all()
+    for row in rows:
+        ids=[int(b) for b in row.booking_ids or []]
+        if ids:result.setdefault(next((b for b in ids if b in awaiting),ids[-1]),[]).append(row)
+    return result
+
 def receipt(row,body,actor):
     if row.reason=='billing_unavailable':raise CafeError('Reconcile overtime pricing before collecting final settlement',409)
     idem=key(body.get('idempotency_key'));amount=integer(body.get('amount_paise'))
