@@ -32,7 +32,7 @@ def session(monkeypatch):
                     'CREATE TABLE extra_service_menus(id int, name text)',
                     'CREATE TABLE vendors(id int, timing_id int)', 'CREATE TABLE timing(id int, opening_time time, closing_time time)',
                     'CREATE TABLE users(id int, name text)', 'CREATE TABLE contact_info(parent_id int, parent_type text, phone text)',
-                    'CREATE TABLE cafe_activity_audit(vendor_id int, action text, details json)',
+                    'CREATE TABLE cafe_activity_audit(vendor_id int, action text, details json, id serial)',
                     "INSERT INTO extra_service_menus VALUES(1,'Coke')"):
             s.execute(text(sql))
         for b in (1, 2):
@@ -53,3 +53,11 @@ def test_discarded_booking_is_left_out(session):
                          "(1,'payment.edited','{\"booking_id\": 2}'),(2,'payment.discarded','{\"booking_id\": 2}')"))
     raw = oa.load(1, 30, TODAY)
     assert [r['book_id'] for r in raw['sessions']] == [2] and raw['food'][0]['qty'] == 2
+    # Added back by the owner: counted again, until it is discarded once more.
+    session.execute(text("INSERT INTO cafe_activity_audit VALUES(2,'payment.restored','{\"discard_id\": 1}')"))
+    assert len(oa.load(1, 30, TODAY)['sessions']) == 1  # another cafe's record
+    session.execute(text("INSERT INTO cafe_activity_audit VALUES(1,'payment.restored','{\"discard_id\": 1}')"))
+    raw = oa.load(1, 30, TODAY)
+    assert len(raw['sessions']) == 2 and raw['food'][0]['qty'] == 4
+    session.execute(text("INSERT INTO cafe_activity_audit VALUES(1,'payment.discarded','{\"booking_id\": 1}')"))
+    assert len(oa.load(1, 30, TODAY)['sessions']) == 1
