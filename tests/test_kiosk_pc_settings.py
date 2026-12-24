@@ -105,7 +105,8 @@ def test_pc_report_and_troubleshoot_request(env, monkeypatch):
         assert client.post('/api/cafe/1/kiosk-pcs/troubleshoot', headers=owner, json={'action': 'format_disk'}).status_code == 400
         report = {'request_id': req.json['request_id'], 'app_version': '1.3.0+30', 'kiosk_state': 'idle',
                   'settings_version': 0, 'games': {'cached_count': 14, 'last_launch_ms': 2100},
-                  'launchers': [{'key': 'steam', 'installed': True, 'running': True, 'signed_in': False}],
+                  'launchers': [{'key': 'steam', 'installed': True, 'running': True, 'signed_in': False},
+                                {'key': 'battlenet', 'installed': False}],
                   'problems': [{'code': 'launcher_not_installed', 'message': 'Battle.net is allowed but not installed'}]}
         saved = client.post('/api/kiosk/diagnostics', headers=PC, json=report)
         assert saved.status_code == 200 and saved.json['stored'] is True
@@ -138,3 +139,101 @@ def test_power_idle_sleep_is_off_by_default_and_can_be_set(env):
         assert client.get('/api/kiosk/settings', headers=PC).json['settings']['power']['idle_sleep_minutes'] == 45
         for bad in ({'idle_sleep_minutes': 1}, {'idle_sleep_minutes': '30'}, {'sleep_when_idle': 'yes'}, {'deep_sleep': True}):
             assert client.put('/api/cafe/1/kiosk-settings', headers=owner, json={'settings': {'power': bad}}).status_code == 400
+
+
+EPIC = '%LOCALAPPDATA%\\Epic Games\\Launcher\\EpicGamesLauncher.exe'
+
+
+def test_launcher_paths_reach_the_pcs(env):
+    e = env
+    with e.app.app_context():
+        migrate(e, '20261207_session_end_staff_decision.sql', '20261210_kiosk_pc_settings.sql')
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        url = '/api/cafe/1/kiosk-settings'
+        first = client.get(url, headers=owner).json
+        assert first['settings']['launchers']['paths'] == {}
+        exes = {l['key']: l['exe'] for l in first['launcher_catalog']}
+        assert exes['epic'] == 'EpicGamesLauncher.exe' and exes['xbox'] is None
+
+        def put(paths):
+            return client.put(url, headers=owner, json={'settings': {'launchers': {'paths': paths}}})
+        saved = put({'epic': f' "{EPIC}" ', 'steam': 'd:/Steam/STEAM.exe', 'riot': ''})
+        assert saved.status_code == 200, saved.json
+        want = {'steam': 'd:\\Steam\\STEAM.exe', 'epic': EPIC}
+        assert saved.json['settings']['launchers']['paths'] == want
+        pc = client.get('/api/kiosk/settings', headers=PC).json
+        assert pc['settings']['launchers']['paths'] == want
+        assert pc['settings']['launchers']['allowed'] == ['steam', 'epic', 'riot']
+        for bad in ({'xbox': 'C:\\x\\xbox.exe'}, {'epic': 'C:\\Windows\\System32\\cmd.exe'}, {'epic': 3}, [],
+                    {'epic': '\\\\server\\share\\EpicGamesLauncher.exe'}, {'epic': 'EpicGamesLauncher.exe'},
+                    {'epic': 'C:\\a\\..\\b\\EpicGamesLauncher.exe'}, {'epic': '%TEMP%\\EpicGamesLauncher.exe'},
+                    {'epic': 'C:\\a.exe" & "\\EpicGamesLauncher.exe'}, {'epic': 'C:EpicGamesLauncher.exe'},
+                    {'epic': 'C:\\' + 'a' * 260 + '\\EpicGamesLauncher.exe'}):
+            assert put(bad).status_code == 400, bad
+        assert put({}).json['settings']['launchers']['paths'] == {}
+
+
+def test_a_launcher_warning_goes_once_the_launcher_is_found_or_not_allowed():
+    from app.services.kiosk_pc_settings import open_problems, summary
+    epic = {'code': 'launcher_not_installed', 'message': 'Epic Games is allowed but not installed'}
+    other = {'code': 'disk_unhealthy', 'message': 'Disk C: needs attention'}
+    missing = {'launchers': [{'key': 'epic', 'installed': False}], 'problems': [epic, other]}
+    assert open_problems(missing) == [dict(epic, message="Epic Games is allowed, but the kiosk can't find it"), other]
+    found = {'launcher_paths': 1, 'launchers': [{'key': 'epic', 'installed': True, 'path': EPIC, 'found_by': 'default'}],
+             'problems': [epic, other]}
+    assert open_problems(found) == [other]
+    assert open_problems({'launchers': [{'key': 'steam', 'installed': True}], 'problems': [epic]}) == []
+    assert open_problems({'problems': [epic]}) == [epic] and open_problems(None) == []
+    got = summary(found)
+    assert got['launcher_paths'] is True and got['launchers'][0]['path'] == EPIC and got['launchers'][0]['found_by'] == 'default'
+    assert summary(missing)['launcher_paths'] is False
+
+
+def test_the_owner_can_add_any_launcher(env):
+    e = env
+    with e.app.app_context():
+        migrate(e, '20261207_session_end_staff_decision.sql', '20261210_kiosk_pc_settings.sql')
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+
+        def put(custom, headers=owner):
+            return client.put('/api/cafe/1/kiosk-settings', headers=headers, json={'settings': {'launchers': {'custom': custom}}})
+        hoyo = {'name': 'HoYoPlay', 'path': 'C:\\Program Files\\HoYoPlay\\launcher.exe'}
+        saved = put([hoyo, {'name': 'Hoyo-Play', 'path': 'D:\\x\\b.exe'}])
+        assert saved.status_code == 200, saved.json
+        first, second = saved.json['settings']['launchers']['custom']
+        assert first == dict(hoyo, key='custom_hoyoplay') and second['key'] == 'custom_hoyo_play'
+        # Renaming keeps the key; a new one with the old name gets another key.
+        again = put([dict(first, name='Genshin'), hoyo]).json['settings']['launchers']['custom']
+        assert [l['key'] for l in again] == ['custom_hoyoplay', 'custom_hoyoplay_2']
+        assert client.get('/api/kiosk/settings', headers=PC).json['settings']['launchers']['custom'] == again
+        for bad in ('x', [{'name': 'A'}], [{'name': '', 'path': hoyo['path']}], [dict(hoyo, args='-x')], [hoyo, hoyo],
+                    [dict(hoyo, name='Epic Games')], [dict(hoyo, path='C:\\a\\run.bat')], [dict(hoyo, key='steam')],
+                    [dict(hoyo, path='\\\\nas\\a.exe')], [dict(first), dict(first, name='B')],
+                    [dict(hoyo, name=f'L{i}') for i in range(11)]):
+            assert put(bad).status_code == 400, bad
+
+
+def test_only_the_owner_adds_launchers(env):
+    e = env
+    with e.app.app_context():
+        migrate(e, '20261207_session_end_staff_decision.sql', '20261210_kiosk_pc_settings.sql')
+        from app.services import kiosk_pc_settings as service
+        actor = {'id': 'm1', 'name': 'Manager', 'role': 'manager'}
+        with pytest.raises(service.CafeError) as error:
+            service.write(1, {'settings': {'launchers': {'custom': [{'name': 'A', 'path': 'C:\\a\\a.exe'}]}}}, actor, False)
+        assert error.value.status == 403
+        e.db.session.rollback()
+        assert service.write(1, {'settings': {'launchers': {'paths': {'epic': EPIC}}}}, actor, False)['version'] == 1
+
+
+def test_the_kiosk_gets_where_to_look_for_each_launcher(env):
+    e = env
+    with e.app.app_context():
+        got = e.app.test_client().get('/api/kiosk/settings', headers=PC).json['launcher_catalog']
+        by_key = {l['key']: l for l in got}
+        assert by_key['epic']['paths'][0] == EPIC and by_key['epic']['schemes'] == ['com.epicgames.launcher']
+        from app.services import kiosk_pc_settings as service
+        assert set(by_key) == set(service.LAUNCHER_KEYS) - {'xbox'}
+        for item in got:  # every built-in path passes the check a cafe's own path gets
+            for path in item['paths']:
+                assert service._exe_path(path, item['name'], item['exe']) == path

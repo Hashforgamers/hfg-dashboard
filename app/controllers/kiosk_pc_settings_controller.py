@@ -81,7 +81,8 @@ def kiosk_read():
     link = agent_link()
     pc_seen(link)
     result = service.read(link.vendor_id, include_meta=False)
-    result.update(console_id=link.console_id, server_time=service.stamp(service.utcnow()))
+    result.update(console_id=link.console_id, launcher_catalog=service.launcher_catalog(),
+                  server_time=service.stamp(service.utcnow()))
     return jsonify(result)
 
 
