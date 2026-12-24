@@ -32,6 +32,16 @@ def issue(vendor_id,console_id,booking_id,action='unlock',retry_failed=False):
     return delivery(vendor_id,console_id,booking_id,action)
 
 
+def reissue(vendor_id,console_id,booking_id,action='unlock'):
+    """Staff ask for the same start again: a new command, whatever became of the old one."""
+    if not ready():return None
+    db.session.execute(text('''INSERT INTO pc_session_commands(id,vendor_id,console_id,booking_id,action)
+       VALUES(:id,:vid,:cid,:bid,:action) ON CONFLICT(vendor_id,console_id,booking_id,action)
+       DO UPDATE SET id=EXCLUDED.id,state='pending',created_at=CURRENT_TIMESTAMP,acknowledged_at=NULL'''),
+       {'id':str(uuid.uuid4()),'vid':vendor_id,'cid':console_id,'bid':booking_id,'action':action})
+    return delivery(vendor_id,console_id,booking_id,action)
+
+
 def delivery(vendor_id,console_id,booking_id,action='unlock'):
     if not ready():return {'state':'unconfirmed','acknowledged':False}
     r=db.session.execute(text('''SELECT id,state,created_at,acknowledged_at FROM pc_session_commands

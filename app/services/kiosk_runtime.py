@@ -161,8 +161,14 @@ def notify_console_runtime(vendor_id, console_ids, ended_booking_id=None, unlock
                     from app.services.kiosk_unlock_redelivery import live_link
                     link=live_link(vendor_id,cid)  # not a stale second link
                     if link:
-                        attach(link,{'kind':'booking','id':str(active['booking_id'])})
-                        active=booking_window(vendor_id,active['booking_id'],cid)
+                        try:
+                            attach(link,{'kind':'booking','id':str(active['booking_id'])})
+                            active=booking_window(vendor_id,active['booking_id'],cid)
+                        except Exception:
+                            # E.g. an old session still holds this PC. Without the runtime the PC
+                            # only loses extensions; without the unlock it stays locked.
+                            db.session.rollback()
+                            current_app.logger.exception('Runtime enrolment failed console=%s booking=%s',cid,active['booking_id'])
                 from app.services.pc_commands import issue
                 active['delivery']=issue(vendor_id,cid,active['booking_id']) or {'state':'unconfirmed','acknowledged':False}
                 db.session.commit()

@@ -234,6 +234,27 @@ def end_whole_session(vendor_id, console_id):
     return jsonify(pc_whole_session.end(vendor_id, actor, console_id))
 
 
+# ---- session started, PC still locked. Whoever may start a session may start it on the PC again.
+
+START_ACCESS = ('booking.manage', 'gaming.manage', 'pc.kiosk')
+
+
+@bp_pc_remote.get('/api/cafe/<int:vendor_id>/pc-session-starts')
+@jwt_required()
+def list_session_starts(vendor_id):
+    from app.services import pc_session_start
+    staff_actor(vendor_id, START_ACCESS)
+    return jsonify(pc_session_start.overview(vendor_id))
+
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-session-starts/<int:console_id>')
+@jwt_required()
+def start_session_on_pc(vendor_id, console_id):
+    from app.services import pc_session_start
+    actor = staff_actor(vendor_id, START_ACCESS)
+    return jsonify(pc_session_start.start_again(vendor_id, actor, console_id))
+
+
 @bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-remote-sessions')
 @jwt_required()
 def start_remote_session(vendor_id):

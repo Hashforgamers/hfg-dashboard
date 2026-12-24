@@ -925,17 +925,29 @@ def test_missed_unlock_is_sent_again_until_the_kiosk_picks_it_up(env, monkeypatc
         assert redelivery.pending_unlock(link) is None  # nothing was started on this PC
         pc_commands.issue(1,1,999);e.db.session.commit()
         sent=[];monkeypatch.setattr(websocket_service.socketio,'emit',lambda event,data,**kw:sent.append((event,data,kw)))
-        assert redelivery.redeliver_unlock(link,'test',throttle=False) is True
+        assert redelivery.redeliver_unlock(link,'test',throttle=False)
         event,data,kw=sent[-1]
         assert event=='unlock_request' and kw['room']=='kiosk_link_1'
         assert data['type']=='unlock_request' and data['booking_id']==999 and data['console_id']==1 and data['status']=='active'
         # Throttled on the 5 s lock-screen poll.
-        assert redelivery.redeliver_unlock(link,'poll') in (True,False)
-        assert redelivery.redeliver_unlock(link,'poll') is False
+        redelivery.redeliver_unlock(link,'poll')
+        assert redelivery.redeliver_unlock(link,'poll') is None
         # Too long ago: the kiosk had its chance; never unlock a PC out of the blue later.
         later=datetime.now(timezone.utc)+timedelta(minutes=11)
         assert redelivery.pending_unlock(link,now=later) is None
-        # Once the kiosk enrolls the booking it is running it: nothing more is sent.
-        engine().attach(link,{'kind':'booking','id':'999'});e.db.session.commit()
+        # The server enrolls the runtime itself while starting: that is not the PC picking it up.
+        runtime=engine().attach(link,{'kind':'booking','id':'999'});e.db.session.commit()
+        assert redelivery.pending_unlock(link)['booking_id']==999
+        # The lock-screen poll's reply carries the start too, for a PC whose socket is down.
+        redelivery._last_poll.clear()
+        client=e.app.test_client()
+        reply=client.get('/api/cafe/agent/session',headers=auth('agent-secret')).json
+        assert reply['state']=='active' and reply['kind']=='existing_booking' and reply['booking_ids']==[999]
+        assert datetime.fromisoformat(reply['ends_at'].replace('Z','+00:00'))>datetime.now(timezone.utc)
+        assert client.get('/api/cafe/agent/session',headers=auth('agent-other')).json is None  # another PC
+        # Once the kiosk's own timer reports in it is running it: nothing more is sent.
+        runtime=e.db.session.merge(runtime);runtime.last_seen_at=datetime.utcnow()+timedelta(seconds=15);e.db.session.commit()
         assert redelivery.pending_unlock(link) is None
-        assert redelivery.redeliver_unlock(link,'test',throttle=False) is False
+        assert redelivery.redeliver_unlock(link,'test',throttle=False) is None
+        redelivery._last_poll.clear()
+        assert client.get('/api/cafe/agent/session',headers=auth('agent-secret')).json is None

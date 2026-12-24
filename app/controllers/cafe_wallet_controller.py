@@ -713,8 +713,8 @@ def agent_session():
     link = agent_link()
     pc_seen(link)
     # A staff-started session whose unlock_request the kiosk missed (socket reconnecting).
-    from app.services.kiosk_unlock_redelivery import redeliver_unlock
-    redeliver_unlock(link, 'lock screen poll')
+    from app.services.kiosk_unlock_redelivery import poll_start, redeliver_unlock
+    missed = redeliver_unlock(link, 'lock screen poll')
     row = CafePlaySession.query.filter_by(link_id=link.id).filter(CafePlaySession.state.in_(['reserved', 'active'])).first()
     from app.services.session_extensions import ready, RuntimeSession, seen, dispatch
     if row and ready():
@@ -727,7 +727,7 @@ def agent_session():
         # keeps the meter running.
         if runtime and datetime.utcnow()<runtime.reserved_until:
             seen(runtime);db.session.commit();dispatch()
-    return jsonify(command(row) if row else None)
+    return jsonify(command(row) if row else poll_start(missed))
 
 
 @bp_cafe.post('/agent/ack')
