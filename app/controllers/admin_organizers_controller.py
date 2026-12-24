@@ -1,0 +1,215 @@
+"""Hash super admin: onboard, verify and manage tournament hosts and their tournaments.
+
+Called server to server by hfg-onboard with the shared SUPER_ADMIN_API_KEY, like the delay strike rules. hfg-onboard
+checks the staff member's role, writes the audit log and passes the member's name as ``actor``.
+"""
+from flask import Blueprint, jsonify, request
+from sqlalchemy import func, or_, text
+
+from app.controllers.delay_strikes_controller import require_admin_key
+from app.controllers.event_controller import _entry_counts
+from app.extension.extensions import db
+from app.models.event import Event
+from app.models.organizer import Organizer, OrganizerMember
+from app.services import event_service, organizer_accounts as accounts, organizer_tournaments as tournaments
+from app.services import tournament_notify
+from app.services.event_service import EventError
+
+bp_admin_organizers = Blueprint("admin_organizers", __name__, url_prefix="/api/admin/organizers")
+bp_admin_organizers.before_request(require_admin_key)
+PAGE = 200
+
+# Prizes a host has not marked as paid a week after the results are the first sign of trouble.
+PRIZES = """
+    SELECT e.organizer_id, e.id AS event_id, COUNT(*)::int AS due,
+           COUNT(*) FILTER (WHERE w.published_at < now() - interval '7 days')::int AS overdue
+    FROM winners w JOIN events e ON e.id = w.event_id
+    WHERE e.organizer_id IS NOT NULL AND w.prize_paid_at IS NULL
+      AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.prize_breakdown) p WHERE (p->>'rank')::int = w.rank)
+    GROUP BY e.organizer_id, e.id"""
+
+
+@bp_admin_organizers.after_request
+def private(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@bp_admin_organizers.errorhandler(EventError)
+def rejected(error):
+    db.session.rollback()
+    return jsonify(success=False, message=str(error), field=error.field, code=error.code), error.status
+
+
+def ok(data=None, status=200):
+    return jsonify(success=True, data=data), status
+
+
+def body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def actor():
+    return str(body().get("actor") or "Hash admin").strip()[:120] or "Hash admin"
+
+
+def find(organizer_id):
+    return Organizer.query.filter_by(id=organizer_id).first_or_404()
+
+
+def _prizes():
+    by_event, by_host = {}, {}
+    for r in db.session.execute(text(PRIZES)).mappings():
+        by_event[r["event_id"]] = {"prizes_due": r["due"], "prizes_overdue": r["overdue"]}
+        total = by_host.setdefault(r["organizer_id"], {"prizes_due": 0, "prizes_overdue": 0})
+        total["prizes_due"] += r["due"]
+        total["prizes_overdue"] += r["overdue"]
+    return by_event, by_host
+
+
+def _payload(organizer):
+    return {**accounts.organizer_payload(organizer), "admin_note": organizer.admin_note,
+            "created_at": accounts._iso(organizer.created_at), "reviewed_at": accounts._iso(organizer.reviewed_at),
+            "reviewed_by": organizer.reviewed_by}
+
+
+def _tournaments(events, by_event):
+    counts, needs = _entry_counts([e.id for e in events]), tournaments.attention(events)
+    return [{"id": str(e.id), "organizer_id": e.organizer_id, "title": e.title, "game": e.game, "status": e.status,
+             "start_at": e.start_at.isoformat(), "end_at": e.end_at.isoformat(), "visibility": e.visibility,
+             "registration_fee": float(e.registration_fee or 0), "prize_pool": float(e.prize_pool or 0),
+             "capacity_team": e.capacity_team, "entries_count": counts.get(e.id, (0, 0))[0],
+             "disputes": needs[e.id]["disputes"], **by_event.get(e.id, {"prizes_due": 0, "prizes_overdue": 0})}
+            for e in event_service.sync_event_statuses(events)]
+
+
+@bp_admin_organizers.get("")
+def overview():
+    """?status=submitted&q=text. Counts cover every host; drafts without a name are only counted."""
+    by_event, by_host = _prizes()
+    query = Organizer.query
+    status, search = request.args.get("status"), (request.args.get("q") or "").strip()[:80]
+    if status:
+        query = query.filter_by(status=status)
+    if search:
+        like = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        emails = db.session.query(OrganizerMember.organizer_id).filter(OrganizerMember.email.ilike(like))
+        query = query.filter(or_(Organizer.name.ilike(like), Organizer.city.ilike(like), Organizer.phone.ilike(like),
+                                 Organizer.id.in_(emails)))
+    found = query.order_by((Organizer.status == "submitted").desc(), Organizer.updated_at.desc()).limit(PAGE).all()
+    ids = [o.id for o in found]
+    owners = {}
+    for member in OrganizerMember.query.filter(OrganizerMember.organizer_id.in_(ids), OrganizerMember.role == "owner").order_by(
+            OrganizerMember.created_at.desc()):
+        owners[member.organizer_id] = member.email
+    events = dict(db.session.query(Event.organizer_id, func.count(Event.id)).filter(
+        Event.organizer_id.in_(ids), Event.status != "draft").group_by(Event.organizer_id).all())
+    counts = dict(db.session.query(Organizer.status, func.count(Organizer.id)).group_by(Organizer.status).all())
+    return ok({
+        "counts": {s: counts.get(s, 0) for s in ("submitted", "verified", "draft", "rejected", "suspended")},
+        "prizes_due": sum(p["prizes_due"] for p in by_host.values()),
+        "prizes_overdue": sum(p["prizes_overdue"] for p in by_host.values()),
+        "organizers": [{**_payload(o), "owner_email": owners.get(o.id), "tournaments": events.get(o.id, 0),
+                        **by_host.get(o.id, {"prizes_due": 0, "prizes_overdue": 0})} for o in found]})
+
+
+@bp_admin_organizers.get("/tournaments")
+def all_tournaments():
+    events = Event.query.filter(Event.organizer_id.isnot(None), Event.status != "draft").order_by(
+        Event.start_at.desc()).limit(PAGE).all()
+    names = dict(db.session.query(Organizer.id, Organizer.name).all())
+    return ok([{**row, "organizer_name": names.get(row["organizer_id"])} for row in _tournaments(events, _prizes()[0])])
+
+
+@bp_admin_organizers.post("")
+def create():
+    organizer = accounts.create_by_hash(body(), actor())
+    return ok(_payload(organizer), 201)
+
+
+@bp_admin_organizers.get("/<int:organizer_id>")
+def detail(organizer_id):
+    organizer = find(organizer_id)
+    events = Event.query.filter_by(organizer_id=organizer.id).order_by(Event.start_at.desc()).limit(PAGE).all()
+    members = OrganizerMember.query.filter_by(organizer_id=organizer.id).order_by(OrganizerMember.created_at.asc()).all()
+    return ok({"organizer": _payload(organizer), "members": [accounts.member_payload(m) for m in members],
+               "tournaments": _tournaments(events, _prizes()[0]),
+               "activity": tournaments.activity_payload(organizer.id, limit=100)})
+
+
+@bp_admin_organizers.patch("/<int:organizer_id>")
+def edit(organizer_id):
+    organizer, patch = find(organizer_id), body()
+    if "admin_note" in patch:
+        organizer.admin_note = str(patch["admin_note"] or "").strip()[:2000] or None
+        db.session.commit()
+    profile = {k: v for k, v in patch.items() if k not in {"actor", "admin_note"}}
+    if profile:
+        organizer = accounts.update_profile(organizer, profile, by_hash=True)
+        accounts.log(organizer.id, "Hash", "Changed the profile")
+        db.session.commit()
+    return ok(_payload(organizer))
+
+
+@bp_admin_organizers.delete("/<int:organizer_id>")
+def delete(organizer_id):
+    organizer = Organizer.query.filter_by(id=organizer_id).with_for_update().first_or_404()
+    if Event.query.filter_by(organizer_id=organizer.id).first():
+        raise EventError("This host has tournaments. Suspend it instead.", code="has_tournaments", status=409)
+    db.session.delete(organizer)
+    db.session.commit()
+    return ok()
+
+
+@bp_admin_organizers.post("/<int:organizer_id>/decision")
+def decision(organizer_id):
+    return ok(_payload(accounts.decide(find(organizer_id), body().get("action"), body().get("note"), actor())))
+
+
+@bp_admin_organizers.post("/<int:organizer_id>/team")
+def add_member(organizer_id):
+    organizer = find(organizer_id)
+    member = accounts.add_member(organizer, "The Hash team", body())
+    accounts.log(organizer.id, "Hash", f"Added {member.email} as {member.role}")
+    db.session.commit()
+    return ok(accounts.member_payload(member), 201)
+
+
+@bp_admin_organizers.patch("/<int:organizer_id>/team/<int:member_id>")
+def edit_member(organizer_id, member_id):
+    member = accounts.update_member(find(organizer_id), member_id, body())
+    accounts.log(organizer_id, "Hash", f"Changed {member.email} to {member.role}")
+    db.session.commit()
+    return ok(accounts.member_payload(member))
+
+
+@bp_admin_organizers.delete("/<int:organizer_id>/team/<int:member_id>")
+def remove_member(organizer_id, member_id):
+    email = accounts.remove_member(find(organizer_id), member_id)
+    accounts.log(organizer_id, "Hash", f"Removed {email}")
+    db.session.commit()
+    return ok()
+
+
+@bp_admin_organizers.post("/<int:organizer_id>/tournaments/<uuid:event_id>/cancel")
+def cancel(organizer_id, event_id):
+    reason = str(body().get("reason") or "").strip()
+    if not reason:
+        raise EventError("Write a reason. Teams see it.", "reason")
+    event, changed = event_service.cancel_event({"organizer_id": organizer_id}, event_id, reason)
+    if changed:
+        tournament_notify.canceled(event)
+        accounts.log(organizer_id, "Hash", f"Canceled {event.title}", event.id)
+        db.session.commit()
+    return ok()
+
+
+@bp_admin_organizers.post("/<int:organizer_id>/tournaments/<uuid:event_id>/visibility")
+def visibility(organizer_id, event_id):
+    """Take a tournament off the website and app, or put it back, without canceling it."""
+    event = Event.query.filter_by(id=event_id, organizer_id=organizer_id).with_for_update().first_or_404()
+    event.visibility = bool(body().get("visible"))
+    accounts.log(organizer_id, "Hash", f"{'Showed' if event.visibility else 'Hid'} {event.title}", event.id)
+    db.session.commit()
+    return ok({"visibility": event.visibility})

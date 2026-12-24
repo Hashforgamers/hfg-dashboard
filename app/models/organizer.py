@@ -26,7 +26,8 @@ class Organizer(db.Model):
     registration_number = Column(String(40))
     # draft -> submitted -> verified | rejected; verified <-> suspended. Hash staff decide in the super admin.
     status = Column(String(16), default='draft', server_default='draft', nullable=False)
-    review_note = Column(Text)
+    review_note = Column(Text)  # shown to the organizer
+    admin_note = Column(Text)  # only for Hash staff
     submitted_at = Column(DateTime(timezone=True))
     verified_at = Column(DateTime(timezone=True))
     reviewed_at = Column(DateTime(timezone=True))

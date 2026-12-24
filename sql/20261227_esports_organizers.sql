@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS organizers (
   -- draft -> submitted -> verified | rejected; verified <-> suspended
   status varchar(16) NOT NULL DEFAULT 'draft'
     CHECK (status IN ('draft', 'submitted', 'verified', 'rejected', 'suspended')),
-  review_note text,
+  review_note text,  -- shown to the organizer
+  admin_note text,   -- only for Hash staff
   submitted_at timestamptz,
   verified_at timestamptz,
   reviewed_at timestamptz,

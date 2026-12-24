@@ -183,7 +183,7 @@ def organizer_payload(organizer):
             "missing": missing(organizer)}
 
 
-def update_profile(organizer, patch):
+def update_profile(organizer, patch, by_hash=False):
     organizer = Organizer.query.filter_by(id=organizer.id).populate_existing().with_for_update().one()
     if not isinstance(patch, dict):
         raise EventError("A JSON object is required")
@@ -217,7 +217,7 @@ def update_profile(organizer, patch):
             raise EventError("Choose the games you run", "games")
         values["games"] = [g for g in dict.fromkeys(_text(g, 64, "games", "Game") for g in games) if g]
     values["name"] = values.get("name", organizer.name) or ""
-    if organizer.verified_at and values["name"] != organizer.name:
+    if not by_hash and organizer.verified_at and values["name"] != organizer.name:
         # A verified badge belongs to the name Hash checked.
         raise EventError("The name was verified. Ask Hash support to change it.", "name", "name_locked", 409)
     for field, value in values.items():
@@ -245,6 +245,58 @@ def apply(organizer, accepted_terms):
     organizer.slug = _slug(organizer.name, organizer.id)
     organizer.status, organizer.submitted_at = "submitted", _now()
     db.session.commit()
+    alert = os.getenv("ORGANIZER_ALERT_EMAIL", "").strip()
+    if alert:
+        _send("organizer.application_alert", alert, {"organizer": organizer.name, "city": organizer.city}, {
+            "name": "Host application (Hash team)", "category": "transactional",
+            "subject": "{{organizer}} wants to host tournaments on Hash", "preheader": "Check it in the super admin.",
+            "blocks": [{"type": "heading", "text": "New tournament host to verify", "level": 1},
+                       {"type": "text", "text": "{{organizer}} from {{city}} applied. Open Tournament hosts in the super "
+                                                "admin to check and verify them."}]}, background=True)
+    return organizer
+
+
+DECISIONS = {
+    # action: (allowed from, new status, email subject, email text)
+    "verify": ({"draft", "submitted", "rejected"}, "verified", "{{organizer}} is now verified on Hash",
+               "You can publish tournaments now. Players see the verified badge next to your name."),
+    "reject": ({"submitted"}, "rejected", "Your Hash host application needs changes",
+               "We could not verify {{organizer}} yet. Fix the points below and apply again."),
+    "suspend": ({"verified"}, "suspended", "Your Hash host account is suspended",
+                "New entries to the tournaments of {{organizer}} are closed. You can still cancel a tournament and record prizes."),
+    "restore": ({"suspended"}, "verified", "Your Hash host account is active again",
+                "{{organizer}} can publish tournaments and take entries again."),
+}
+
+
+def decide(organizer, action, note, actor):
+    """Hash staff verify, reject, suspend or restore an organizer. The owners get an email."""
+    if action not in DECISIONS:
+        raise EventError("Unknown action", "action")
+    organizer = Organizer.query.filter_by(id=organizer.id).populate_existing().with_for_update().one()
+    allowed, status, subject, message = DECISIONS[action]
+    if organizer.status not in allowed:
+        raise EventError(f"This host is {organizer.status}, so it cannot be changed this way", code="wrong_status", status=409)
+    note = str(note or "").strip()[:1000] or None
+    if action in {"reject", "suspend"} and not note:
+        raise EventError("Write a reason. The host sees it.", "note")
+    if action == "verify":
+        if not organizer.name:
+            raise EventError("The host needs a name first", "name")
+        db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext('organizer-slug'))"))
+        organizer.slug = organizer.slug or _slug(organizer.name, organizer.id)
+        organizer.verified_at = _now()
+    organizer.status, organizer.review_note = status, note
+    organizer.reviewed_at, organizer.reviewed_by = _now(), actor[:160]
+    log(organizer.id, "Hash", {"verify": "Verified the account", "reject": "Asked for changes to the application",
+                               "suspend": "Suspended the account", "restore": "Restored the account"}[action])
+    db.session.commit()
+    for owner in OrganizerMember.query.filter_by(organizer_id=organizer.id, role="owner"):
+        _send(f"organizer.{action}", owner.email, {"organizer": organizer.name, "note": note or "", "url": workspace_url()}, {
+            "name": f"Tournament host: {action}", "category": "transactional", "subject": subject, "preheader": message,
+            "blocks": [{"type": "heading", "text": subject, "level": 1}, {"type": "text", "text": message},
+                       {"type": "details", "rows": [{"label": "Note from Hash", "value": "{{note}}", "show_if": "note"}]},
+                       {"type": "button", "label": "Open your workspace", "url": "{{url}}"}]}, background=True)
     return organizer
 
 
@@ -256,30 +308,66 @@ def _role(value):
     return value
 
 
-def add_member(organizer, inviter, payload):
+def workspace_url():
+    return os.getenv("ORGANIZER_URL", "https://dashboard.hashforgamers.com/organizer").rstrip("/")
+
+
+def _free_email(email):
+    """An account that signed in once and never filled anything in gives way to an invite."""
+    existing = OrganizerMember.query.filter_by(email=email).first()
+    if not existing:
+        return
+    other = db.session.get(Organizer, existing.organizer_id)
+    unused = (other.status == "draft" and not other.name and not Event.query.filter_by(organizer_id=other.id).first()
+              and OrganizerMember.query.filter_by(organizer_id=other.id).count() == 1)
+    if not unused:
+        raise EventError("This email already belongs to another host account", "email", "email_taken", 409)
+    db.session.delete(other)
+    db.session.flush()
+    db.session.expire_all()
+
+
+def create_by_hash(payload, actor):
+    """Hash staff open the account for a partner. The owner signs in with their email."""
+    email = clean_email(payload.get("email"))
+    db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"organizer-code:{email}"})
+    _free_email(email)
+    if not str(payload.get("name") or "").strip():
+        raise EventError("Enter the name of the host", "name")
+    organizer = Organizer()
+    db.session.add(organizer)
+    db.session.flush()
+    db.session.add(OrganizerMember(organizer_id=organizer.id, email=email, role="owner", session_version=1,
+                                   name=_text(payload.get("contact_name"), 120, "contact_name", "Contact name")))
+    log(organizer.id, "Hash", "Opened the account")
+    db.session.flush()
+    update_profile(organizer, {k: v for k, v in payload.items() if v not in (None, "")}, by_hash=True)
+    if payload.get("verified"):
+        return decide(organizer, "verify", None, actor)
+    _invite(organizer, email, "owner", "The Hash team")
+    return organizer
+
+
+def add_member(organizer, inviter_name, payload):
     email, role = clean_email(payload.get("email")), _role(payload.get("role") or "referee")
     db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"organizer-code:{email}"})
     if OrganizerMember.query.filter_by(organizer_id=organizer.id).count() >= MAX_MEMBERS:
         raise EventError(f"A team can have at most {MAX_MEMBERS} people", "email")
-    existing = OrganizerMember.query.filter_by(email=email).first()
-    if existing:
-        if existing.organizer_id == organizer.id:
-            raise EventError("This person is already in your team", "email", "already_member", 409)
-        other = db.session.get(Organizer, existing.organizer_id)
-        unused = (other.status == "draft" and not other.name and not Event.query.filter_by(organizer_id=other.id).first()
-                  and OrganizerMember.query.filter_by(organizer_id=other.id).count() == 1)
-        if not unused:
-            raise EventError("This email already belongs to another host account", "email", "email_taken", 409)
-        db.session.delete(other)  # signed in once and never filled anything in
-        db.session.flush()
-        db.session.expire_all()
+    if OrganizerMember.query.filter_by(email=email, organizer_id=organizer.id).first():
+        raise EventError("This person is already in this team", "email", "already_member", 409)
+    _free_email(email)
     member = OrganizerMember(organizer_id=organizer.id, email=email, role=role, session_version=1,
                              name=_text(payload.get("name"), 120, "name", "Name"))
     db.session.add(member)
     db.session.commit()
+    _invite(organizer, email, role, inviter_name)
+    return member
+
+
+def _invite(organizer, email, role, inviter_name):
     _send("organizer.team_invite", email, {
-        "organizer": organizer.name or "A tournament host", "role": role, "inviter": inviter.name or inviter.email,
-        "url": f"{os.getenv('ORGANIZER_URL', 'https://dashboard.hashforgamers.com/organizer').rstrip('/')}/login"}, {
+        "organizer": organizer.name or "A tournament host", "role": role, "inviter": inviter_name,
+        "url": f"{workspace_url()}/login"}, {
         "name": "Team invite (tournament host)", "category": "transactional",
         "subject": "{{organizer}} added you to their tournament team",
         "preheader": "Sign in with this email address.",
@@ -288,7 +376,6 @@ def add_member(organizer, inviter, payload):
             {"type": "text", "text": "{{inviter}} added you to {{organizer}} on Hash as {{role}}. Sign in with this email "
                                      "address. You get a code each time, so there is no password."},
             {"type": "button", "label": "Sign in", "url": "{{url}}"}]}, background=True)
-    return member
 
 
 def _keep_an_owner(member):

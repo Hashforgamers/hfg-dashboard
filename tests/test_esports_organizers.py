@@ -331,6 +331,103 @@ def test_upload_accepts_only_pictures(host, monkeypatch):
     assert send(b'\x89PNG0000').get_json()['public_id'] == 'organizer'
 
 
+class Admin:
+    def __init__(self, app):
+        self.client = app.test_client()
+
+    def __call__(self, method, path='', body=None, status=None, key='a' * 40):
+        r = self.client.open('/api/admin/organizers' + path, method=method, json=body, headers={'x-admin-key': key})
+        assert r.status_code == status if status else r.status_code < 300, (method, path, r.status_code, r.get_data(as_text=True))
+        return r.get_json().get('data')
+
+
+@pytest.fixture
+def admin(world, monkeypatch):
+    monkeypatch.setenv('SUPER_ADMIN_API_KEY', 'a' * 40)
+    return Admin(world[0])
+
+
+def mails(app, to):
+    import time
+    time.sleep(.3)  # status emails go out in the background
+    return [m['Subject'] for m in app.extensions['hash_mail_outbox'] if to in str(m['To'])]
+
+
+def test_admin_needs_the_key(world, admin):
+    admin('GET', status=401, key='wrong')
+    host = Host(*world)
+    assert host.client.get('/api/admin/organizers', headers=host.headers).status_code == 401
+
+
+def test_admin_reviews_an_application(world, admin):
+    host = Host(*world)
+    host('PATCH', '/profile', {**PROFILE, 'name': 'Reviewed ' + host.email[:6]})
+    host('POST', '/apply', {'accept_terms': True})
+    oid = host('GET', '/me')['organizer']['id']
+    row = next(o for o in admin('GET', '?status=submitted')['organizers'] if o['id'] == oid)
+    assert row['owner_email'] == host.email and row['phone'] == '9876543210'
+    assert [o['id'] for o in admin('GET', f'?q={host.email}')['organizers']] == [oid]
+    assert admin('GET', '?q=%25_')['organizers'] == []
+    admin('POST', f'/{oid}/decision', {'action': 'reject'}, 400)
+    admin('POST', f'/{oid}/decision', {'action': 'suspend', 'note': 'x'}, 409)
+    admin('POST', f'/{oid}/decision', {'action': 'reject', 'note': 'Add your Instagram', 'actor': 'Ravi'})
+    me = host('GET', '/me')['organizer']
+    assert me['status'] == 'rejected' and me['review_note'] == 'Add your Instagram' and 'admin_note' not in me
+    host('POST', '/apply', {'accept_terms': True})
+    admin('PATCH', f'/{oid}', {'admin_note': 'Met at Pune event'})
+    admin('POST', f'/{oid}/decision', {'action': 'verify', 'actor': 'Ravi'})
+    event = host.make()
+    admin('POST', f'/{oid}/decision', {'action': 'suspend', 'note': 'Unpaid prizes'})
+    host('POST', f'/tournaments/{event}/announcements', {'body': 'hi'}, 403)
+    admin('POST', f'/{oid}/decision', {'action': 'restore'})
+    host('POST', f'/tournaments/{event}/announcements', {'body': 'hi'}, 201)
+    detail = admin('GET', f'/{oid}')
+    assert detail['organizer']['admin_note'] == 'Met at Pune event' and detail['organizer']['reviewed_by'] == 'Hash admin'
+    assert detail['tournaments'][0]['id'] == event and 'Verified the account' in [a['action'] for a in detail['activity']]
+    subjects = mails(world[0], host.email)
+    assert any('is now verified' in s for s in subjects) and any('suspended' in s for s in subjects)
+
+
+def test_admin_onboards_a_partner(world, admin):
+    email = f'{uuid.uuid4().hex[:8]}@partner.test'
+    admin('POST', '', {'email': email}, 400)
+    oid = admin('POST', '', {'email': email, 'name': 'Partner League', 'city': 'Delhi', 'verified': True}, 201)['id']
+    assert admin('POST', '', {'email': email, 'name': 'Again'}, 409) is None
+    host = Host(*world, email=email)
+    me = host('GET', '/me')
+    assert me['organizer']['id'] == oid and me['organizer']['status'] == 'verified' and me['member']['role'] == 'owner'
+    event = host.make()
+    admin('PATCH', f'/{oid}', {'name': 'Partner League India'})
+    assert host('GET', '/me')['organizer']['name'] == 'Partner League India'
+    member = admin('POST', f'/{oid}/team', {'email': 'x' + email, 'role': 'manager'}, 201)['id']
+    admin('PATCH', f'/{oid}/team/{member}', {'role': 'owner'})
+    admin('DELETE', f"/{oid}/team/{me['member']['id']}")
+    admin('DELETE', f'/{oid}/team/{member}', status=409)
+    admin('DELETE', f'/{oid}', status=409)
+    assert event in [t['id'] for t in admin('GET', '/tournaments')]
+    admin('POST', f'/{oid}/tournaments/{event}/visibility', {'visible': False})
+    admin('POST', f'/{oid}/tournaments/{event}/cancel', {}, 400)
+    admin('POST', f'/{oid}/tournaments/{event}/cancel', {'reason': 'Fake sponsor'})
+    row = admin('GET', f'/{oid}')['tournaments'][0]
+    assert row['status'] == 'canceled' and row['visibility'] is False
+    draft = admin('POST', '', {'email': 'd' + email, 'name': 'Draft Host'}, 201)
+    assert draft['status'] == 'draft'
+    admin('DELETE', f"/{draft['id']}")
+
+
+def test_admin_sees_unpaid_prizes(world, admin, host):
+    event = host.make(prize_breakdown=[{'rank': 1, 'amount': 100}])
+    host.enter(event, 2)
+    team = host.detail(event)['registrations'][0]['team_id']
+    host('POST', f'/tournaments/{event}/winners', {'winners': [{'team_id': team, 'rank': 1}]})
+    host.sql("UPDATE winners SET published_at = now() - interval '9 days' WHERE event_id=:e", e=event)
+    oid = host('GET', '/me')['organizer']['id']
+    row = next(o for o in admin('GET')['organizers'] if o['id'] == oid)
+    assert row['prizes_due'] == 1 and row['prizes_overdue'] == 1
+    host('PATCH', f'/tournaments/{event}/prizes/1', {'paid': True})
+    assert admin('GET', f'/{oid}')['tournaments'][0]['prizes_due'] == 0
+
+
 def test_migration_runs_twice_and_rolls_back(world):
     app, engine = world
     run_sql(engine, ORGANIZERS)

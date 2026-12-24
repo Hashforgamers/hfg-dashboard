@@ -159,7 +159,7 @@ def get_team():
 @bp_organizer.post("/team")
 @access("owner")
 def post_team():
-    member = accounts.add_member(g.organizer, g.member, body())
+    member = accounts.add_member(g.organizer, g.member.name or g.member.email, body())
     note(f"Added {member.email} as {member.role}")
     return jsonify(accounts.member_payload(member)), 201
 
