@@ -1,6 +1,7 @@
 """Dashboard feature access is independent of staff permissions."""
 import re
 from flask import request, jsonify
+from app.services.demo_mode import is_demo_vendor
 from app.services.subscription_service import get_active_subscription
 from app.services.subscription_commerce import terms
 
@@ -19,6 +20,7 @@ RULES = [
 ]
 
 def require_feature(vendor_id,feature):
+    if is_demo_vendor(vendor_id): return
     sub=get_active_subscription(vendor_id)
     if not sub or feature not in terms(sub)['entitlements']:
         return jsonify(error='This feature is not included in the active subscription',feature=feature,upgrade_url='/subscription'),403

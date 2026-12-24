@@ -22,6 +22,7 @@ from app.services.razorpay_service import (
     get_order_details,
 )
 from app.models.package import Package
+from app.services.demo_mode import is_demo_vendor
 from app.services.subscription_commerce import terms
 from app.extension.extensions import db  # ✅ ADD THIS
 from sqlalchemy.exc import IntegrityError
@@ -135,11 +136,12 @@ def get_subscription(vendor_id):
     from app.controllers.package_controller import public_package
     sub = get_active_subscription(vendor_id)
     # A retired plan is hidden from the public list; only cafes that hold it still see it.
-    kept = renewable_legacy(vendor_id, sub)
+    demo = is_demo_vendor(vendor_id)
+    kept = None if demo else renewable_legacy(vendor_id, sub)
     legacy_plan = public_package(kept) if kept else None
     discount = discounts.public(discounts.current(vendor_id))
     if not sub:
-        return jsonify({"status": "none", "has_active": False, "discount": discount, "autopay": autopay_view(vendor_id), "legacy_plan": legacy_plan}), 200
+        return jsonify({"status": "none", "has_active": demo, "demo_access": demo, "discount": discount, "autopay": autopay_view(vendor_id), "legacy_plan": legacy_plan}), 200
     
     is_active, _ = is_subscription_active(vendor_id)
     from app.services.subscription_commerce import terms
@@ -150,6 +152,7 @@ def get_subscription(vendor_id):
     return jsonify({
         "status": sub.status.value,
         "has_active": is_active,
+        "demo_access": demo,
         "package": {
             "id": sub.package.id,
             "code": terms(sub)["package_code"],
@@ -176,6 +179,7 @@ def get_subscription(vendor_id):
 def check_subscription_status(vendor_id):
     """Check if vendor subscription is active (for dashboard lock)"""
     is_active, sub = is_subscription_active(vendor_id)
+    demo = is_demo_vendor(vendor_id)
     now_utc = datetime.utcnow()
 
     # Latest subscription snapshot helps debug "paid but still inactive".
@@ -189,16 +193,17 @@ def check_subscription_status(vendor_id):
 
     from app.services.subscription_commerce import FEATURES, terms
     payload = {
-        "entitlements": terms(sub)["entitlements"] if sub else [],
+        "entitlements": list(FEATURES) if demo else terms(sub)["entitlements"] if sub else [],
         # Every feature this server can switch on or off, so the dashboard never locks one it does not know.
         "gated_features": list(FEATURES),
+        "demo_access": demo,
         "is_active": is_active,
         "locked": not is_active,
         "message": "Subscription expired. Please renew to continue." if not is_active else "Active",
         "server_time_utc": now_utc.isoformat() + "Z",
         "active_subscription": _subscription_status_snapshot(sub),
         "latest_subscription": _subscription_status_snapshot(latest_sub),
-        "plan_notice": _plan_notice(vendor_id, sub),
+        "plan_notice": None if demo else _plan_notice(vendor_id, sub),
     }
     return jsonify(payload), 200
 

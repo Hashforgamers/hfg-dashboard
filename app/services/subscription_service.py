@@ -7,7 +7,11 @@ from app.models.subscription import Subscription, SubscriptionStatus
 from app.models.package import Package
 from app.models.vendor import Vendor
 from app.extension.extensions import db
+from app.services.demo_mode import is_demo_vendor
 
+
+# Demo cafes never need a plan, so they get every feature and room for every PC.
+DEMO_PC_LIMIT = 100
 
 BILLING_CYCLE_MONTHS = {
     "monthly": 1,
@@ -89,6 +93,9 @@ def is_subscription_active(vendor_id):
     """
     now = datetime.now(timezone.utc)
     sub = get_active_subscription(vendor_id, now)
+
+    if is_demo_vendor(vendor_id):
+        return True, sub
     
     if not sub:
         current_app.logger.info(f"Vendor {vendor_id}: No active subscription found")
@@ -397,6 +404,8 @@ def get_vendor_pc_limit(vendor_id):
     Get PC limit for vendor based on their subscription
     Expired or missing subscriptions have zero kiosk capacity.
     """
+    if is_demo_vendor(vendor_id):
+        return DEMO_PC_LIMIT
     sub = get_active_subscription(vendor_id)
     if not sub or not sub.package:
         return 0
