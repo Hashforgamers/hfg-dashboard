@@ -2,12 +2,14 @@
 from flask import Blueprint, jsonify
 from flask_jwt_extended import jwt_required, get_jwt
 from app.extension.extensions import db
+from app.controllers.event_controller import require_tournament_plan
 from app.models.event import Event
 from app.models.team import Team
 from app.models.teamMember import TeamMember
 from sqlalchemy import func
 
 bp_teams = Blueprint('teams', __name__, url_prefix='/api/vendor/events/<uuid:event_id>/teams')
+bp_teams.before_request(require_tournament_plan)
 
 def _vendor_id():
     vendor = get_jwt().get("vendor") or {}
@@ -42,6 +44,7 @@ def list_teams(event_id):
 def list_members(event_id, team_id):
     vid = _vendor_id()
     Event.query.filter_by(id=event_id, vendor_id=vid).first_or_404()
+    Team.query.filter_by(id=team_id, event_id=event_id).first_or_404()
     members = (TeamMember.query
                .filter_by(team_id=team_id)
                .order_by(TeamMember.joined_at.asc())

@@ -2,7 +2,10 @@ from flask import Blueprint, request, jsonify, current_app
 import time, datetime
 import jwt  # PyJWT
 from flask_jwt_extended import jwt_required, get_jwt
-from app.services.event_service import create_event, list_events, update_event, sync_event_status
+from app.services.event_service import (
+    EventError, cancel_event, create_event, delete_draft, has_prize, list_events, sync_event_status, update_event,
+)
+from app.services import tournament_entries, tournament_notify
 from app.services.cloudinary_event_service import CloudinaryEventImageService
 from app.services.tournament_engine_service import list_matches
 from app.services.websocket_service import socketio
@@ -35,13 +38,47 @@ def require_tournament_plan():
     return require_feature(vendor_id,'tournaments')
 
 
+@bp_events.app_errorhandler(EventError)
+def event_error(error):
+    db.session.rollback()
+    return jsonify(error.payload()), error.status
+
+
+def tournaments_changed(vendor_id, event=None, payload=None):
+    """Refresh every dashboard of this cafe."""
+    try:
+        if event:
+            socketio.emit(event, payload, room=f"vendor_{vendor_id}")
+        socketio.emit("tournaments_updated", {"vendor_id": vendor_id}, room=f"vendor_{vendor_id}")
+    except Exception:
+        current_app.logger.warning("tournaments_updated not sent vendor=%s", vendor_id)
+
+
 def _vendor_id():
     vendor = get_jwt().get("vendor") or {}
     return int(vendor.get("id"))
 
 
-def _event_payload(e):
+def _entry_counts(event_ids):
+    if not event_ids:
+        return {}
+    rows = (
+        db.session.query(
+            Registration.event_id,
+            func.count(Registration.id),
+            func.count(Registration.id).filter(Registration.status == "confirmed"),
+        )
+        .filter(Registration.event_id.in_(event_ids), Registration.status != "canceled")
+        .group_by(Registration.event_id)
+        .all()
+    )
+    return {row[0]: (row[1], row[2]) for row in rows}
+
+
+def _event_payload(e, counts=None):
     sync_event_status(e)
+    if counts is None:
+        counts = _entry_counts([e.id])
     return {
         "id": str(e.id),
         "title": e.title,
@@ -73,6 +110,16 @@ def _event_payload(e):
         "banner_image_url": e.banner_image_url,
         "banner_public_id": e.banner_public_id,
         "qr_code_url": e.qr_code_url,
+        "payment_mode": e.payment_mode,
+        "prize_source": e.prize_source,
+        "sponsor_name": e.sponsor_name,
+        "sponsors": e.sponsors or [],
+        "prize_breakdown": e.prize_breakdown or [],
+        "has_prize": has_prize(e),
+        "fee_prize_ack_at": e.fee_prize_ack_at.isoformat() if e.fee_prize_ack_at else None,
+        "cancel_reason": e.cancel_reason,
+        "entries_count": counts.get(e.id, (0, 0))[0],
+        "confirmed_count": counts.get(e.id, (0, 0))[1],
     }
 
 
@@ -84,6 +131,7 @@ def _registration_payloads(event_id):
         .order_by(Registration.created_at.desc())
         .all()
     )
+    members = tournament_entries.members_by_team(event_id)
     return [{
         "id": str(r.id),
         "event_id": str(r.event_id),
@@ -98,6 +146,9 @@ def _registration_payloads(event_id):
         "checked_in_at": r.checked_in_at.isoformat() if r.checked_in_at else None,
         "seed_number": r.seed_number,
         "notes": r.notes,
+        "source": r.source,
+        "points": float(r.points) if r.points is not None else None,
+        "players": members.get(r.team_id, []),
         "created_at": r.created_at.isoformat() if r.created_at else None,
     } for r, team_name in rows]
 
@@ -181,13 +232,8 @@ def issue_jwt():   # ✅ renamed function to avoid shadowing
 @jwt_required()
 def post_event():
     vid = _vendor_id()
-    payload = request.get_json()
-    ev = create_event(vid, payload)
-    socketio.emit("event_created", {"event_id": str(ev.id), "title": ev.title}, room=f"vendor_{vid}")
-    try:
-        socketio.emit("tournaments_updated", {"vendor_id": vid}, room=f"vendor_{vid}")
-    except Exception:
-        pass
+    ev = create_event(vid, request.get_json(silent=True))
+    tournaments_changed(vid, "event_created", {"event_id": str(ev.id), "title": ev.title})
     return jsonify({"id": str(ev.id)}), 201
 
 @bp_events.get('/')
@@ -196,7 +242,8 @@ def get_events():
     vid = _vendor_id()
     status = request.args.get("status")
     items = list_events(vid, status)
-    return jsonify([_event_payload(e) for e in items]), 200
+    counts = _entry_counts([e.id for e in items])
+    return jsonify([_event_payload(e, counts) for e in items]), 200
 
 
 @bp_events.get('/<uuid:event_id>')
@@ -221,28 +268,64 @@ def get_event_detail(event_id):
         "registrations": _registration_payloads(event_id),
         "teams": _team_payloads(event_id),
         "matches": list_matches(event_id),
+        "standings": tournament_entries.standings(event),
     }), 200
 
 @bp_events.patch('/<uuid:event_id>')
 @jwt_required()
 def patch_event(event_id):
     vid = _vendor_id()
-    ev = update_event(vid, event_id, request.get_json() or {})
-    socketio.emit("event_updated", {"event_id": str(ev.id), "status": ev.status}, room=f"vendor_{vid}")
-    try:
-        socketio.emit("tournaments_updated", {"vendor_id": vid}, room=f"vendor_{vid}")
-    except Exception:
-        pass
+    patch = request.get_json(silent=True)
+    if not isinstance(patch, dict):
+        raise EventError("A JSON object is required")
+    if patch.get("status") == "canceled":  # older dashboards cancel through PATCH
+        return _cancel(vid, event_id, patch.get("cancel_reason"))
+    ev = update_event(vid, event_id, patch)
+    tournaments_changed(vid, "event_updated", {"event_id": str(ev.id), "status": ev.status})
+    return jsonify({"ok": True, "status": ev.status}), 200
+
+
+def _cancel(vid, event_id, reason):
+    ev, changed = cancel_event(vid, event_id, reason)
+    if changed:
+        tournament_notify.canceled(ev)
+        tournaments_changed(vid, "event_updated", {"event_id": str(ev.id), "status": ev.status})
+    return jsonify({"ok": True, "status": ev.status}), 200
+
+
+@bp_events.post('/<uuid:event_id>/cancel')
+@jwt_required()
+def post_cancel(event_id):
+    return _cancel(_vendor_id(), event_id, (request.get_json(silent=True) or {}).get("reason"))
+
+
+@bp_events.delete('/<uuid:event_id>')
+@jwt_required()
+def delete_event(event_id):
+    vid = _vendor_id()
+    delete_draft(vid, event_id)
+    tournaments_changed(vid)
     return jsonify({"ok": True}), 200
+
+
+@bp_events.put('/<uuid:event_id>/points')
+@jwt_required()
+def put_points(event_id):
+    vid = _vendor_id()
+    event = Event.query.filter_by(id=event_id, vendor_id=vid).first_or_404()
+    tournament_entries.set_points(event, (request.get_json(silent=True) or {}).get("scores"))
+    tournaments_changed(vid)
+    return jsonify({"ok": True, "standings": tournament_entries.standings(event)}), 200
 
 @bp_events.post('/upload-banner')
 @jwt_required()
 def upload_banner():
     """
-    Upload event banner image to Cloudinary.
+    Upload event banner image, or a sponsor's logo, to Cloudinary.
     Accepts: multipart/form-data
       - image (file)           ← required
       - event_title (string)   ← optional, used for public_id naming
+      - kind (string)          ← optional, "sponsor_logo" keeps the picture's own shape
     Returns: { url, public_id }
     """
     vid         = _vendor_id()
@@ -252,7 +335,8 @@ def upload_banner():
     if not image_file:
         return jsonify({"error": "image file is required"}), 400
 
-    result = CloudinaryEventImageService.upload_event_banner(image_file, vid, event_title)
+    result = CloudinaryEventImageService.upload_event_banner(
+        image_file, vid, event_title, logo=request.form.get('kind') == 'sponsor_logo')
 
     if not result['success']:
         return jsonify({"error": result['error']}), 400
@@ -275,6 +359,9 @@ def delete_banner():
 
     if not public_id:
         return jsonify({"error": "public_id is required"}), 400
+    # Banners are stored under the cafe's own folder; another cafe's banner is never deletable.
+    if not CloudinaryEventImageService.owns(public_id, _vendor_id()):
+        return jsonify({"error": "banner not found"}), 404
 
     result = CloudinaryEventImageService.delete_event_banner(public_id)
 
