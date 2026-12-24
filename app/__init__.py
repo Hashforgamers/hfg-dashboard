@@ -181,6 +181,8 @@ def create_app():
     app.register_blueprint(bp_results)
     app.register_blueprint(bp_tournament_engine)
     app.register_blueprint(bp_teams)
+    from app.controllers.organizer_controller import bp_organizer
+    app.register_blueprint(bp_organizer)
     app.register_blueprint(bp_reviews)
     app.register_blueprint(vendor_games_bp)
     app.register_blueprint(admin_games_bp)

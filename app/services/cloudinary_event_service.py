@@ -41,7 +41,7 @@ class CloudinaryEventImageService:
             return False
 
     @staticmethod
-    def upload_event_banner(image_file, vendor_id, event_title, logo=False):
+    def upload_event_banner(image_file, vendor_id, event_title, logo=False, owner="vendor"):
         """Upload event banner image to Cloudinary — EVENT_BANNERS folder. A sponsor's logo is never cropped."""
         try:
             if not image_file or image_file.filename == '':
@@ -52,7 +52,7 @@ class CloudinaryEventImageService:
 
             safe_title = secure_filename(event_title.replace(' ', '_').lower())
             folder_path = "EVENT_BANNERS"
-            public_id   = f"vendor_{vendor_id}_{safe_title}_{int(datetime.utcnow().timestamp())}"
+            public_id   = f"{owner}_{vendor_id}_{safe_title}_{int(datetime.utcnow().timestamp())}"
 
             current_app.logger.info(f"Uploading event banner: {folder_path}/{public_id}")
 

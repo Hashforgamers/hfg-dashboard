@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, DateTime, ForeignKey, String
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.sql import func
 import uuid
@@ -11,6 +11,10 @@ class Winner(db.Model):
     team_id = Column(UUID(as_uuid=True), ForeignKey('teams.id', ondelete='CASCADE'), nullable=False, index=True)
     rank = Column(Integer, nullable=False)
     verified_snapshot = Column(JSONB)
+    # The host's record of handing over the prize; the winning captain confirms it on the website.
+    prize_paid_at = Column(DateTime(timezone=True))
+    prize_reference = Column(String(120))
+    prize_confirmed_at = Column(DateTime(timezone=True))
     published_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (
