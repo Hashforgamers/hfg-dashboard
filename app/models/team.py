@@ -1,5 +1,5 @@
 from sqlalchemy import Column, BigInteger, String, Boolean, DateTime, ForeignKey
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 import uuid
@@ -11,7 +11,8 @@ class Team(db.Model):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id = Column(UUID(as_uuid=True), ForeignKey('events.id', ondelete='CASCADE'), nullable=False, index=True)
     team_name = Column(String(120), nullable=False)
-    created_by_user = Column(BigInteger, ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    created_by_user = Column(BigInteger, ForeignKey('users.id', ondelete='RESTRICT'))  # empty for walk-in teams
+    guest_players = Column(JSONB, default=list, server_default="[]", nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     is_individual = Column(Boolean, default=False, nullable=False)
 

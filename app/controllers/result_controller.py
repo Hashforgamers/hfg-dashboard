@@ -2,14 +2,17 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt
 from app.extension.extensions import db
-from app.models.event import Event, EventStatus
+from app.controllers.event_controller import require_tournament_plan, tournaments_changed
+from app.models.event import Event
 from app.models.winner import Winner
 from app.models.team import Team
 from app.models.teamMember import TeamMember
 from app.models.user import User
-from app.services.websocket_service import socketio
+from app.services import tournament_entries, tournament_notify
+from app.services.event_service import has_winners
 
 bp_results = Blueprint('results', __name__, url_prefix='/api/vendor/events/<uuid:event_id>/results')
+bp_results.before_request(require_tournament_plan)
 
 def _vendor_id():
     vendor = get_jwt().get("vendor") or {}
@@ -76,31 +79,13 @@ def list_winners(event_id):
 @bp_results.post('/publish')
 @jwt_required()
 def publish_winners(event_id):
+    """Body: {winners: [{team_id, rank, verified_snapshot?}]}. Sending it again corrects the result."""
     vid = _vendor_id()
     ev = Event.query.filter_by(id=event_id, vendor_id=vid).first_or_404()
-    if ev.status == EventStatus.COMPLETED:
-        return jsonify({"error": "Event already completed"}), 400
-    payload = request.get_json() or {}
-    winners = payload.get("winners")
-    if not winners or not isinstance(winners, list):
-        return jsonify({"error": "winners list required"}), 400
-    db.session.query(Winner).filter_by(event_id=event_id).delete()
-    for w in winners:
-        if not w.get("team_id") or w.get("rank") is None:
-            return jsonify({"error": "team_id and rank required"}), 400
-        snapshot_url = w.get("verified_snapshot", w.get("result_image_url"))
-        if snapshot_url is not None and not isinstance(snapshot_url, str):
-            return jsonify({"error": "verified_snapshot must be a Cloudinary image URL string"}), 400
-        db.session.add(Winner(
-            event_id=event_id,
-            team_id=w["team_id"],
-            rank=int(w["rank"]),
-            verified_snapshot=snapshot_url
-        ))
-    ev.status = EventStatus.COMPLETED
-    db.session.commit()
-    try:
-        socketio.emit("tournaments_updated", {"vendor_id": vid}, room=f"vendor_{vid}")
-    except Exception:
-        pass
+    first_time = not has_winners(ev.id)
+    winners = (request.get_json(silent=True) or {}).get("winners")
+    ev = tournament_entries.publish_winners(ev, winners)
+    if first_time:
+        tournament_notify.results(ev, {str(w["team_id"]).lower(): int(w["rank"]) for w in winners})
+    tournaments_changed(vid)
     return jsonify({"ok": True}), 201

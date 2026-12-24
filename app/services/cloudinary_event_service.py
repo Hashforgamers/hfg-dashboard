@@ -41,8 +41,8 @@ class CloudinaryEventImageService:
             return False
 
     @staticmethod
-    def upload_event_banner(image_file, vendor_id, event_title):
-        """Upload event banner image to Cloudinary — EVENT_BANNERS folder"""
+    def upload_event_banner(image_file, vendor_id, event_title, logo=False):
+        """Upload event banner image to Cloudinary — EVENT_BANNERS folder. A sponsor's logo is never cropped."""
         try:
             if not image_file or image_file.filename == '':
                 return {'success': False, 'error': 'No image file provided', 'url': None, 'public_id': None}
@@ -64,7 +64,7 @@ class CloudinaryEventImageService:
                 overwrite=False,
                 quality="auto:best",
                 transformation=[
-                    {
+                    {"width": 600, "height": 300, "crop": "limit"} if logo else {
                         "width": 1200,
                         "height": 630,
                         "crop": "fill",
@@ -86,6 +86,10 @@ class CloudinaryEventImageService:
         except Exception as e:
             current_app.logger.error(f"Event banner upload error: {str(e)}")
             return {'success': False, 'error': str(e), 'url': None, 'public_id': None}
+
+    @staticmethod
+    def owns(public_id, vendor_id):
+        return str(public_id).startswith(f"EVENT_BANNERS/vendor_{int(vendor_id)}_")
 
     @staticmethod
     def delete_event_banner(public_id):

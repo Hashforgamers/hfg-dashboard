@@ -269,11 +269,11 @@ def promotions(link, now=None):
     result = {'tournaments': [], 'leaderboardTitle': None, 'leaderboard': []}
     if not _exists('events'):
         return result
-    for row in db.session.execute(text("""SELECT title, game, start_at, banner_image_url FROM events
+    for row in db.session.execute(text("""SELECT id, title, game, start_at, banner_image_url FROM events
             WHERE vendor_id=:v AND visibility AND status IN ('published','ongoing') AND end_at > :now
             ORDER BY start_at, id LIMIT :n"""), {'v': link['vendor_id'], 'now': now, 'n': MAX_TOURNAMENTS}).mappings():
         result['tournaments'].append({'title': row['title'], 'game': row['game'], 'startsAt': tv.iso(row['start_at']),
-                                      'imageUrl': https(row['banner_image_url']), 'joinUrl': _website() + '/tournaments'})
+                                      'imageUrl': https(row['banner_image_url']), 'joinUrl': f"{_website()}/cup/{row['id']}"})
     if not _exists('teams', 'tournament_matches', 'winners'):
         return result
     event = db.session.execute(text("""SELECT e.id, e.title FROM events e WHERE e.vendor_id=:v AND e.visibility
