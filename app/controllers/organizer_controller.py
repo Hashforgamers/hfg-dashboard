@@ -8,6 +8,7 @@ from app.extension.extensions import db
 from app.services import event_service, organizer_accounts as accounts, organizer_tournaments as tournaments
 from app.services import tournament_entries, tournament_notify, tournament_stages as stages
 from app.services.cloudinary_event_service import CloudinaryEventImageService
+from app.services.demo_mode import client_ip
 from app.services.event_service import EventError, has_winners, sync_event_status
 from app.services.kiosk_security import bearer_token
 from app.services.tournament_engine_service import (
@@ -72,7 +73,7 @@ def ok(status=200, **data):
 
 @bp_organizer.post("/auth/code")
 def auth_code():
-    accounts.request_code(body().get("email"), str(request.remote_addr or "unknown")[:64])
+    accounts.request_code(body().get("email"), client_ip())
     return ok(expires_in=accounts.CODE_MINUTES * 60, resend_in=accounts.RESEND_SECONDS)
 
 
@@ -464,7 +465,7 @@ def release_lobby_room(event_id, lobby_id):
 def put_lobby_results(event_id, lobby_id):
     lobby = stages.save_lobby_results(tournaments.find(g.organizer, event_id), lobby_id, body().get("results"),
                                       bool(body().get("force")))
-    note(f"{'Entered' if lobby.results_at else 'Cleared'} the results of group "
+    note(f"{'Entered' if lobby.results_at else 'Cleared'} the results of "
          f"{stages.group_name(lobby.group_number)} match {lobby.match_number}", event_id)
     return ok()
 

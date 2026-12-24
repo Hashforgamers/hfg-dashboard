@@ -224,12 +224,12 @@ def delete_lobby(event, lobby_id):
 
 
 def group_name(number):
-    """1 is A, 26 is Z, 27 is AA."""
+    """1 is Group A, 26 is Group Z, 27 is Group AA."""
     name = ""
     while number:
         number, rest = divmod(number - 1, 26)
         name = chr(65 + rest) + name
-    return name
+    return "Group " + name
 
 
 def release_lobby(event, lobby_id):
@@ -246,7 +246,7 @@ def release_lobby(event, lobby_id):
              .join(StageEntry, StageEntry.registration_id == Registration.id)
              .filter(StageEntry.stage_id == stage.id, StageEntry.group_number == lobby.group_number,
                      Registration.status == "confirmed")]
-    label = f"{stage.name}{f' group {group_name(lobby.group_number)}' if stage.group_count > 1 else ''} match {lobby.match_number}"
+    label = f"{stage.name}{f', {group_name(lobby.group_number)}' if stage.group_count > 1 else ''}, match {lobby.match_number}"
     db.session.commit()
     return lobby, teams, label
 

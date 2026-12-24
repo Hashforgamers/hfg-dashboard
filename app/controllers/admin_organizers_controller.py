@@ -76,7 +76,7 @@ def _payload(organizer):
 
 def _tournaments(events, by_event):
     counts, needs = _entry_counts([e.id for e in events]), tournaments.attention(events)
-    return [{"id": str(e.id), "organizer_id": e.organizer_id, "title": e.title, "game": e.game, "status": e.status,
+    return [{"id": str(e.id), "organizer_id": e.organizer_id, "title": e.title, "game": e.game, "status": "ongoing" if e.status == "published" and needs[e.id]["playing"] else e.status,
              "start_at": e.start_at.isoformat(), "end_at": e.end_at.isoformat(), "visibility": e.visibility,
              "registration_fee": float(e.registration_fee or 0), "prize_pool": float(e.prize_pool or 0),
              "capacity_team": e.capacity_team, "entries_count": counts.get(e.id, (0, 0))[0],

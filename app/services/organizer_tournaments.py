@@ -13,7 +13,7 @@ from app.models.organizer import OrganizerActivity
 from app.models.registration import Registration
 from app.models.team import Team
 from app.models.tournamentMatch import TournamentMatch
-from app.models.tournamentStage import Announcement, Lobby
+from app.models.tournamentStage import Announcement, Lobby, TournamentStage
 from app.models.winner import Winner
 from app.services import event_service, tournament_entries
 from app.services.event_service import EventError, _whole, has_winners
@@ -289,9 +289,9 @@ def activity_payload(organizer_id, event_id=None, limit=50):
 
 
 def attention(events):
-    """{event_id: {pending, disputes, prizes_due}} for the overview."""
+    """{event_id: {pending, disputes, prizes_due, playing}} for the overview."""
     ids = [e.id for e in events]
-    out = {i: {"pending": 0, "disputes": 0, "prizes_due": 0} for i in ids}
+    out = {i: {"pending": 0, "disputes": 0, "prizes_due": 0, "playing": False} for i in ids}
     if not ids:
         return out
     for event_id, count in (db.session.query(Registration.event_id, func.count(Registration.id))
@@ -302,6 +302,9 @@ def attention(events):
                             .filter(MatchDispute.event_id.in_(ids), MatchDispute.status == "open")
                             .group_by(MatchDispute.event_id)):
         out[event_id]["disputes"] = count
+    for model in (TournamentMatch, TournamentStage):
+        for (event_id,) in db.session.query(model.event_id).filter(model.event_id.in_(ids)).distinct():
+            out[event_id]["playing"] = True
     prized = {e.id: {p["rank"] for p in e.prize_breakdown or []} for e in events}
     for winner in Winner.query.filter(Winner.event_id.in_(ids), Winner.prize_paid_at.is_(None)):
         out[winner.event_id]["prizes_due"] += winner.rank in prized[winner.event_id]

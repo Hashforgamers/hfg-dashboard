@@ -289,6 +289,7 @@ def test_knockout_rooms_disputes_and_results(host, pushes):
              m=m[0]['id'], e=event)
     assert host.detail(event)['matches'][0]['disputes'][0]['reason'] == 'Wrong score'
     assert host('GET', '/tournaments')[0]['attention']['disputes'] == 1
+    assert host('GET', '/tournaments')[0]['attention']['playing'] is True
     winners = {'winners': [{'team_id': m[0]['team_a_id'], 'rank': 1}]}
     assert host('POST', base + '/winners', winners, 409)['code'] == 'open_disputes'
     for index in (0, 1, 2):
