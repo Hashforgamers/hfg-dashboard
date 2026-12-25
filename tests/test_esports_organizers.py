@@ -3,6 +3,8 @@ import io
 import re
 import uuid
 
+from urllib.parse import urlencode
+
 import pytest
 from sqlalchemy import text
 
@@ -478,6 +480,57 @@ def test_admin_sees_unpaid_prizes(world, admin, host):
     assert admin('GET', f'/{oid}')['tournaments'][0]['prizes_due'] == 0
 
 
+def test_admin_finds_every_tournament(world, admin, host, monkeypatch):
+    tag = uuid.uuid4().hex[:8]
+    mine = host.make(title=f'Host {tag}', prize_breakdown=[{'rank': 1, 'amount': 100}])
+    draft = host.make(title=f'Draft {tag}', status='draft')
+    host.enter(mine, 2)
+    desk = cafe.Api(world[0])
+    counter, late = (cafe.make(desk, title=f'{name} {tag}') for name in ('Cafe', 'Old'))
+    host.sql("UPDATE events SET start_at=now()-interval '3 days', end_at=now()-interval '2 days' WHERE id=:e", e=late)
+
+    def find(**q):
+        return admin('GET', '/tournaments?' + urlencode({'page': 1, 'q': tag, **q}))
+    everything = find()
+    assert {t['id'] for t in everything['tournaments']} == {mine, counter, late} and everything['total'] == 3
+    assert everything['counts'] == {'published': 2, 'ongoing': 0, 'completed': 1, 'canceled': 0}
+    row = find(run_by='cafe', status='published')['tournaments'][0]
+    assert (row['id'], row['vendor_id'], row['cafe_name'], row['organizer_id']) == (counter, 1, 'One Cafe', None)
+    assert [t['id'] for t in find(run_by='host')['tournaments']] == [mine]
+    assert [t['status'] for t in find(status='completed')['tournaments']] == ['completed']
+    admin('GET', '/tournaments?page=1&status=nope', status=400)
+    assert mine in {t['id'] for t in admin('GET', '/tournaments')} and counter not in {t['id'] for t in admin('GET', '/tournaments')}
+
+    team = host.detail(mine)['registrations'][0]['team_id']
+    host('POST', f'/tournaments/{mine}/winners', {'winners': [{'team_id': team, 'rank': 1}]})
+    assert [t['id'] for t in find(prize='due')['tournaments']] == [mine] and find(prize='overdue')['total'] == 0
+    full = admin('GET', f'/tournaments/{mine}')
+    assert len(full['entries']) == 2 and full['winners'][0]['prize']['amount'] == 100 and full['winners'][0]['paid_at'] is None
+    admin('GET', f'/tournaments/{draft}', status=404)
+
+    from app.controllers import event_controller
+    from app.services import tournament_notify
+    told, refreshed = [], []
+    monkeypatch.setattr(tournament_notify, 'canceled', lambda e: told.append(str(e.id)))
+    monkeypatch.setattr(event_controller, 'tournaments_changed', lambda v, *a: refreshed.append(v))
+    assert admin('POST', f'/tournaments/{counter}/visibility', {'visible': False})['visibility'] is False
+    assert find(run_by='cafe', status='published')['tournaments'][0]['visibility'] is False
+    admin('POST', f'/tournaments/{counter}/cancel', {}, status=400)
+    for _ in range(2):
+        admin('POST', f'/tournaments/{counter}/cancel', {'reason': 'Not a real event'})
+    assert told == [counter] and refreshed == [1, 1]
+    assert admin('GET', f'/tournaments/{counter}')['cancel_reason'] == 'Not a real event'
+    admin('POST', f'/tournaments/{mine}/cancel', {'reason': 'Too late'}, status=409)
+    oid = host('GET', '/me')['organizer']['id']
+    admin('POST', f'/{oid}/tournaments/{counter}/visibility', {'visible': True}, status=404)
+
+
+def test_admin_note_is_not_saved_with_a_refused_profile(world, admin, host):
+    oid = host('GET', '/me')['organizer']['id']
+    admin('PATCH', f'/{oid}', {'admin_note': 'half saved', 'name': 'x' * 5000}, status=400)
+    assert admin('GET', f'/{oid}')['organizer']['admin_note'] != 'half saved'
+
+
 class Razorpay:
     """Stands in for Razorpay: orders, payments and refunds in memory."""
 
@@ -706,7 +759,19 @@ def test_dispute_complaint_and_prize(world, host, admin):
     public(host, 'POST', f"/entry/{token['T2']}/disputes/{did}/escalate", {'reason': 'not mine'}, 404)
     public(host, 'POST', f'{entry}/disputes/{did}/escalate', {'reason': 'They did not look'})
     assert admin('GET', '/disputes')[0]['appeal'] == 'They did not look'
-    admin('POST', f'/disputes/{did}', {'decision': 'The host followed its rules.'})
+    # Hash answers once; the team gets an email, and the team and the host both see the answer.
+    host.sql("UPDATE registrations SET contact_email='t1@teams.test' WHERE id=:i", i=regs['T1']['id'])
+    waiting = admin('GET')['to_do']['disputes']
+    admin('POST', f'/disputes/{did}', {'decision': 'No'}, status=400)
+    admin('POST', f'/disputes/{did}', {'decision': 'The host followed its rules.', 'actor': 'Asha'})
+    admin('POST', f'/disputes/{did}', {'decision': 'A second answer'}, status=409)
+    assert admin('GET')['to_do']['disputes'] == waiting - 1 and did not in {d['id'] for d in admin('GET', '/disputes')}
+    done = admin('GET', '/disputes?status=closed')[0]
+    assert (done['id'], done['final_decision'], done['closed_by']) == (did, 'The host followed its rules.', 'Asha')
+    assert mails(world[0], 't1@teams.test') == ['Hash answered your complaint']
+    assert public(host, 'GET', entry)['disputes'][0]['final_decision'] == 'The host followed its rules.'
+    seen = next(d for d in host.detail(event)['disputes'] if d['id'] == did)
+    assert (seen['status'], seen['final_decision']) == ('closed', 'The host followed its rules.')
     host('POST', path + '/winners', winners, 201)
     prize = public(host, 'GET', entry)['prize']
     assert prize['amount'] == 5000 and prize['send_to'] is None and public(host, 'GET', f"/entry/{token['T2']}")['prize'] is None

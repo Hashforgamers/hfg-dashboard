@@ -132,11 +132,14 @@ def of_entry(reg):
     return [payload(d) for d in TournamentDispute.query.filter_by(registration_id=reg.id).order_by(TournamentDispute.created_at.desc())]
 
 
-def for_hash():
-    """Complaints to answer, and disputes a host has left open."""
+def for_hash(closed=False):
+    """Complaints to answer and disputes a host has left open, or the complaints Hash answered last."""
     rows = (db.session.query(TournamentDispute, Team.team_name, Event.title, Organizer.name)
             .join(Registration, Registration.id == TournamentDispute.registration_id).join(Team, Team.id == Registration.team_id)
-            .join(Event, Event.id == TournamentDispute.event_id).join(Organizer, Organizer.id == TournamentDispute.organizer_id)
-            .filter(TournamentDispute.status.in_(("escalated", "open")))
-            .order_by((TournamentDispute.status == "escalated").desc(), TournamentDispute.created_at).limit(200))
-    return [payload(d, team, event, organizer) for d, team, event, organizer in rows]
+            .join(Event, Event.id == TournamentDispute.event_id).join(Organizer, Organizer.id == TournamentDispute.organizer_id))
+    if closed:
+        rows = rows.filter(TournamentDispute.status == "closed").order_by(TournamentDispute.closed_at.desc()).limit(50)
+    else:
+        rows = rows.filter(TournamentDispute.status.in_(("escalated", "open"))).order_by(
+            (TournamentDispute.status == "escalated").desc(), TournamentDispute.created_at).limit(200)
+    return [{**payload(d, team, event, organizer), "organizer_id": d.organizer_id, "closed_by": d.closed_by} for d, team, event, organizer in rows]

@@ -11,23 +11,13 @@ from app.controllers.event_controller import _entry_counts
 from app.extension.extensions import db
 from app.models.event import Event
 from app.models.organizer import Organizer, OrganizerMember
-from app.services import event_service, organizer_accounts as accounts, organizer_tournaments as tournaments
-from app.services import host_billing, host_settings, host_verification as verification, tournament_disputes, tournament_notify
+from app.services import admin_tournaments, event_service, organizer_accounts as accounts, organizer_tournaments as tournaments
+from app.services import host_billing, host_settings, host_verification as verification, tournament_disputes
 from app.services.event_service import EventError
 
 bp_admin_organizers = Blueprint("admin_organizers", __name__, url_prefix="/api/admin/organizers")
 bp_admin_organizers.before_request(require_admin_key)
 PAGE = 200
-
-# Prizes a host has not marked as paid a week after the results are the first sign of trouble.
-PRIZES = """
-    SELECT e.organizer_id, e.id AS event_id, COUNT(*)::int AS due,
-           COUNT(*) FILTER (WHERE w.published_at < now() - interval '7 days')::int AS overdue
-    FROM winners w JOIN events e ON e.id = w.event_id
-    WHERE e.organizer_id IS NOT NULL AND w.prize_paid_at IS NULL
-      AND EXISTS (SELECT 1 FROM jsonb_array_elements(e.prize_breakdown) p WHERE (p->>'rank')::int = w.rank)
-    GROUP BY e.organizer_id, e.id"""
-
 
 @bp_admin_organizers.after_request
 def private(response):
@@ -58,16 +48,6 @@ def find(organizer_id):
     return Organizer.query.filter_by(id=organizer_id).first_or_404()
 
 
-def _prizes():
-    by_event, by_host = {}, {}
-    for r in db.session.execute(text(PRIZES)).mappings():
-        by_event[r["event_id"]] = {"prizes_due": r["due"], "prizes_overdue": r["overdue"]}
-        total = by_host.setdefault(r["organizer_id"], {"prizes_due": 0, "prizes_overdue": 0})
-        total["prizes_due"] += r["due"]
-        total["prizes_overdue"] += r["overdue"]
-    return by_event, by_host
-
-
 def _payload(organizer):
     return {**accounts.organizer_payload(organizer), "admin_note": organizer.admin_note,
             "created_at": accounts._iso(organizer.created_at), "reviewed_at": accounts._iso(organizer.reviewed_at),
@@ -87,7 +67,7 @@ def _tournaments(events, by_event):
 @bp_admin_organizers.get("")
 def overview():
     """?status=submitted&q=text. Counts cover every host; drafts without a name are only counted."""
-    by_event, by_host = _prizes()
+    by_event, by_host = admin_tournaments.prizes()
     query = Organizer.query
     status, search = request.args.get("status"), (request.args.get("q") or "").strip()[:80]
     if status:
@@ -118,10 +98,53 @@ def overview():
 
 @bp_admin_organizers.get("/tournaments")
 def all_tournaments():
+    """?page=1&run_by=host|cafe&status=&q=&prize=due|overdue. Without a page: the newest host tournaments, as older consoles ask."""
+    page = request.args.get("page", type=int)
+    if page is not None:
+        args = request.args
+        events, by_event, paging = admin_tournaments.search(args.get("run_by"), args.get("status"), args.get("q"), args.get("prize"), page)
+        owners = admin_tournaments.run_by(events)
+        return ok({"tournaments": [{**row, **owners[e.id]} for e, row in zip(events, _tournaments(events, by_event))], **paging})
     events = Event.query.filter(Event.organizer_id.isnot(None), Event.status != "draft").order_by(
         Event.start_at.desc()).limit(PAGE).all()
     names = dict(db.session.query(Organizer.id, Organizer.name).all())
-    return ok([{**row, "organizer_name": names.get(row["organizer_id"])} for row in _tournaments(events, _prizes()[0])])
+    return ok([{**row, "organizer_name": names.get(row["organizer_id"])} for row in _tournaments(events, admin_tournaments.prizes()[0])])
+
+
+@bp_admin_organizers.get("/tournaments/<uuid:event_id>")
+def one_tournament(event_id):
+    event = admin_tournaments.find(event_id)
+    return ok({**_tournaments([event], admin_tournaments.prizes()[0])[0], **admin_tournaments.run_by([event])[event.id],
+               **admin_tournaments.detail(event)})
+
+
+def _reason():
+    reason = str(body().get("reason") or "").strip()
+    if not reason:
+        raise EventError("Write a reason. Teams see it.", "reason")
+    return reason
+
+
+@bp_admin_organizers.post("/tournaments/<uuid:event_id>/cancel")
+def cancel_any(event_id):
+    """Any tournament, run by a host or by a cafe."""
+    event, reason = admin_tournaments.find(event_id), _reason()
+    if admin_tournaments.cancel(event, reason) and event.organizer_id:
+        accounts.log(event.organizer_id, "Hash", f"Canceled {event.title}", event.id)
+        db.session.commit()
+    return ok()
+
+
+@bp_admin_organizers.post("/tournaments/<uuid:event_id>/visibility")
+def visibility_of_any(event_id):
+    """Take a tournament off the website and app, or put it back, without canceling it."""
+    event, visible = admin_tournaments.find(event_id), body().get("visible") is True
+    event.visibility = visible
+    if event.organizer_id:
+        accounts.log(event.organizer_id, "Hash", f"{'Showed' if visible else 'Hid'} {event.title}", event.id)
+    db.session.commit()
+    admin_tournaments.tell_cafe(event)
+    return ok({"visibility": visible})
 
 
 @bp_admin_organizers.post("")
@@ -136,7 +159,7 @@ def detail(organizer_id):
     events = Event.query.filter_by(organizer_id=organizer.id).order_by(Event.start_at.desc()).limit(PAGE).all()
     members = OrganizerMember.query.filter_by(organizer_id=organizer.id).order_by(OrganizerMember.created_at.asc()).all()
     return ok({"organizer": _payload(organizer), "members": [accounts.member_payload(m) for m in members],
-               "tournaments": _tournaments(events, _prizes()[0]),
+               "tournaments": _tournaments(events, admin_tournaments.prizes()[0]),
                "verification": {**verification.payload(organizer, for_hash=True), "open": verification.open_checks(organizer)},
                "payments": host_billing.of_host(organizer.id),
                "activity": tournaments.activity_payload(organizer.id, limit=100)})
@@ -147,12 +170,11 @@ def edit(organizer_id):
     organizer, patch = find(organizer_id), body()
     if "admin_note" in patch:
         organizer.admin_note = str(patch["admin_note"] or "").strip()[:2000] or None
-        db.session.commit()
     profile = {k: v for k, v in patch.items() if k not in {"actor", "admin_note"}}
     if profile:
         organizer = accounts.update_profile(organizer, profile, by_hash=True)
         accounts.log(organizer.id, "Hash", "Changed the profile")
-        db.session.commit()
+    db.session.commit()
     return ok(_payload(organizer))
 
 
@@ -202,25 +224,14 @@ def remove_member(organizer_id, member_id):
 
 @bp_admin_organizers.post("/<int:organizer_id>/tournaments/<uuid:event_id>/cancel")
 def cancel(organizer_id, event_id):
-    reason = str(body().get("reason") or "").strip()
-    if not reason:
-        raise EventError("Write a reason. Teams see it.", "reason")
-    event, changed = event_service.cancel_event({"organizer_id": organizer_id}, event_id, reason)
-    if changed:
-        tournament_notify.canceled(event)
-        accounts.log(organizer_id, "Hash", f"Canceled {event.title}", event.id)
-        db.session.commit()
-    return ok()
+    Event.query.filter_by(id=event_id, organizer_id=organizer_id).first_or_404()
+    return cancel_any(event_id)
 
 
 @bp_admin_organizers.post("/<int:organizer_id>/tournaments/<uuid:event_id>/visibility")
 def visibility(organizer_id, event_id):
-    """Take a tournament off the website and app, or put it back, without canceling it."""
-    event = Event.query.filter_by(id=event_id, organizer_id=organizer_id).with_for_update().first_or_404()
-    event.visibility = bool(body().get("visible"))
-    accounts.log(organizer_id, "Hash", f"{'Showed' if event.visibility else 'Hid'} {event.title}", event.id)
-    db.session.commit()
-    return ok({"visibility": event.visibility})
+    Event.query.filter_by(id=event_id, organizer_id=organizer_id).first_or_404()
+    return visibility_of_any(event_id)
 
 
 # ─── Documents ────────────────────────────────────────────────────────────────
@@ -267,7 +278,7 @@ def send_back(payment_id):
 
 @bp_admin_organizers.get("/disputes")
 def disputes():
-    return ok(tournament_disputes.for_hash())
+    return ok(tournament_disputes.for_hash(closed=request.args.get("status") == "closed"))
 
 
 @bp_admin_organizers.post("/disputes/<uuid:dispute_id>")
