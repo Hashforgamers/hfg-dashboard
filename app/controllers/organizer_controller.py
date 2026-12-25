@@ -1,4 +1,4 @@
-"""/api/organizer: the workspace of an esports organizer in hash-dashboard (app/organizer)."""
+"""/api/organizer: the workspace of an esports organizer in hash-tournament."""
 from functools import wraps
 
 from flask import Blueprint, g, jsonify, request

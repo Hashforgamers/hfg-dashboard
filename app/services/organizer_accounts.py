@@ -338,7 +338,7 @@ def _role(value):
 
 
 def workspace_url():
-    return os.getenv("ORGANIZER_URL", "https://hash-tournament.vercel.app").rstrip("/")
+    return os.getenv("ORGANIZER_URL", "https://host.hashforgamers.com").rstrip("/")
 
 
 def _free_email(email):
