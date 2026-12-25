@@ -532,13 +532,14 @@ def test_documents_and_the_verification_fee(world, admin, razorpay):
     host.upload('pan', 'ABCDE1234F', status=409)
     detail = admin('GET', f'/{host.id}')
     docs = {d['kind']: d for d in detail['verification']['documents']}
-    assert docs['pan']['number'] == 'ABCDE1234F' and docs['id_proof']['number'] == '1234'
+    assert 'number' not in docs['pan']
     path = f"/{host.id}/documents/{docs['id_proof']['id']}"
     import base64
-    assert base64.b64decode(admin('POST', path + '/open')['content']) == b'%PDF-1.4 test'
+    opened = admin('POST', path + '/open')
+    assert base64.b64decode(opened['content']) == b'%PDF-1.4 test' and opened['number'] == '1234'
     admin('POST', path, {'accept': False}, 400)
     admin('POST', path, {'accept': True})
-    admin('POST', path + '/open', status=410)  # no copy is kept once it was checked
+    assert admin('POST', path + '/open')['content'] is None  # no copy is kept once it was checked
     assert admin('GET', '/money')['payments'][0]['organizer_id'] == host.id
 
 

@@ -117,8 +117,7 @@ def payload(organizer, for_hash=False):
     for kind, d in documents(organizer.id).items():
         docs.append({"id": str(d.id), "kind": kind, "id_type": d.id_type, "file_name": d.file_name, "status": d.status,
                      "note": d.note, "uploaded_at": _iso(d.created_at), "has_file": d.content is not None,
-                     **({"number": host_secrets.unseal_json(d.number), "reviewed_by": d.reviewed_by,
-                         "reviewed_at": _iso(d.reviewed_at)} if for_hash else {})})
+                     **({"reviewed_by": d.reviewed_by, "reviewed_at": _iso(d.reviewed_at)} if for_hash else {})})
     return {"fee": _fee(organizer), "fee_paid_at": _iso(paid.paid_at) if paid else None,
             "documents": docs, "needed": needed(organizer), "left": steps_left(organizer),
             "committee": {"name": organizer.committee_name, "role": organizer.committee_role, "email": organizer.committee_email,
@@ -255,10 +254,10 @@ def set_payment_details(organizer_id, value, actor):
 def read_document(organizer_id, document_id):
     d = OrganizerDocument.query.filter_by(id=document_id, organizer_id=organizer_id).first_or_404()
     content = host_secrets.unseal(d.content)
-    if content is None:
-        raise EventError("This file is no longer stored" if d.content is None else "This file cannot be opened with the current key",
-                         code="no_file", status=410)
-    return {"mime": d.mime, "file_name": d.file_name, "content": base64.b64encode(content).decode()}
+    if content is None and d.content is not None:
+        raise EventError("This file cannot be opened with the current key", code="no_file", status=410)
+    return {"mime": d.mime, "file_name": d.file_name, "number": host_secrets.unseal_json(d.number),
+            "content": base64.b64encode(content).decode() if content else None}
 
 
 def review_document(organizer_id, document_id, accept, note, actor):
