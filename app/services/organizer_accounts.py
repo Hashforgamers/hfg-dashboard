@@ -270,7 +270,8 @@ DECISIONS = {
 
 
 def decide(organizer, action, note, actor):
-    """Hash staff verify, reject, suspend or restore an organizer. The owners get an email."""
+    """Hash staff verify, reject, suspend or restore an organizer. The owners get an email, and `email_sent` on the
+    returned organizer says whether it went out."""
     if action not in DECISIONS:
         raise EventError("Unknown action", "action")
     organizer = Organizer.query.filter_by(id=organizer.id).populate_existing().with_for_update().one()
@@ -291,12 +292,16 @@ def decide(organizer, action, note, actor):
     log(organizer.id, "Hash", {"verify": "Verified the account", "reject": "Asked for changes to the application",
                                "suspend": "Suspended the account", "restore": "Restored the account"}[action])
     db.session.commit()
-    for owner in OrganizerMember.query.filter_by(organizer_id=organizer.id, role="owner"):
-        _send(f"organizer.{action}", owner.email, {"organizer": organizer.name, "note": note or "", "url": workspace_url()}, {
+    organizer.email_sent = True
+    owners = OrganizerMember.query.filter_by(organizer_id=organizer.id, role="owner").order_by(OrganizerMember.id).all()
+    for index, owner in enumerate(owners):
+        # Wait only for the first one, so a mail server that does not answer cannot hold the request for each owner.
+        sent = _send(f"organizer.{action}", owner.email, {"organizer": organizer.name, "note": note or "", "url": workspace_url()}, {
             "name": f"Tournament host: {action}", "category": "transactional", "subject": subject, "preheader": message,
             "blocks": [{"type": "heading", "text": subject, "level": 1}, {"type": "text", "text": message},
                        {"type": "details", "rows": [{"label": "Note from Hash", "value": "{{note}}", "show_if": "note"}]},
-                       {"type": "button", "label": "Open your workspace", "url": "{{url}}"}]}, background=True)
+                       {"type": "button", "label": "Open your workspace", "url": "{{url}}"}]}, background=index > 0)
+        organizer.email_sent = organizer.email_sent and sent
     return organizer
 
 
@@ -344,7 +349,7 @@ def create_by_hash(payload, actor):
     update_profile(organizer, {k: v for k, v in payload.items() if v not in (None, "")}, by_hash=True)
     if payload.get("verified"):
         return decide(organizer, "verify", None, actor)
-    _invite(organizer, email, "owner", "The Hash team")
+    organizer.email_sent = _invite(organizer, email, "owner", "The Hash team")
     return organizer
 
 
@@ -360,12 +365,12 @@ def add_member(organizer, inviter_name, payload):
                              name=_text(payload.get("name"), 120, "name", "Name"))
     db.session.add(member)
     db.session.commit()
-    _invite(organizer, email, role, inviter_name)
+    member.email_sent = _invite(organizer, email, role, inviter_name)
     return member
 
 
 def _invite(organizer, email, role, inviter_name):
-    _send("organizer.team_invite", email, {
+    return _send("organizer.team_invite", email, {
         "organizer": organizer.name or "A tournament host", "role": role, "inviter": inviter_name,
         "url": f"{workspace_url()}/login"}, {
         "name": "Team invite (tournament host)", "category": "transactional",
@@ -375,7 +380,7 @@ def _invite(organizer, email, role, inviter_name):
             {"type": "heading", "text": "You can now help run tournaments", "level": 1},
             {"type": "text", "text": "{{inviter}} added you to {{organizer}} on Hash as {{role}}. Sign in with this email "
                                      "address. You get a code each time, so there is no password."},
-            {"type": "button", "label": "Sign in", "url": "{{url}}"}]}, background=True)
+            {"type": "button", "label": "Sign in", "url": "{{url}}"}]})
 
 
 def _keep_an_owner(member):

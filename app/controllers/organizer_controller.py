@@ -162,7 +162,7 @@ def get_team():
 def post_team():
     member = accounts.add_member(g.organizer, g.member.name or g.member.email, body())
     note(f"Added {member.email} as {member.role}")
-    return jsonify(accounts.member_payload(member)), 201
+    return jsonify({**accounts.member_payload(member), "email_sent": member.email_sent}), 201
 
 
 @bp_organizer.patch("/team/<int:member_id>")

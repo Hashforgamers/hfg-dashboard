@@ -125,7 +125,7 @@ def all_tournaments():
 @bp_admin_organizers.post("")
 def create():
     organizer = accounts.create_by_hash(body(), actor())
-    return ok(_payload(organizer), 201)
+    return ok({**_payload(organizer), "email_sent": organizer.email_sent}, 201)
 
 
 @bp_admin_organizers.get("/<int:organizer_id>")
@@ -164,7 +164,8 @@ def delete(organizer_id):
 
 @bp_admin_organizers.post("/<int:organizer_id>/decision")
 def decision(organizer_id):
-    return ok(_payload(accounts.decide(find(organizer_id), body().get("action"), body().get("note"), actor())))
+    organizer = accounts.decide(find(organizer_id), body().get("action"), body().get("note"), actor())
+    return ok({**_payload(organizer), "email_sent": organizer.email_sent})
 
 
 @bp_admin_organizers.post("/<int:organizer_id>/team")
@@ -173,7 +174,7 @@ def add_member(organizer_id):
     member = accounts.add_member(organizer, "The Hash team", body())
     accounts.log(organizer.id, "Hash", f"Added {member.email} as {member.role}")
     db.session.commit()
-    return ok(accounts.member_payload(member), 201)
+    return ok({**accounts.member_payload(member), "email_sent": member.email_sent}, 201)
 
 
 @bp_admin_organizers.patch("/<int:organizer_id>/team/<int:member_id>")
