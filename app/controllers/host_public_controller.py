@@ -6,6 +6,7 @@ sponsor/<token>  a sponsor reads the offer and accepts it
 approval/<token> a college faculty member confirms
 """
 from flask import Blueprint, abort, jsonify, request
+from sqlalchemy.exc import IntegrityError
 
 from app.extension.extensions import db
 from app.models.event import Event
@@ -94,10 +95,13 @@ def post_paid(token):
     reference = _text(body().get("reference"), 40, "reference", "Payment number", required=True).upper().replace(" ", "")
     if not reference.isalnum() or not 8 <= len(reference) <= 40:
         raise EventError("Enter the UPI or bank reference number from your payment app", "reference")
-    if Registration.query.filter(Registration.event_id == event.id, Registration.id != reg.id, Registration.payment_reference == reference).first():
-        raise EventError("Another team already used this payment number", "reference", "used", 409)
+    # One payment pays for one entry, also across tournaments. The database makes sure of it.
     reg.payment_reference, reg.payment_sent_at, reg.payment_status = reference, _now(), "pending"
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        raise EventError("Another team already used this payment number", "reference", "used", 409)
     return jsonify(_entry_payload(reg, event)), 200
 
 

@@ -126,9 +126,9 @@ def payload(organizer, for_hash=False):
                         **({"set_by": organizer.payment_set_by} if for_hash else {})}}
 
 
-def _open(organizer):
+def _open(organizer, also=()):
     organizer = Organizer.query.filter_by(id=organizer.id).populate_existing().with_for_update().one()
-    if organizer.status not in OPEN:
+    if organizer.status not in OPEN and organizer.status not in also:
         raise EventError("Hash is checking these details or has already verified them", code="locked", status=409)
     return organizer
 
@@ -178,7 +178,8 @@ def ask_committee(organizer, value):
         raise
     if FREE_MAIL.search(email) and os.getenv("COLLEGE_ANY_EMAIL") != "1":
         raise EventError("Use the official email of the college, not a personal one like Gmail", "email", "not_official")
-    organizer = _open(organizer)
+    # A college that was verified before this step existed asks for it later, when it wants to charge for entry.
+    organizer = _open(organizer, also=() if organizer.committee_confirmed_at else ("verified",))
     if organizer.kind != "college":
         raise EventError("Only a college needs this", code="not_college", status=409)
     if OrganizerMember.query.filter_by(email=email).first():

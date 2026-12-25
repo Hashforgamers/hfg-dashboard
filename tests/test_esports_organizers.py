@@ -585,6 +585,22 @@ def test_platform_fee_before_publishing(host, razorpay):
     assert host('PATCH', f'/tournaments/{small}', {'capacity_team': 32}, 402)['code'] == 'platform_fee'
 
 
+def test_college_verified_earlier_can_still_ask_for_approval(world, admin):
+    host = Host(*world)
+    host('PATCH', '/profile', {**PROFILE, 'kind': 'college', 'name': 'Early College ' + host.email[:4]})
+    host.sql("UPDATE organizers SET status='verified', verified_at=now() WHERE id=:i", i=host.id)
+    host.upload('pan', 'ABCDE1234F', status=409)
+    dean = {'name': 'Dr Rao', 'role': 'Dean', 'email': f'dean-{host.id}@earlycollege.ac.in'}
+    host('POST', '/verification/committee', dean)
+    token = host.sql('SELECT committee_token FROM organizers WHERE id=:i', i=host.id).scalar()
+    pay = {'name': 'Early College', 'upi': 'early@sbi'}
+    public(host, 'POST', f'/approval/{token}', {'accept': True, 'terms': True, 'payment': pay})
+    assert not host('GET', '/me')['organizer']['can_charge']
+    admin('PUT', f'/{host.id}/payment-details', {'payment': pay})
+    assert host('GET', '/me')['organizer']['can_charge']
+    assert host('POST', '/verification/committee', dean, 409)['code'] == 'locked'
+
+
 def test_college_takes_fees_on_its_own_account(world, admin, monkeypatch):
     host = Host(*world)
     host('PATCH', '/profile', {**PROFILE, 'kind': 'college', 'name': 'City College ' + host.email[:4]})
@@ -625,6 +641,10 @@ def test_college_takes_fees_on_its_own_account(world, admin, monkeypatch):
     public(host, 'POST', f'/entry/{alpha}/paid', {'reference': 'abc'}, 400)
     assert public(host, 'POST', f'/entry/{alpha}/paid', {'reference': '4123 5678 9012'})['payment_reference'] == '412356789012'
     assert public(host, 'POST', f'/entry/{beta}/paid', {'reference': '412356789012'}, 409)['code'] == 'used'
+    other = host.sql("SELECT entry_token FROM registrations WHERE event_id<>:e ORDER BY id LIMIT 1", e=draft).scalar()
+    if other:  # the number is refused in another tournament too
+        host.sql("UPDATE registrations SET payment_reference='999988887777' WHERE entry_token=:t", t=other)
+        assert public(host, 'POST', f'/entry/{beta}/paid', {'reference': '999988887777'}, 409)['code'] == 'used'
     reg = next(r for r in host.detail(draft)['registrations'] if r['team_name'] == 'Alpha')
     assert reg['payment_reference'] == '412356789012' and reg['payment_status'] == 'pending'
     host('PATCH', f"/tournaments/{draft}/registrations/{reg['id']}/payment", {'payment_status': 'paid'})
