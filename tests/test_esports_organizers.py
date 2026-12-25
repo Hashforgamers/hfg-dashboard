@@ -115,6 +115,15 @@ def test_codes_are_limited_per_address(world):
     assert host('POST', '/auth/code', {'email': host.email}, 429)['code'] == 'too_many'
 
 
+def test_only_new_emails_count_against_a_busy_address(world):
+    host = Host(*world)
+    host.sql("INSERT INTO organizer_login_codes (email, code_hash, ip, expires_at) "
+             "SELECT 'x' || n || '@host.test', 'x', '127.0.0.1', now() FROM generate_series(1, 30) n")
+    host.sql("UPDATE organizer_login_codes SET created_at = created_at - interval '1 minute' WHERE email=:e", e=host.email)
+    host('POST', '/auth/code', {'email': host.email})
+    assert host('POST', '/auth/code', {'email': 'somebody.new@host.test'}, 429)['code'] == 'too_many'
+
+
 def test_cafe_and_organizer_tokens_do_not_mix(world, host):
     cafe_api = cafe.Api(world[0])
     assert host.client.get('/api/organizer/me', headers=cafe_api.headers).status_code == 401

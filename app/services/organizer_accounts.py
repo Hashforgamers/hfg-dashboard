@@ -84,7 +84,9 @@ def request_code(email, ip):
     mine = recent.filter_by(email=email).order_by(OrganizerLoginCode.created_at.desc()).all()
     if mine and mine[0].created_at > now - timedelta(seconds=RESEND_SECONDS):
         raise EventError("A code was just sent. Wait a moment before asking for another.", "email", "too_soon", 429)
-    if len(mine) >= CODES_PER_EMAIL_HOUR or recent.filter_by(ip=ip).count() >= CODES_PER_IP_HOUR:
+    # The people at a venue share one address, so only emails without an account count against it.
+    known = OrganizerMember.query.filter_by(email=email).first() is not None
+    if len(mine) >= CODES_PER_EMAIL_HOUR or (not known and recent.filter_by(ip=ip).count() >= CODES_PER_IP_HOUR):
         raise EventError("Too many codes were requested. Try again in an hour.", "email", "too_many", 429)
     OrganizerLoginCode.query.filter(OrganizerLoginCode.created_at < now - timedelta(days=2)).delete()
     code = f"{secrets.randbelow(10 ** 6):06d}"
