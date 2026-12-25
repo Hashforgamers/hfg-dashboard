@@ -1,4 +1,5 @@
 """Esports organizers end to end on the real app. Set CAFE_TEST_DATABASE_URL to a disposable PostgreSQL DB."""
+import io
 import re
 import uuid
 
@@ -6,10 +7,11 @@ import pytest
 from sqlalchemy import text
 
 import tests.test_cafe_tournaments as cafe
-from tests.test_cafe_tournaments import ORGANIZERS, ROOT, URL, run_sql, when, world  # noqa: F401 (fixture)
+from tests.test_cafe_tournaments import ORGANIZERS, PLATFORM, ROOT, URL, run_sql, when, world  # noqa: F401 (fixture)
 
 pytestmark = pytest.mark.skipif(not URL.startswith('postgresql'), reason='needs CAFE_TEST_DATABASE_URL')
 ROLLBACK = ROOT / 'sql/20261227_esports_organizers_rollback.sql'
+PLATFORM_ROLLBACK = ROOT / 'sql/20261228_host_platform_rollback.sql'
 PROFILE = {'name': 'Night Owls', 'contact_name': 'Asha', 'phone': '9876543210', 'city': 'Pune', 'about': 'Weekly cups',
            'games': ['bgmi'], 'discord_url': 'discord.gg/owls'}
 
@@ -29,6 +31,7 @@ class Host:
         self.app, self.engine, self.client = app, engine, app.test_client()
         self.email = email or f'{uuid.uuid4().hex[:10]}@host.test'
         self.headers = {}
+        self.sql("UPDATE organizer_login_codes SET ip='earlier'")  # one address for the whole test run
         self('POST', '/auth/code', {'email': self.email})
         self.headers = {'Authorization': 'Bearer ' + self('POST', '/auth/verify', {
             'email': self.email, 'code': self.code()})['token']}
@@ -48,10 +51,25 @@ class Host:
 
     def verify(self, name=None):
         self('PATCH', '/profile', {**PROFILE, 'name': name or 'Host ' + self.email[:6]})
+        self.sql('UPDATE organizers SET fee_free=true WHERE id=:i', i=self.id)
+        self.prove()
         self('POST', '/apply', {'accept_terms': True})
-        self.sql("UPDATE organizers SET status='verified', verified_at=now() WHERE id=:i",
-                 i=self('GET', '/me')['organizer']['id'])
+        self.sql("UPDATE organizers SET status='verified', verified_at=now() WHERE id=:i", i=self.id)
         return self
+
+    @property
+    def id(self):
+        return self('GET', '/me')['organizer']['id']
+
+    def upload(self, kind, number='', id_type='', data=b'%PDF-1.4 test', consent='1', status=201):
+        r = self.client.post('/api/organizer/verification/documents', headers=self.headers, data={
+            'file': (io.BytesIO(data), 'my paper.pdf'), 'kind': kind, 'number': number, 'id_type': id_type, 'consent': consent})
+        assert r.status_code == status, r.get_data(as_text=True)
+        return r.get_json()
+
+    def prove(self):
+        self.upload('pan', 'ABCDE1234F')
+        return self.upload('id_proof', '1234', 'aadhaar')
 
     def make(self, **extra):
         return self('POST', '/tournaments', {
@@ -123,9 +141,9 @@ def test_other_organizers_see_and_change_nothing(world, host):
 def test_verification_gates_publishing(world):
     host = Host(*world)
     assert host('POST', '/apply', {'accept_terms': True}, 400)['code'] == 'incomplete'
-    draft = host.make(status='draft')
-    assert host('PATCH', f'/tournaments/{draft}', {'status': 'published'}, 403)['code'] == 'not_verified'
+    assert host('POST', '/tournaments', {'title': 'A', 'start_at': when(1), 'end_at': when(3)}, 403)['code'] == 'not_verified'
     host.verify('Pixel Arena')
+    draft = host.make(status='draft')
     me = host('GET', '/me')['organizer']
     assert me['slug'] == 'pixel-arena' and me['discord_url'] == 'https://discord.gg/owls'
     host('PATCH', f'/tournaments/{draft}', {'status': 'published'})
@@ -145,7 +163,9 @@ def test_publishing_needs_rules_and_a_free_entry_when_there_is_a_prize(host):
     fee = {'title': 'A', 'start_at': when(1), 'end_at': when(3), 'registration_fee': 50, 'prize_breakdown': [{'amount': 500}],
            'accept_fee_with_prize': True}
     assert host('POST', '/tournaments', fee, 400)['code'] == 'fee_with_prize_blocked'
-    event = host.make(registration_fee=50, payment_mode='online', prize_source='cafe', vendor_id=1)
+    assert host('POST', '/tournaments', {'title': 'A', 'start_at': when(1), 'end_at': when(3), 'registration_fee': 50, 'capacity_team': 8,
+                                         'match_rules': 'x', 'status': 'published'}, 400)['code'] == 'fee_not_allowed'
+    event = host.make(payment_mode='online', prize_source='cafe', vendor_id=1)
     row = host.sql('SELECT payment_mode, prize_source, vendor_id FROM events WHERE id=:i', i=event).one()
     assert tuple(row) == ('organizer', 'organizer', None)
     assert host.detail(event)['event']['points_system']['placement'][0] == 10
@@ -302,8 +322,9 @@ def test_knockout_rooms_disputes_and_results(host, pushes):
 
 
 def test_entry_approval_duplicate_announce_and_draft_delete(host, pushes):
-    event = host.make(entry_approval=True, registration_fee=100)
+    event = host.make(entry_approval=True)
     base, regs = f'/tournaments/{event}', host.enter(event, 3)
+    host.sql("UPDATE registrations SET status='pending' WHERE event_id=:e", e=event)  # as entries from the website
     assert host('GET', '/tournaments')[0]['attention']['pending'] == 3
     assert host('POST', base + '/registrations/decide', {'registration_ids': regs[:2], 'accept': True})['changed'] == 2
     assert host('POST', base + '/registrations/decide', {'registration_ids': regs, 'accept': False})['changed'] == 1
@@ -320,7 +341,6 @@ def test_entry_approval_duplicate_announce_and_draft_delete(host, pushes):
 
 
 def test_upload_accepts_only_pictures(host, monkeypatch):
-    import io
     from app.services.cloudinary_event_service import CloudinaryEventImageService as Images
     monkeypatch.setattr(Images, 'upload_event_banner', staticmethod(
         lambda *a, **k: {'success': True, 'url': 'https://res.cloudinary.com/x.png', 'public_id': k['owner']}))
@@ -363,6 +383,8 @@ def test_admin_needs_the_key(world, admin):
 def test_admin_reviews_an_application(world, admin):
     host = Host(*world)
     host('PATCH', '/profile', {**PROFILE, 'name': 'Reviewed ' + host.email[:6]})
+    host.sql('UPDATE organizers SET fee_free=true WHERE id=:i', i=host.id)
+    host.prove()
     host('POST', '/apply', {'accept_terms': True})
     oid = host('GET', '/me')['organizer']['id']
     row = next(o for o in admin('GET', '?status=submitted')['organizers'] if o['id'] == oid)
@@ -376,6 +398,9 @@ def test_admin_reviews_an_application(world, admin):
     assert me['status'] == 'rejected' and me['review_note'] == 'Add your Instagram' and 'admin_note' not in me
     host('POST', '/apply', {'accept_terms': True})
     admin('PATCH', f'/{oid}', {'admin_note': 'Met at Pune event'})
+    admin('POST', f'/{oid}/decision', {'action': 'verify'}, 409)
+    for doc in admin('GET', f'/{oid}')['verification']['documents']:
+        admin('POST', f"/{oid}/documents/{doc['id']}", {'accept': True, 'actor': 'Ravi'})
     admin('POST', f'/{oid}/decision', {'action': 'verify', 'actor': 'Ravi'})
     event = host.make()
     admin('POST', f'/{oid}/decision', {'action': 'suspend', 'note': 'Unpaid prizes'})
@@ -392,7 +417,8 @@ def test_admin_reviews_an_application(world, admin):
 def test_admin_onboards_a_partner(world, admin):
     email = f'{uuid.uuid4().hex[:8]}@partner.test'
     admin('POST', '', {'email': email}, 400)
-    oid = admin('POST', '', {'email': email, 'name': 'Partner League', 'city': 'Delhi', 'verified': True}, 201)['id']
+    oid = admin('POST', '', {'email': email, 'name': 'Partner League', 'city': 'Delhi', 'verified': True, 'waive': 'Known partner',
+                               'fee_free': True}, 201)['id']
     assert admin('POST', '', {'email': email, 'name': 'Again'}, 409) is None
     host = Host(*world, email=email)
     me = host('GET', '/me')
@@ -418,14 +444,14 @@ def test_admin_onboards_a_partner(world, admin):
 
 def test_admin_hears_when_an_email_was_not_sent(world, admin, monkeypatch):
     email = f'{uuid.uuid4().hex[:8]}@partner.test'
-    assert admin('POST', '', {'email': 'a' + email, 'name': 'Mail Works', 'verified': True}, 201)['email_sent'] is True
+    assert admin('POST', '', {'email': 'a' + email, 'name': 'Mail Works', 'verified': True, 'waive': 'x'}, 201)['email_sent'] is True
     # As in production without MAIL_SERVER: everything is saved, only the email is missing.
     monkeypatch.setitem(world[0].config, 'TESTING', False)
     monkeypatch.setitem(world[0].config, 'MAIL_SUPPRESS_SEND', False)
     monkeypatch.setitem(world[0].config, 'MAIL_SERVER', '')
     made = admin('POST', '', {'email': 'b' + email, 'name': 'Mail Fails'}, 201)
     assert made['email_sent'] is False
-    done = admin('POST', f"/{made['id']}/decision", {'action': 'verify'})
+    done = admin('POST', f"/{made['id']}/decision", {'action': 'verify', 'waive': 'Checked by phone'})
     assert done['status'] == 'verified' and done['email_sent'] is False
     assert admin('POST', f"/{made['id']}/team", {'email': 'c' + email, 'role': 'manager'}, 201)['email_sent'] is False
 
@@ -443,6 +469,261 @@ def test_admin_sees_unpaid_prizes(world, admin, host):
     assert admin('GET', f'/{oid}')['tournaments'][0]['prizes_due'] == 0
 
 
+class Razorpay:
+    """Stands in for Razorpay: orders, payments and refunds in memory."""
+
+    def __init__(self, monkeypatch):
+        from app.services import razorpay_service as real
+        self.orders, self.refunds, self.broken = {}, [], False
+        monkeypatch.setattr(real, 'create_order', self.create)
+        monkeypatch.setattr(real, 'verify_payment_signature', lambda order, payment, signature: signature == 'good')
+        monkeypatch.setattr(real, 'get_payment_details', lambda pid: self.orders['order_' + pid[4:]][0])
+        monkeypatch.setattr(real, 'get_order_payments', lambda oid: self.orders[oid])
+        monkeypatch.setattr(real, 'refund_payment', self.refund)
+
+    def create(self, amount, receipt, notes=None):
+        oid = 'order_' + uuid.uuid4().hex[:12]
+        self.orders[oid] = []
+        return {'id': oid}
+
+    def refund(self, payment_id, amount, receipt):
+        if self.broken:
+            raise RuntimeError('Insufficient balance')
+        self.refunds.append(payment_id)
+        return {'id': 'rfnd_1'}
+
+    def done(self, order):
+        self.orders[order['order_id']] = [{'id': 'pay_' + order['order_id'][6:], 'order_id': order['order_id'], 'currency': 'INR',
+                                           'amount': order['amount'], 'status': 'captured'}]
+        return {'order_id': order['order_id'], 'payment_id': 'pay_' + order['order_id'][6:], 'signature': 'good'}
+
+
+@pytest.fixture
+def razorpay(world, monkeypatch):
+    world[0].config.setdefault('RAZORPAY_KEY_ID', 'rzp_test')
+    return Razorpay(monkeypatch)
+
+
+def public(host, method, path, body=None, status=200):
+    r = host.client.open('/api/organizer/public' + path, method=method, json=body)
+    assert r.status_code == status, (path, r.status_code, r.get_data(as_text=True))
+    return r.get_json()
+
+
+def test_documents_and_the_verification_fee(world, admin, razorpay):
+    host = Host(*world)
+    host('PATCH', '/profile', {**PROFILE, 'name': 'Paper ' + host.email[:6]})
+    host.upload('pan', 'ABC', status=400)
+    host.upload('id_proof', '123412341234', 'aadhaar', status=400)  # never the full number
+    host.upload('id_proof', '1234', 'aadhaar', consent='', status=400)
+    host.upload('id_proof', '1234', 'aadhaar', data=b'<html>', status=400)
+    assert host.prove()['left'] == ['fee']
+    assert host('POST', '/apply', {'accept_terms': True}, 400)['field'] == 'fee'
+    raw = host.sql('SELECT content, number FROM organizer_documents WHERE organizer_id=:i', i=host.id).first()
+    assert b'test' not in bytes(raw[0]) and '1234' not in raw[1]
+    order = host('POST', '/verification/fee', status=201)
+    assert order['amount'] == 99900 and host('POST', '/verification/fee', status=201)['order_id'] == order['order_id']
+    host('POST', '/payments/confirm', {**razorpay.done(order), 'signature': 'bad'}, 400)
+    host('POST', '/payments/confirm', razorpay.done(order))
+    host('POST', '/payments/confirm', razorpay.done(order))  # twice counts once
+    assert host('GET', '/verification')['left'] == [] and len(host('GET', '/billing')) == 1
+    host('POST', '/verification/fee', status=409)
+    host('POST', '/apply', {'accept_terms': True})
+    host.upload('pan', 'ABCDE1234F', status=409)
+    detail = admin('GET', f'/{host.id}')
+    docs = {d['kind']: d for d in detail['verification']['documents']}
+    assert docs['pan']['number'] == 'ABCDE1234F' and docs['id_proof']['number'] == '1234'
+    path = f"/{host.id}/documents/{docs['id_proof']['id']}"
+    import base64
+    assert base64.b64decode(admin('POST', path + '/open')['content']) == b'%PDF-1.4 test'
+    admin('POST', path, {'accept': False}, 400)
+    admin('POST', path, {'accept': True})
+    admin('POST', path + '/open', status=410)  # no copy is kept once it was checked
+    assert admin('GET', '/money')['payments'][0]['organizer_id'] == host.id
+
+
+def test_a_closed_browser_and_a_second_payment(world, razorpay, admin):
+    host = Host(*world)
+    order = host('POST', '/verification/fee', status=201)
+    razorpay.done(order)
+    assert host('GET', '/verification')['fee_paid_at']  # Razorpay was asked, no confirm needed
+    host.sql("INSERT INTO tournament_payments (organizer_id, purpose, amount, order_id) VALUES (:i, 'verification', 999, 'order_second')", i=host.id)
+    razorpay.orders['order_second'] = [{**razorpay.orders[order['order_id']][0], 'id': 'pay_second', 'order_id': 'order_second'}]
+    razorpay.broken = True
+    host('POST', '/payments/confirm', {'order_id': 'order_second', 'payment_id': 'pay_second', 'signature': 'good'})
+    row = next(p for p in admin('GET', '/money')['payments'] if p['payment_id'] == 'pay_second')
+    assert row['status'] == 'refund_due' and 'Insufficient' in row['problem'] and admin('GET')['to_do']['refunds'] >= 1
+    admin('POST', f"/refunds/{row['id']}", status=409)
+    razorpay.broken = False
+    admin('POST', f"/refunds/{row['id']}")
+    assert razorpay.refunds == ['pay_second']
+
+
+def test_platform_fee_before_publishing(host, razorpay):
+    host.sql('UPDATE organizers SET fee_free=false WHERE id=:i', i=host.id)
+    event = host.make(status='draft')
+    path = f'/tournaments/{event}'
+    assert host.detail(event)['platform'] == {'fee': 599, 'paid': 0, 'due': 599}
+    assert host('PATCH', path, {'status': 'published'}, 402)['code'] == 'platform_fee'
+    order = host('POST', path + '/platform-fee', status=201)
+    host('POST', '/payments/confirm', razorpay.done(order))
+    host('PATCH', path, {'status': 'published'})
+    host('PATCH', path, {'title': 'Bigger Owl Cup'})
+    assert host('PATCH', path, {'capacity_team': 128}, 402)['code'] == 'platform_fee'
+    host('POST', path + '/platform-fee', status=409)
+    small = host.make(capacity_team=16)  # free
+    assert host('PATCH', f'/tournaments/{small}', {'capacity_team': 32}, 402)['code'] == 'platform_fee'
+
+
+def test_college_takes_fees_on_its_own_account(world, admin, monkeypatch):
+    host = Host(*world)
+    host('PATCH', '/profile', {**PROFILE, 'kind': 'college', 'name': 'City College ' + host.email[:4]})
+    host.sql('UPDATE organizers SET fee_free=true WHERE id=:i', i=host.id)
+    host.prove()
+    assert host.upload('committee_letter')['left'] == ['committee']
+    person = {'name': 'Dr Rao', 'role': 'Dean', 'email': 'dean@gmail.com'}
+    assert host('POST', '/verification/committee', person, 400)['code'] == 'not_official'
+    dean = f'dean-{host.id}@citycollege.ac.in'
+    host('POST', '/verification/committee', {**person, 'email': dean})
+    host('POST', '/verification/committee', {**person, 'email': dean}, 429)
+    assert any('Please confirm' in m for m in mails(world[0], dean))
+    token = host.sql('SELECT committee_token FROM organizers WHERE id=:i', i=host.id).scalar()
+    assert public(host, 'GET', f'/approval/{token}')['name'] == 'Dr Rao'
+    public(host, 'GET', '/approval/None', status=404)
+    pay = {'name': 'City College', 'upi': 'citycollege@sbi'}
+    public(host, 'POST', f'/approval/{token}', {'accept': True, 'payment': pay}, 400)
+    public(host, 'POST', f'/approval/{token}', {'accept': True, 'terms': True, 'payment': {**pay, 'upi': 'x'}}, 400)
+    public(host, 'POST', f'/approval/{token}', {'accept': True, 'terms': True, 'payment': pay})
+    host('POST', '/apply', {'accept_terms': True})
+    detail = admin('GET', f'/{host.id}')
+    assert detail['verification']['payment'] == {'details': pay, 'set_at': None, 'set_by': None}
+    for doc in detail['verification']['documents']:
+        admin('POST', f"/{host.id}/documents/{doc['id']}", {'accept': True})
+    admin('POST', f'/{host.id}/decision', {'action': 'verify'})
+    draft = host.make(status='draft', registration_fee=200)
+    assert host('PATCH', f'/tournaments/{draft}', {'status': 'published'}, 409)['code'] == 'no_payment_details'
+    admin('PUT', f'/{host.id}/payment-details', {'payment': pay, 'actor': 'Ravi'})
+    host('PATCH', f'/tournaments/{draft}', {'status': 'published'})
+    assert host('PATCH', f'/tournaments/{draft}', {'prize_breakdown': [{'rank': 1, 'amount': 10}]}, 400)['code'] == 'fee_with_prize_blocked'
+
+    host('POST', f'/tournaments/{draft}/registrations', {'team_name': 'Alpha', 'contact_email': 'cap@team.test', 'players': ['Ana', 'Ben']}, 201)
+    host('POST', f'/tournaments/{draft}/registrations', {'team_name': 'Beta'}, 201)
+    alpha, beta = [str(r[0]) for r in host.sql(
+        'SELECT r.entry_token FROM registrations r JOIN teams t ON t.id=r.team_id WHERE r.event_id=:e ORDER BY t.team_name', e=draft)]
+    page = public(host, 'GET', f'/entry/{alpha}')
+    assert page['pay_to'] == pay and page['fee'] == 200 and page['passes'] == []
+    public(host, 'POST', f'/entry/{alpha}/paid', {'reference': 'abc'}, 400)
+    assert public(host, 'POST', f'/entry/{alpha}/paid', {'reference': '4123 5678 9012'})['payment_reference'] == '412356789012'
+    assert public(host, 'POST', f'/entry/{beta}/paid', {'reference': '412356789012'}, 409)['code'] == 'used'
+    reg = next(r for r in host.detail(draft)['registrations'] if r['team_name'] == 'Alpha')
+    assert reg['payment_reference'] == '412356789012' and reg['payment_status'] == 'pending'
+    host('PATCH', f"/tournaments/{draft}/registrations/{reg['id']}/payment", {'payment_status': 'paid'})
+    page = public(host, 'GET', f'/entry/{alpha}')
+    assert page['pay_to'] is None and page['status'] == 'confirmed' and [p['name'] for p in page['passes']] == ['Ana', 'Ben']
+    assert any('You are in' in m for m in mails(world[0], 'cap@team.test'))
+
+
+def test_gate_passes_and_roles(world, host):
+    event = host.make(venue_type='venue', venue='Main hall')
+    other = host.make()
+    host('POST', f'/tournaments/{event}/registrations', {'team_name': 'Alpha', 'players': ['Ana', 'Ben']}, 201)
+    email = f'gate-{uuid.uuid4().hex[:6]}@host.test'
+    host('POST', '/team', {'email': email, 'role': 'gate'}, 201)
+    gate = Host(*world, email=email)
+    for path in ('', '/billing'):
+        gate('GET', path and path or f'/tournaments/{event}', status=403)
+    board = gate('GET', f'/tournaments/{event}/gate')
+    assert board['players'] == 2 and board['inside'] == 0
+    code = board['teams'][0]['players'][0]['code']
+    token = host.sql('SELECT token FROM tournament_passes WHERE token LIKE :c', c=code.lower() + '%').scalar()
+    first = gate('POST', f'/tournaments/{event}/gate/scan', {'code': f'https://x.test/pass/{token}'})
+    assert (first['result'], first['player']['name'], first['inside'], first['of']) == ('in', 'Ana', 1, 2)
+    assert gate('POST', f'/tournaments/{event}/gate/scan', {'code': code})['result'] == 'used'
+    assert gate('POST', f'/tournaments/{event}/gate/scan', {'code': 'hello'}, 404)['code'] == 'not_a_pass'
+    assert gate('POST', f'/tournaments/{other}/gate/scan', {'code': token}, 404)['code'] == 'wrong_event'
+    assert host.detail(event)['registrations'][0]['checked_in_at']
+    gate('DELETE', f"/tournaments/{event}/gate/{first['player']['id']}")
+    assert host.detail(event)['registrations'][0]['checked_in_at'] is None
+    assert public(host, 'GET', f'/pass/{token}')['valid'] is True
+    reg = host.detail(event)['registrations'][0]['id']
+    host('PATCH', f'/tournaments/{event}/registrations/{reg}', {'status': 'canceled'})
+    assert public(host, 'GET', f'/pass/{token}')['valid'] is False
+    assert gate('POST', f'/tournaments/{event}/gate/scan', {'code': token}, 409)['code'] == 'entry_canceled'
+
+    finance = f'money-{uuid.uuid4().hex[:6]}@host.test'
+    host('POST', '/team', {'email': finance, 'role': 'finance'}, 201)
+    finance = Host(*world, email=finance)
+    finance('GET', '/billing')
+    finance('PATCH', f'/tournaments/{event}', {'title': 'x'}, 403)
+    finance('POST', f'/tournaments/{event}/gate/scan', {'code': token}, 403)
+
+
+def test_dispute_complaint_and_prize(world, host, admin):
+    event = host.make(prize_breakdown=[{'rank': 1, 'amount': 5000}])
+    path = f'/tournaments/{event}'
+    host.enter(event, 2)
+    regs = {r['team_name']: r for r in host.detail(event)['registrations']}
+    token = {n: str(host.sql('SELECT entry_token FROM registrations WHERE id=:i', i=r['id']).scalar()) for n, r in regs.items()}
+    entry = f"/entry/{token['T1']}"
+    public(host, 'POST', entry + '/disputes', {'topic': 'result', 'body': 'no'}, 400)
+    page = public(host, 'POST', entry + '/disputes', {'topic': 'cheating', 'body': 'T2 used an aim bot', 'proof_url': 'youtu.be/x'}, 201)
+    did = page['disputes'][0]['id']
+    winners = {'winners': [{'team_id': regs['T1']['team_id'], 'rank': 1}]}
+    assert host('POST', path + '/winners', winners, 409)['code'] == 'open_disputes'
+    public(host, 'POST', f'{entry}/disputes/{did}/escalate', {'reason': 'too early'}, 409)
+    host('POST', f'{path}/disputes/{did}', {'decision': 'We checked the recording. No cheat.'})
+    host('POST', f'{path}/disputes/{did}', {'decision': 'Changed my mind'}, 409)
+    public(host, 'POST', f"/entry/{token['T2']}/disputes/{did}/escalate", {'reason': 'not mine'}, 404)
+    public(host, 'POST', f'{entry}/disputes/{did}/escalate', {'reason': 'They did not look'})
+    assert admin('GET', '/disputes')[0]['appeal'] == 'They did not look'
+    admin('POST', f'/disputes/{did}', {'decision': 'The host followed its rules.'})
+    host('POST', path + '/winners', winners, 201)
+    prize = public(host, 'GET', entry)['prize']
+    assert prize['amount'] == 5000 and prize['send_to'] is None and public(host, 'GET', f"/entry/{token['T2']}")['prize'] is None
+    public(host, 'PUT', entry + '/prize', {'received': True}, 409)
+    public(host, 'PUT', entry + '/prize', {'name': 'Ana', 'upi': 'ana@okaxis'})
+    assert host.detail(event)['winners'][0]['send_to'] == {'name': 'Ana', 'upi': 'ana@okaxis'}
+    host.sql("UPDATE winners SET published_at = now() - interval '9 days' WHERE event_id=:e", e=event)
+    public(host, 'POST', entry + '/disputes', {'topic': 'result', 'body': 'Count again'}, 409)
+    public(host, 'POST', entry + '/disputes', {'topic': 'prize', 'body': 'Not paid yet'}, 201)
+    assert host('POST', '/tournaments', {'title': 'Next', 'start_at': when(5), 'end_at': when(9), 'match_rules': 'x', 'capacity_team': 8,
+                                         'status': 'published'}, 409)['code'] == 'prizes_overdue'
+    host('PATCH', path + '/prizes/1', {'paid': True, 'reference': 'UTR1'})
+    public(host, 'PUT', entry + '/prize', {'name': 'Eve', 'upi': 'eve@okaxis'}, 409)
+    assert public(host, 'PUT', entry + '/prize', {'received': True})['prize']['confirmed_at']
+    host.make()
+
+
+def test_sponsors(world, host):
+    event = host.make()
+    path = f'/tournaments/{event}/sponsors'
+    row = host('POST', path, {'name': 'Volt', 'email': 'ads@volt.test', 'amount': 20000, 'presenter': True,
+                              'promises': [{'text': 'Logo on the stream'}, {'text': ' '}]}, 201)
+    assert row['status'] == 'talking' and len(row['promises']) == 1 and host.detail(event)['event']['sponsors'] == []
+    host('POST', f"{path}/{row['id']}/send")
+    assert any('Sponsoring' in m for m in mails(world[0], 'ads@volt.test'))
+    offer = '/sponsor/' + row['offer_url'].rsplit('/', 1)[1]
+    assert public(host, 'GET', offer)['promises'] == ['Logo on the stream']
+    assert public(host, 'POST', offer, {'accept': True})['status'] == 'agreed'
+    public(host, 'POST', offer, {'accept': False}, 409)
+    assert host.detail(event)['event']['sponsors'][0]['name'] == 'Volt'
+    host('PATCH', f"{path}/{row['id']}", {'status': 'paid', 'promises': [{'text': 'Logo on the stream', 'done': True}]})
+    host('POST', path, {'name': 'Zed', 'status': 'agreed', 'presenter': True}, 400)
+    host('DELETE', f"{path}/{row['id']}")
+    assert host.detail(event)['event']['sponsors'] == []
+
+
+def test_settings_and_registered_esports(world, host, admin):
+    assert host('GET', '/me')['rules']['platform_fees'][0]['teams'] == 16
+    admin('PATCH', '/settings', {'platform_fees': [{'teams': 8, 'free': 0, 'paid': 1}]}, 400)
+    saved = admin('PATCH', '/settings', {'verification_fee': 499, 'esports': [{'game': 'Chess', 'certificate': 'C-1', 'valid_until': '2099-01-01'}]})
+    assert saved['verification_fee'] == 499 and saved['dispute_days'] == 3
+    assert host('GET', '/me')['rules']['esports'] == ['chess']
+    host('POST', '/tournaments', {'title': 'A', 'game': 'chess', 'start_at': when(1), 'end_at': when(3), 'registration_fee': 50,
+                                  'prize_breakdown': [{'rank': 1, 'amount': 500}]}, 201)
+    admin('PATCH', '/settings', {'verification_fee': 999, 'esports': []})
+
+
 def test_migration_runs_twice_and_rolls_back(world):
     app, engine = world
     run_sql(engine, ORGANIZERS)
@@ -451,8 +732,12 @@ def test_migration_runs_twice_and_rolls_back(world):
     host.make()
     with pytest.raises(Exception, match='ck_events_one_host'):
         host.sql('UPDATE events SET organizer_id=1 WHERE id=:i', i=cafe_event)
-    run_sql(engine, ROLLBACK)
-    run_sql(engine, ROLLBACK)
+    run_sql(engine, PLATFORM)
+    for _ in range(2):
+        run_sql(engine, PLATFORM_ROLLBACK)
+    for _ in range(2):
+        run_sql(engine, ROLLBACK)
     assert host.sql('SELECT count(*) FROM events WHERE id=:i', i=cafe_event).scalar() == 1
     run_sql(engine, ORGANIZERS)
+    run_sql(engine, PLATFORM)
     assert cafe.Api(app)('GET', f'/{cafe_event}')['title'] == 'Friday Cup'

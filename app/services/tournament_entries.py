@@ -48,6 +48,17 @@ def _phone(value):
     return phone
 
 
+def _email(value):
+    from app.services.organizer_accounts import clean_email
+    if not value:
+        return None
+    try:
+        return clean_email(value)
+    except EventError as error:
+        error.field = "contact_email"
+        raise
+
+
 def _players(value, event):
     if value in (None, ""):
         return []
@@ -91,7 +102,7 @@ def add_walk_in(event, payload):
     reg = Registration(
         event_id=event.id, team_id=team.id, source="walk_in",
         contact_name=_text(payload.get("contact_name"), 120, "contact_name", "Contact name") or (name if solo else None),
-        contact_phone=_phone(payload.get("contact_phone")),
+        contact_phone=_phone(payload.get("contact_phone")), contact_email=_email(payload.get("contact_email")),
         notes=_text(payload.get("notes"), 500, "notes", "Note"),
         payment_status="paid" if paid else "pending", status="confirmed" if paid else "pending",
         checked_in_at=_now() if payload.get("checked_in") else None)
@@ -118,6 +129,8 @@ def update_entry(event, registration_id, patch):
         reg.contact_name = _text(patch["contact_name"], 120, "contact_name", "Contact name")
     if "contact_phone" in patch:
         reg.contact_phone = _phone(patch["contact_phone"])
+    if "contact_email" in patch:
+        reg.contact_email = _email(patch["contact_email"])
     if "notes" in patch:
         reg.notes = _text(patch["notes"], 500, "notes", "Note")
     if "checked_in" in patch:
@@ -148,6 +161,8 @@ def set_payment(event, registration_id, status):
     if reg.status == "canceled" and status == "paid":
         raise EventError("This entry was removed", code="entry_canceled", status=409)
     reg.payment_status = status
+    if status == "failed":
+        reg.payment_sent_at = reg.payment_reference = None  # the team has to send the right number
     if status == "paid":
         reg.status = "confirmed"
     elif status in {"pending", "failed", "refunded"} and reg.status == "confirmed" and not _bracket_exists(event):

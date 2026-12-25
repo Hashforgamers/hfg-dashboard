@@ -142,6 +142,8 @@ def _registration_payloads(event_id):
         "contact_email": r.contact_email,
         "waiver_signed": bool(r.waiver_signed),
         "payment_status": r.payment_status,
+        "payment_reference": r.payment_reference,
+        "payment_sent_at": r.payment_sent_at.isoformat() if r.payment_sent_at else None,
         "status": r.status,
         "checked_in_at": r.checked_in_at.isoformat() if r.checked_in_at else None,
         "seed_number": r.seed_number,

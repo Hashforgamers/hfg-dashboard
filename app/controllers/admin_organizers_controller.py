@@ -12,7 +12,7 @@ from app.extension.extensions import db
 from app.models.event import Event
 from app.models.organizer import Organizer, OrganizerMember
 from app.services import event_service, organizer_accounts as accounts, organizer_tournaments as tournaments
-from app.services import tournament_notify
+from app.services import host_billing, host_settings, host_verification as verification, tournament_disputes, tournament_notify
 from app.services.event_service import EventError
 
 bp_admin_organizers = Blueprint("admin_organizers", __name__, url_prefix="/api/admin/organizers")
@@ -108,6 +108,8 @@ def overview():
     counts = dict(db.session.query(Organizer.status, func.count(Organizer.id)).group_by(Organizer.status).all())
     return ok({
         "counts": {s: counts.get(s, 0) for s in ("submitted", "verified", "draft", "rejected", "suspended")},
+        "to_do": {"disputes": sum(d["status"] == "escalated" for d in tournament_disputes.for_hash()),
+                  "refunds": host_billing.refunds_due()},
         "prizes_due": sum(p["prizes_due"] for p in by_host.values()),
         "prizes_overdue": sum(p["prizes_overdue"] for p in by_host.values()),
         "organizers": [{**_payload(o), "owner_email": owners.get(o.id), "tournaments": events.get(o.id, 0),
@@ -135,6 +137,8 @@ def detail(organizer_id):
     members = OrganizerMember.query.filter_by(organizer_id=organizer.id).order_by(OrganizerMember.created_at.asc()).all()
     return ok({"organizer": _payload(organizer), "members": [accounts.member_payload(m) for m in members],
                "tournaments": _tournaments(events, _prizes()[0]),
+               "verification": {**verification.payload(organizer, for_hash=True), "open": verification.open_checks(organizer)},
+               "payments": host_billing.of_host(organizer.id),
                "activity": tournaments.activity_payload(organizer.id, limit=100)})
 
 
@@ -157,6 +161,9 @@ def delete(organizer_id):
     organizer = Organizer.query.filter_by(id=organizer_id).with_for_update().first_or_404()
     if Event.query.filter_by(organizer_id=organizer.id).first():
         raise EventError("This host has tournaments. Suspend it instead.", code="has_tournaments", status=409)
+    if host_billing.of_host(organizer.id):
+        raise EventError("This host has paid Hash. Suspend it instead.", code="has_payments", status=409)
+    host_billing.TournamentPayment.query.filter_by(organizer_id=organizer.id).delete()
     db.session.delete(organizer)
     db.session.commit()
     return ok()
@@ -164,7 +171,7 @@ def delete(organizer_id):
 
 @bp_admin_organizers.post("/<int:organizer_id>/decision")
 def decision(organizer_id):
-    organizer = accounts.decide(find(organizer_id), body().get("action"), body().get("note"), actor())
+    organizer = accounts.decide(find(organizer_id), body().get("action"), body().get("note"), actor(), body().get("waive"))
     return ok({**_payload(organizer), "email_sent": organizer.email_sent})
 
 
@@ -214,3 +221,68 @@ def visibility(organizer_id, event_id):
     accounts.log(organizer_id, "Hash", f"{'Showed' if event.visibility else 'Hid'} {event.title}", event.id)
     db.session.commit()
     return ok({"visibility": event.visibility})
+
+
+# ─── Documents ────────────────────────────────────────────────────────────────
+
+@bp_admin_organizers.post("/<int:organizer_id>/documents/<uuid:document_id>/open")
+def open_document(organizer_id, document_id):
+    """POST, so that hfg-onboard asks for write rights and records who opened an identity document."""
+    return ok(verification.read_document(organizer_id, document_id))
+
+
+@bp_admin_organizers.post("/<int:organizer_id>/documents/<uuid:document_id>")
+def review_document(organizer_id, document_id):
+    row = verification.review_document(organizer_id, document_id, bool(body().get("accept")), body().get("note"), actor())
+    accounts.log(organizer_id, "Hash", f"{'Accepted' if row.status == 'accepted' else 'Refused'} the {verification.KINDS[row.kind]}")
+    db.session.commit()
+    return ok()
+
+
+@bp_admin_organizers.put("/<int:organizer_id>/payment-details")
+def payment_details(organizer_id):
+    """{payment: {name, upi | account + ifsc}} that players of a college pay to, or null to take it away."""
+    organizer = verification.set_payment_details(organizer_id, body().get("payment"), actor())
+    accounts.log(organizer_id, "Hash", "Set where players pay" if organizer.payment_set_at else "Removed where players pay")
+    db.session.commit()
+    return ok()
+
+
+# ─── Money, disputes and settings ─────────────────────────────────────────────
+
+@bp_admin_organizers.get("/money")
+def money():
+    return ok(host_billing.for_hash())
+
+
+@bp_admin_organizers.post("/refunds/<uuid:payment_id>")
+def send_back(payment_id):
+    row = host_billing.refund(host_billing.TournamentPayment.query.filter_by(id=payment_id).first_or_404())
+    if row.status != "refunded":
+        raise EventError(f"Razorpay did not accept the refund: {row.problem}", code="refund_failed", status=409)
+    accounts.log(row.organizer_id, "Hash", f"Sent back ₹{row.amount:,.0f}", row.event_id)
+    db.session.commit()
+    return ok()
+
+
+@bp_admin_organizers.get("/disputes")
+def disputes():
+    return ok(tournament_disputes.for_hash())
+
+
+@bp_admin_organizers.post("/disputes/<uuid:dispute_id>")
+def close_dispute(dispute_id):
+    row = tournament_disputes.close(dispute_id, body().get("decision"), actor())
+    accounts.log(row.organizer_id, "Hash", "Answered a complaint", row.event_id)
+    db.session.commit()
+    return ok()
+
+
+@bp_admin_organizers.get("/settings")
+def get_settings():
+    return ok(host_settings.get())
+
+
+@bp_admin_organizers.patch("/settings")
+def patch_settings():
+    return ok(host_settings.save(body(), actor()))

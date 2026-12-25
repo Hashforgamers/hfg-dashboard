@@ -160,3 +160,15 @@ def cancel_subscription(subscription_id, at_cycle_end=False):
 def get_subscription_invoices(subscription_id):
     payload = get_razorpay_client().invoice.all({'subscription_id': subscription_id, 'count': 100})
     return payload.get('items', []) if isinstance(payload, dict) else []
+
+
+# --- Refunds -------------------------------------------------------------------
+
+def refund_payment(payment_id, amount_paise, receipt):
+    """Full refund, once. A retry after a lost answer finds the refund that Razorpay already made."""
+    client = get_razorpay_client()
+    made = client.payment.fetch_multiple_refund(payment_id) or {}
+    for refund in made.get("items", []):
+        if refund.get("receipt") == receipt and refund.get("status") != "failed":
+            return refund
+    return client.payment.refund(payment_id, {"amount": int(amount_paise), "receipt": receipt, "speed": "normal"})

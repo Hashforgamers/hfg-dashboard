@@ -243,14 +243,18 @@ def has_prize(event):
 def check_fee_with_prize(event, accepted):
     """Each cafe decides. A fee together with a prize needs the host's explicit yes, because the
     Promotion and Regulation of Online Gaming Act, 2025 can treat it as an online money game.
-    TOURNAMENT_FEE_WITH_PRIZE=block turns the combination off for every cafe. For esports organizers it is off
-    until ORGANIZER_FEE_WITH_PRIZE=allow."""
+    TOURNAMENT_FEE_WITH_PRIZE=block turns the combination off for every cafe. An esports organizer may combine them only
+    for a game that Hash staff recorded as a registered e-sport in the super admin."""
     if not ((event.registration_fee or 0) > 0 and has_prize(event)):
         event.fee_prize_ack_at = None
         return
-    rule = (os.getenv("ORGANIZER_FEE_WITH_PRIZE", "block") if event.organizer_id
-            else os.getenv("TOURNAMENT_FEE_WITH_PRIZE", "allow"))
-    if rule.strip().lower() == "block":
+    if event.organizer_id:
+        from app.services.host_settings import is_registered_esport
+        if is_registered_esport(event.game):
+            return
+        raise EventError("A tournament can have an entry fee or prizes, not both, unless the game is registered as an "
+                         "e-sport in India.", "registration_fee", "fee_with_prize_blocked")
+    if os.getenv("TOURNAMENT_FEE_WITH_PRIZE", "allow").strip().lower() == "block":
         raise EventError("A tournament with a prize must be free to enter", "registration_fee", "fee_with_prize_blocked")
     if accepted:
         event.fee_prize_ack_at = event.fee_prize_ack_at or datetime.now(timezone.utc)
