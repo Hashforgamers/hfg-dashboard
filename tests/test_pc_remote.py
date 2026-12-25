@@ -459,6 +459,61 @@ def test_idle_actions_always_tell_the_kiosk_to_wait(api):
         assert {c['action'] for c in sent} == set(idle) and all(c['params']['when'] == 'idle' for c in sent)
 
 
+def test_helper_state_uses_the_newest_real_sign(api):
+    e = api
+    down = "The Hash helper service isn't running. Reinstall the kiosk app."
+    with e.app.app_context():
+        client = e.app.test_client()
+        set_role(e, 'owner')
+        owner = auth(staff_token(e, 'owner'))
+        actions = ALL + ['sync_time', 'update_kiosk_app']
+
+        def report(**extra):
+            assert client.post('/api/kiosk/inventory', headers=PC1, json=dict(inventory(actions), **extra)).status_code == 200
+
+        def finish(action, status, message):
+            made = client.post('/api/cafe/1/pc-commands', headers=owner, json={'action': action, 'console_ids': [1]})
+            assert made.status_code == 201 and made.json['commands'], made.json
+            assert client.post(f"/api/kiosk/commands/{made.json['commands'][0]['command_id']}/status", headers=PC1,
+                               json={'status': status, 'message': message}).status_code == 200
+
+        def pcs():
+            return {i['console_id']: i for i in client.get('/api/cafe/1/pc-fleet', headers=owner).json['items']}
+
+        report()
+        assert pcs()[1]['helper_state'] == 'unknown'
+        finish('update_kiosk_app', 'failed', "Couldn't reach the update server")
+        assert pcs()[1]['helper_state'] == 'unknown'
+        finish('update_kiosk_app', 'failed', down)
+        assert pcs()[1]['helper_state'] == 'down' and pcs()[2]['helper_state'] == 'unknown'
+        # Older kiosks say this before they ask the helper, and need no helper to say this.
+        finish('restart_pc', 'succeeded', 'Restarting in 30 s')
+        finish('update_kiosk_app', 'succeeded', 'Already on the latest version (1.2.34)')
+        assert pcs()[1]['helper_state'] == 'down'
+        finish('sync_time', 'succeeded', 'Clock synced')
+        assert pcs()[1]['helper_state'] == 'ok'
+        # A newer kiosk reports it itself; the newest sign wins either way.
+        report(helper={'installed': True, 'running': False})
+        assert pcs()[1]['helper_state'] == 'down'
+        finish('update_kiosk_app', 'succeeded', 'Installing version 1.2.35; the kiosk restarts in a minute')
+        assert pcs()[1]['helper_state'] == 'ok'
+        report(helper='broken')
+        assert pcs()[1]['helper_state'] == 'ok'
+
+
+def test_a_helper_that_answers_again_drops_the_old_problem(api, monkeypatch):
+    from app.services import kiosk_pc_settings
+    e = api
+    problem = {'code': 'helper_missing', 'message': "The Hash helper service isn't running", 'severity': 'bad'}
+    monkeypatch.setattr(kiosk_pc_settings, 'open_problems', lambda report: [problem, {'code': 'other'}])
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        for running, codes in ((False, ['helper_missing', 'other']), (True, ['other'])):
+            client.post('/api/kiosk/inventory', headers=PC1, json=dict(inventory(ALL), helper={'running': running}))
+            pc = next(i for i in client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'] if i['console_id'] == 1)
+            assert [p['code'] for p in pc['problems']] == codes
+
+
 # ---- wallpaper
 
 @pytest.fixture

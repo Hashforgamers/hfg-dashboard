@@ -1031,6 +1031,32 @@ def _pc_summary(inventory):
             'running': [str(p)[:64] for p in (inventory.get('running_programs') or []) if isinstance(p, str)][:40]}
 
 
+# These can only succeed when the PC's Windows helper service did the work. Restart and shut down are left
+# out on purpose: kiosks up to 1.2.34 answer "Restarting in 30 s" before they ask the helper.
+HELPER_PROOF = ('sync_time', 'rename_pc', 'cleanup_disk', 'disk_check', 'network_reset', 'kill_process', 'windows_update')
+
+
+def _helper_states(vendor_id, inventories):
+    """{link_id: 'ok' | 'down'} from the newest sign: what the kiosk reports (inventory helper.running, newer
+    kiosks) or the last command that shows it. No sign = not in the dict."""
+    signs = {}
+    for link_id, row in inventories.items():
+        helper = row['inventory'].get('helper')
+        if isinstance(helper, dict) and isinstance(helper.get('running'), bool):
+            signs[link_id] = (row['reported_at'], 'ok' if helper['running'] else 'down')
+    for row in db.session.execute(text("""
+            SELECT DISTINCT ON (link_id) link_id, status, finished_at FROM pc_remote_commands
+            WHERE vendor_id=:v AND finished_at IS NOT NULL AND (
+                (status='failed' AND message ILIKE '%helper service isn''t running%')
+                OR (status='succeeded' AND (action = ANY(:a)
+                    OR (action='update_kiosk_app' AND message LIKE 'Installing version%'))))
+            ORDER BY link_id, finished_at DESC"""), {'v': vendor_id, 'a': list(HELPER_PROOF)}).mappings():
+        known = signs.get(row['link_id'])
+        if not known or row['finished_at'] > known[0]:
+            signs[row['link_id']] = (row['finished_at'], 'ok' if row['status'] == 'succeeded' else 'down')
+    return {link_id: state for link_id, (_, state) in signs.items()}
+
+
 # ----------------------------------------------------------------- dashboard reads
 
 def fleet(vendor_id, role, can_control, can_unlock):
@@ -1041,6 +1067,7 @@ def fleet(vendor_id, role, can_control, can_unlock):
     inventories = _inventories(vendor_id)
     presence = _presence(vendor_id)
     lan = _lan_presence(vendor_id)
+    helpers = _helper_states(vendor_id, inventories)
     reports = {row['console_id']: row for row in db.session.execute(text("""
         SELECT DISTINCT ON (console_id) console_id, app_version, report, reported_at FROM kiosk_pc_reports
         WHERE vendor_id=:v ORDER BY console_id, reported_at DESC"""), {'v': vendor_id}).mappings().all()} \
@@ -1089,6 +1116,10 @@ def fleet(vendor_id, role, can_control, can_unlock):
         report_row = reports.get(console_id)
         report = _json(report_row['report']) if report_row else None
         supported = _supported(inventory)
+        helper_state = helpers.get(link_id, 'unknown')
+        problems = open_problems(report)
+        if helper_state == 'ok':  # the kiosk keeps this problem until its app restarts
+            problems = [p for p in problems if p.get('code') != 'helper_missing']
         lan_row = lan.get(console_id)
         lan_seen = lan_row['seen_at'] if lan_row else None
         items.append({
@@ -1104,7 +1135,8 @@ def fleet(vendor_id, role, can_control, can_unlock):
             'busy': _busy(vendor_id, console_id) if link_id else False,
             'kiosk_state': (report or {}).get('kiosk_state'),
             'app_version': (inventory or {}).get('app_version') or (report_row['app_version'] if report_row else None),
-            'problems': open_problems(report)[:10],
+            'problems': problems[:10],
+            'helper_state': helper_state,
             'inventory_at': stamp(inv_row['reported_at']) if inv_row else None,
             'summary': _pc_summary(inventory) if inventory else None,
             'supports': sorted(supported) if supported is not None else list(LEGACY_ACTIONS),
