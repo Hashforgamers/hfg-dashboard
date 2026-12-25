@@ -120,6 +120,11 @@ def get_bracket(event_id):
 
 
 def build_lobby_instructions(event, match):
+    if event.organizer_id and event.venue_type == "online":
+        return ("The organizer posts the room ID and password on this page before the match. "
+                "Afterwards both captains report the score here.")
+    if event.organizer_id:
+        return "Go to the match desk when your match is called."
     if (event.game or "").lower() != "valorant":
         return "Go to the front desk when your match is called. Staff will give you your stations."
     region = match.server_region or event.server or event.region or "Organizer selected"

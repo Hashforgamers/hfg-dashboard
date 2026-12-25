@@ -7,6 +7,7 @@ from app.extension.extensions import db
 from app.models.event import Event, EventStatus
 from app.models.registration import Registration
 from app.models.tournamentMatch import TournamentMatch
+from app.models.tournamentStage import TournamentStage
 from app.models.winner import Winner
 
 
@@ -141,7 +142,18 @@ def _sponsors(value):
     return sorted(out, key=lambda s: not s["presenter"])
 
 
-def clean(payload):
+def _owner(host):
+    """Filter for the tournaments of one host: a cafe's id, or {"organizer_id": n} for an esports organizer."""
+    return host if isinstance(host, dict) else {"vendor_id": host}
+
+
+def play_started(event_id):
+    """The bracket is made or groups are drawn, so the list of teams is fixed."""
+    return (TournamentMatch.query.filter_by(event_id=event_id).first() is not None
+            or TournamentStage.query.filter_by(event_id=event_id).first() is not None)
+
+
+def clean(payload, max_teams=MAX_TEAMS):
     """Validated values for the known fields in ``payload``; unknown keys are ignored."""
     if not isinstance(payload, dict):
         raise EventError("A JSON object is required")
@@ -191,9 +203,9 @@ def clean(payload):
                 raise EventError("Unknown status", key)
             out[key] = value
         elif key == "capacity_team":
-            out[key] = _whole(value, key, "Number of teams", 2, MAX_TEAMS) if value else None
+            out[key] = _whole(value, key, "Number of teams", 2, max_teams) if value else None
         elif key == "capacity_player":
-            out[key] = _whole(value, key, "Number of players", 2, MAX_TEAMS * MAX_TEAM_SIZE) if value else None
+            out[key] = _whole(value, key, "Number of players", 2, max_teams * MAX_TEAM_SIZE) if value else None
         else:  # team_size, min_team_size, max_team_size
             out[key] = _whole(value, key, "Team size", 1, MAX_TEAM_SIZE)
     if out.get("prize_breakdown") and "prize_pool" not in out:
@@ -231,11 +243,14 @@ def has_prize(event):
 def check_fee_with_prize(event, accepted):
     """Each cafe decides. A fee together with a prize needs the host's explicit yes, because the
     Promotion and Regulation of Online Gaming Act, 2025 can treat it as an online money game.
-    TOURNAMENT_FEE_WITH_PRIZE=block turns the combination off for every cafe."""
+    TOURNAMENT_FEE_WITH_PRIZE=block turns the combination off for every cafe. For esports organizers it is off
+    until ORGANIZER_FEE_WITH_PRIZE=allow."""
     if not ((event.registration_fee or 0) > 0 and has_prize(event)):
         event.fee_prize_ack_at = None
         return
-    if os.getenv("TOURNAMENT_FEE_WITH_PRIZE", "allow").strip().lower() == "block":
+    rule = (os.getenv("ORGANIZER_FEE_WITH_PRIZE", "block") if event.organizer_id
+            else os.getenv("TOURNAMENT_FEE_WITH_PRIZE", "allow"))
+    if rule.strip().lower() == "block":
         raise EventError("A tournament with a prize must be free to enter", "registration_fee", "fee_with_prize_blocked")
     if accepted:
         event.fee_prize_ack_at = event.fee_prize_ack_at or datetime.now(timezone.utc)
@@ -284,8 +299,9 @@ def sync_event_statuses(events):
     return events
 
 
-def create_event(vendor_id, payload):
-    values = clean(payload)
+def create_event(host, payload, extra=None, max_teams=MAX_TEAMS, guard=None):
+    """``extra`` holds values the host's own rules already checked; ``guard(event)`` may refuse before saving."""
+    values = {**clean(payload, max_teams), **(extra or {})}
     if not values.get("title"):
         raise EventError("Give the tournament a name", "title")
     for key in ("start_at", "end_at"):
@@ -301,21 +317,23 @@ def create_event(vendor_id, payload):
     values.setdefault("prize_breakdown", [])
     values.setdefault("sponsors", [])
     values.setdefault("map_pool", [])
-    ev = Event(vendor_id=vendor_id, currency="INR", status=status, prize_source=values.pop("prize_source", "cafe"))
+    ev = Event(**_owner(host), currency="INR", status=status, prize_source=values.pop("prize_source", "cafe"))
     for key, value in values.items():
         setattr(ev, key, value)
     if status == EventStatus.PUBLISHED and _as_aware_datetime(ev.end_at) <= datetime.now(timezone.utc):
         raise EventError("The end time has already passed", "end_at")
     check(ev)
     check_fee_with_prize(ev, bool(payload.get("accept_fee_with_prize")))
+    if guard:
+        guard(ev)
     sync_event_status(ev)
     db.session.add(ev)
     db.session.commit()
     return ev
 
 
-def list_events(vendor_id, status=None):
-    q = Event.query.filter_by(vendor_id=vendor_id)
+def list_events(host, status=None):
+    q = Event.query.filter_by(**_owner(host))
     events = q.order_by(Event.created_at.desc()).all()
     sync_event_statuses(events)
     if status:
@@ -347,9 +365,9 @@ def _change_status(ev, target):
     ev.status = target
 
 
-def update_event(vendor_id, event_id, patch):
-    ev = Event.query.filter_by(id=event_id, vendor_id=vendor_id).with_for_update().first_or_404()
-    values = clean(patch)
+def update_event(host, event_id, patch, extra=None, max_teams=MAX_TEAMS, guard=None):
+    ev = Event.query.filter_by(id=event_id, **_owner(host)).with_for_update().first_or_404()
+    values = {**clean(patch, max_teams), **(extra or {})}
     target = values.pop("status", None)
     changed = {k for k, v in values.items() if getattr(ev, k) != v}
     if ev.status == EventStatus.CANCELED and (changed or target not in (None, EventStatus.CANCELED)):
@@ -357,7 +375,7 @@ def update_event(vendor_id, event_id, patch):
     if changed & LOCKED_WITH_ENTRIES and active_registrations(ev.id).first():
         field = sorted(changed & LOCKED_WITH_ENTRIES)[0]
         raise EventError("Teams have already entered, so this can no longer change", field, "has_entries", 409)
-    if changed & LOCKED_WITH_BRACKET and TournamentMatch.query.filter_by(event_id=ev.id).first():
+    if changed & LOCKED_WITH_BRACKET and play_started(ev.id):
         raise EventError("The bracket exists, so the format can no longer change", "format", "has_bracket", 409)
     if values.get("capacity_team") and values["capacity_team"] < active_registrations(ev.id).count():
         raise EventError("More teams than this have already entered", "capacity_team", "has_entries", 409)
@@ -370,6 +388,8 @@ def update_event(vendor_id, event_id, patch):
         _change_status(ev, target)
     elif changed & {"start_at", "end_at"} and ev.status == EventStatus.COMPLETED and not has_winners(ev.id):
         ev.status = EventStatus.PUBLISHED  # closed only by the clock; the new dates reopen it
+    if guard:
+        guard(ev)
     sync_event_status(ev)
     db.session.commit()
     return ev
@@ -379,8 +399,8 @@ def active_registrations(event_id):
     return Registration.query.filter(Registration.event_id == event_id, Registration.status != "canceled")
 
 
-def cancel_event(vendor_id, event_id, reason=None):
-    ev = Event.query.filter_by(id=event_id, vendor_id=vendor_id).with_for_update().first_or_404()
+def cancel_event(host, event_id, reason=None):
+    ev = Event.query.filter_by(id=event_id, **_owner(host)).with_for_update().first_or_404()
     if ev.status == EventStatus.CANCELED:
         return ev, False
     if has_winners(ev.id):
@@ -392,8 +412,8 @@ def cancel_event(vendor_id, event_id, reason=None):
     return ev, True
 
 
-def delete_draft(vendor_id, event_id):
-    ev = Event.query.filter_by(id=event_id, vendor_id=vendor_id).with_for_update().first_or_404()
+def delete_draft(host, event_id):
+    ev = Event.query.filter_by(id=event_id, **_owner(host)).with_for_update().first_or_404()
     if ev.status != EventStatus.DRAFT or Registration.query.filter_by(event_id=ev.id).first():
         raise EventError("Only a draft without entries can be deleted. Cancel it instead.", code="not_draft", status=409)
     db.session.delete(ev)

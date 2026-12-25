@@ -1,4 +1,4 @@
-"""Entries, standings and results of a cafe tournament, as the front desk works with them.
+"""Entries, standings and results of a tournament, as the host works with them.
 
 Players enter from the Hash website or app (hfg-user-onboard) or staff add them at the counter
 (``source = walk_in``). A walk-in team has no Hash account behind it, only names and a phone number.
@@ -16,8 +16,9 @@ from app.models.registration import Registration
 from app.models.team import Team
 from app.models.teamMember import TeamMember
 from app.models.tournamentMatch import TournamentMatch
+from app.models.tournamentStage import TournamentStage
 from app.models.winner import Winner
-from app.services.event_service import EventError, active_registrations, has_winners
+from app.services.event_service import EventError, active_registrations, has_winners, play_started
 
 CLOSED = {EventStatus.DRAFT, EventStatus.CANCELED, EventStatus.COMPLETED}
 
@@ -67,7 +68,7 @@ def _name_free(event, name, team_id=None):
 
 
 def _bracket_exists(event):
-    return TournamentMatch.query.filter_by(event_id=event.id).first() is not None
+    return play_started(event.id)
 
 
 def add_walk_in(event, payload):
@@ -161,6 +162,8 @@ def set_points(event, scores):
     event = lock_event(event)
     if event.format != "points_table":
         raise EventError("Only points-table tournaments have points", code="wrong_format", status=409)
+    if TournamentStage.query.filter_by(event_id=event.id).first():
+        raise EventError("Points come from the match results of the groups", code="has_stages", status=409)
     if event.status in {EventStatus.DRAFT, EventStatus.CANCELED} or has_winners(event.id):
         raise EventError("Points can no longer change", code="closed", status=409)
     if not isinstance(scores, list) or not scores:
@@ -191,6 +194,9 @@ def standings(event):
     Knockout: teams are ranked by the round they went out in, once the final is decided."""
     names = dict(db.session.query(Team.id, Team.team_name).filter(Team.event_id == event.id).all())
     if event.format == "points_table":
+        if TournamentStage.query.filter_by(event_id=event.id).first():
+            from app.services.tournament_stages import event_standings
+            return event_standings(event)
         rows = active_registrations(event.id).filter(Registration.points.isnot(None)).order_by(
             Registration.points.desc(), Registration.created_at.asc()).all()
         out = []
@@ -253,6 +259,9 @@ def publish_winners(event, winners):
         rows.append(Winner(event_id=event.id, team_id=team_id, rank=rank, verified_snapshot=snapshot))
     if 1 not in ranks:
         raise EventError("Choose who came first", "winners")
+    if Winner.query.filter(Winner.event_id == event.id, Winner.prize_paid_at.isnot(None)).first():
+        raise EventError("A prize is already marked as paid, so the results can no longer change",
+                         code="prize_paid", status=409)
     Winner.query.filter_by(event_id=event.id).delete()
     db.session.flush()
     db.session.add_all(rows)

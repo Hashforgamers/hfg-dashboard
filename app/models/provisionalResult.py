@@ -11,7 +11,7 @@ class ProvisionalResult(db.Model):
     event_id = Column(UUID(as_uuid=True), ForeignKey('events.id', ondelete='CASCADE'), nullable=False, index=True)
     team_id = Column(UUID(as_uuid=True), ForeignKey('teams.id', ondelete='CASCADE'), nullable=False, index=True)
     proposed_rank = Column(Integer, nullable=False)
-    submitted_by_vendor = Column(BigInteger, ForeignKey('vendors.id', ondelete='CASCADE'), nullable=False)
+    submitted_by_vendor = Column(BigInteger, ForeignKey('vendors.id', ondelete='CASCADE'))  # empty for organizers
     submitted_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (

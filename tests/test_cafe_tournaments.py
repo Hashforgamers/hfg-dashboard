@@ -14,6 +14,7 @@ URL = os.getenv('CAFE_TEST_DATABASE_URL', '')
 pytestmark = pytest.mark.skipif(not URL.startswith('postgresql'), reason='needs CAFE_TEST_DATABASE_URL')
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION = ROOT / 'sql/20261226_cafe_tournaments.sql'
+ORGANIZERS = ROOT / 'sql/20261227_esports_organizers.sql'
 ROLLBACK = ROOT / 'sql/20261226_cafe_tournaments_rollback.sql'
 TABLES = ['users', 'events', 'teams', 'team_members', 'registrations', 'winners', 'provisional_results', 'tournament_seeds',
           'tournament_matches', 'match_participants', 'match_result_submissions', 'match_disputes', 'map_veto_actions']
@@ -66,6 +67,7 @@ def world():
                       {'i': n, 'f': f'f{n}', 'n': f'Player {n}', 'g': f'gamer{n}'})
     run_sql(engine, MIGRATION)
     run_sql(engine, MIGRATION)
+    run_sql(engine, ORGANIZERS)
     yield app, engine
     patch.undo()
     with app.app_context():
@@ -377,7 +379,7 @@ def test_two_clicks_make_one_bracket(api, world):
 def test_players_are_told(api, world, monkeypatch):
     from app.services import tournament_notify
     sent = []
-    monkeypatch.setattr(tournament_notify, '_deliver', lambda app, messages, event_id: sent.extend(messages))
+    monkeypatch.setattr(tournament_notify, '_deliver', lambda app, messages, event_id, source: sent.extend(messages))
     event = make(api)
     rows = enter(api, event, 2)
     with world[1].begin() as c:
