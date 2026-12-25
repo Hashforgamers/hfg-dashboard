@@ -22,6 +22,9 @@ class Registration(db.Model):
     source = Column(String(16), default='online', server_default='online', nullable=False)  # online | walk_in
     points = Column(Numeric(10, 2))  # points_table format
     payment_reference = Column(String(80))
+    entry_token = Column(UUID(as_uuid=True), default=uuid.uuid4, unique=True, nullable=False)  # the captain's private link
+    payment_sent_at = Column(DateTime(timezone=True))  # when the team said it paid, with payment_reference
+    prize_details = Column(Text)  # encrypted: where the host sends the prize
     canceled_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 

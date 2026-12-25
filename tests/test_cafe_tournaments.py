@@ -15,6 +15,7 @@ pytestmark = pytest.mark.skipif(not URL.startswith('postgresql'), reason='needs 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION = ROOT / 'sql/20261226_cafe_tournaments.sql'
 ORGANIZERS = ROOT / 'sql/20261227_esports_organizers.sql'
+PLATFORM = ROOT / 'sql/20261228_host_platform.sql'
 ROLLBACK = ROOT / 'sql/20261226_cafe_tournaments_rollback.sql'
 TABLES = ['users', 'events', 'teams', 'team_members', 'registrations', 'winners', 'provisional_results', 'tournament_seeds',
           'tournament_matches', 'match_participants', 'match_result_submissions', 'match_disputes', 'map_veto_actions']
@@ -68,6 +69,7 @@ def world():
     run_sql(engine, MIGRATION)
     run_sql(engine, MIGRATION)
     run_sql(engine, ORGANIZERS)
+    run_sql(engine, PLATFORM)
     yield app, engine
     patch.undo()
     with app.app_context():

@@ -25,9 +25,18 @@ from app.services.tournament_entries import _phone, _text
 CODE_MINUTES, CODE_ATTEMPTS = 10, 5
 RESEND_SECONDS, CODES_PER_EMAIL_HOUR, CODES_PER_IP_HOUR = 45, 5, 30
 SESSION_DAYS = 7
+TERMS = "2026-12-25"  # version of the host and college terms in hash-tournament (app/terms); change it when they change
 MAX_MEMBERS = 30
 KINDS = {"community", "college", "company", "esports_org", "creator"}
-ROLES = {"referee": 1, "manager": 2, "owner": 3}
+# What each role may do. "view" opens tournaments and entries, "gate" only the entrance,
+# "fees" marks entry fees as received and pays Hash, "money" also sees where prizes go.
+ROLES = {
+    "owner": {"owner", "view", "run", "results", "gate", "money", "fees", "sponsors", "disputes"},
+    "manager": {"view", "run", "results", "gate", "fees", "sponsors", "disputes"},
+    "referee": {"view", "results", "gate", "disputes"},
+    "gate": {"gate"},
+    "finance": {"view", "money", "fees", "sponsors"},
+}
 EMAIL = re.compile(r"[^@\s<>\",;:]+@[^@\s<>\",;:]+\.[^@\s<>\",;:.]{2,}")
 URLS = {"logo_url": "The logo", "website_url": "The website", "instagram_url": "The Instagram link",
         "discord_url": "The Discord link", "youtube_url": "The YouTube link"}
@@ -75,7 +84,9 @@ def request_code(email, ip):
     mine = recent.filter_by(email=email).order_by(OrganizerLoginCode.created_at.desc()).all()
     if mine and mine[0].created_at > now - timedelta(seconds=RESEND_SECONDS):
         raise EventError("A code was just sent. Wait a moment before asking for another.", "email", "too_soon", 429)
-    if len(mine) >= CODES_PER_EMAIL_HOUR or recent.filter_by(ip=ip).count() >= CODES_PER_IP_HOUR:
+    # The people at a venue share one address, so only emails without an account count against it.
+    known = OrganizerMember.query.filter_by(email=email).first() is not None
+    if len(mine) >= CODES_PER_EMAIL_HOUR or (not known and recent.filter_by(ip=ip).count() >= CODES_PER_IP_HOUR):
         raise EventError("Too many codes were requested. Try again in an hour.", "email", "too_many", 429)
     OrganizerLoginCode.query.filter(OrganizerLoginCode.created_at < now - timedelta(days=2)).delete()
     code = f"{secrets.randbelow(10 ** 6):06d}"
@@ -162,7 +173,7 @@ def _iso(value):
 
 def member_payload(member):
     return {"id": member.id, "email": member.email, "name": member.name, "role": member.role,
-            "last_login_at": _iso(member.last_login_at)}
+            "can": sorted(ROLES[member.role]), "last_login_at": _iso(member.last_login_at)}
 
 
 def missing(organizer):
@@ -172,7 +183,8 @@ def missing(organizer):
         out.append("games")
     if not any((organizer.website_url, organizer.instagram_url, organizer.discord_url, organizer.youtube_url)):
         out.append("links")
-    return out
+    from app.services.host_verification import steps_left
+    return out + steps_left(organizer)
 
 
 def organizer_payload(organizer):
@@ -180,7 +192,8 @@ def organizer_payload(organizer):
               "registration_number", "status", "review_note")
     return {**{f: getattr(organizer, f) for f in fields}, "games": organizer.games or [],
             "submitted_at": _iso(organizer.submitted_at), "verified_at": _iso(organizer.verified_at),
-            "missing": missing(organizer)}
+            "missing": missing(organizer), "terms_at": _iso(organizer.terms_at),
+            "fee_free": organizer.fee_free, "can_charge": bool(organizer.kind == "college" and organizer.payment_set_at)}
 
 
 def update_profile(organizer, patch, by_hash=False):
@@ -210,7 +223,11 @@ def update_profile(organizer, patch, by_hash=False):
     if "kind" in patch:
         if patch["kind"] not in KINDS:
             raise EventError("Choose what kind of organizer you are", "kind")
+        if not by_hash and organizer.status not in {"draft", "rejected"} and patch["kind"] != organizer.kind:
+            raise EventError("Hash checked this. Ask Hash support to change it.", "kind", "kind_locked", 409)
         values["kind"] = patch["kind"]
+    if by_hash and "fee_free" in patch:
+        values["fee_free"] = bool(patch["fee_free"])
     if "games" in patch:
         games = patch["games"]
         if not isinstance(games, list) or len(games) > 20:
@@ -232,7 +249,7 @@ def _slug(name, organizer_id):
     return f"{base}-{organizer_id}" if taken or base.isdigit() else base
 
 
-def apply(organizer, accepted_terms):
+def apply(organizer, accepted_terms, by):
     organizer = Organizer.query.filter_by(id=organizer.id).populate_existing().with_for_update().one()
     if organizer.status not in {"draft", "rejected"}:
         raise EventError("You already applied", code="already_applied", status=409)
@@ -240,7 +257,8 @@ def apply(organizer, accepted_terms):
     if gaps:
         raise EventError("Fill in the missing details first", gaps[0], "incomplete")
     if not accepted_terms:
-        raise EventError("Accept the host rules first", "accept_terms")
+        raise EventError("Accept the host terms first", "accept_terms")
+    organizer.terms, organizer.terms_by, organizer.terms_at = TERMS, by, _now()
     db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext('organizer-slug'))"))
     organizer.slug = _slug(organizer.name, organizer.id)
     organizer.status, organizer.submitted_at = "submitted", _now()
@@ -259,7 +277,7 @@ def apply(organizer, accepted_terms):
 DECISIONS = {
     # action: (allowed from, new status, email subject, email text)
     "verify": ({"draft", "submitted", "rejected"}, "verified", "{{organizer}} is now verified on Hash",
-               "You can publish tournaments now. Players see the verified badge next to your name."),
+               "You can create tournaments now. Players see the verified badge next to your name."),
     "reject": ({"submitted"}, "rejected", "Your Hash host application needs changes",
                "We could not verify {{organizer}} yet. Fix the points below and apply again."),
     "suspend": ({"verified"}, "suspended", "Your Hash host account is suspended",
@@ -269,7 +287,7 @@ DECISIONS = {
 }
 
 
-def decide(organizer, action, note, actor):
+def decide(organizer, action, note, actor, waive=None):
     """Hash staff verify, reject, suspend or restore an organizer. The owners get an email, and `email_sent` on the
     returned organizer says whether it went out."""
     if action not in DECISIONS:
@@ -284,6 +302,12 @@ def decide(organizer, action, note, actor):
     if action == "verify":
         if not organizer.name:
             raise EventError("The host needs a name first", "name")
+        from app.services.host_verification import open_checks
+        checks, waive = open_checks(organizer), str(waive or "").strip()[:200]
+        if checks and not waive:
+            raise EventError(f"{checks[0]}. Finish the checks, or write why you verify without them.", "waive", "checks_open", 409)
+        if checks:
+            log(organizer.id, "Hash", f"Verified without all checks: {waive}")
         db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext('organizer-slug'))"))
         organizer.slug = organizer.slug or _slug(organizer.name, organizer.id)
         organizer.verified_at = _now()
@@ -309,12 +333,12 @@ def decide(organizer, action, note, actor):
 
 def _role(value):
     if value not in ROLES:
-        raise EventError("Choose owner, manager or referee", "role")
+        raise EventError("Choose a role", "role")
     return value
 
 
 def workspace_url():
-    return os.getenv("ORGANIZER_URL", "https://dashboard.hashforgamers.com/organizer").rstrip("/")
+    return os.getenv("ORGANIZER_URL", "https://hash-tournament.vercel.app").rstrip("/")
 
 
 def _free_email(email):
@@ -339,6 +363,8 @@ def create_by_hash(payload, actor):
     _free_email(email)
     if not str(payload.get("name") or "").strip():
         raise EventError("Enter the name of the host", "name")
+    if payload.get("verified") and not str(payload.get("waive") or "").strip():
+        raise EventError("Write why you verify this host without documents and the fee", "waive")
     organizer = Organizer()
     db.session.add(organizer)
     db.session.flush()
@@ -348,7 +374,7 @@ def create_by_hash(payload, actor):
     db.session.flush()
     update_profile(organizer, {k: v for k, v in payload.items() if v not in (None, "")}, by_hash=True)
     if payload.get("verified"):
-        return decide(organizer, "verify", None, actor)
+        return decide(organizer, "verify", None, actor, payload.get("waive"))
     organizer.email_sent = _invite(organizer, email, "owner", "The Hash team")
     return organizer
 

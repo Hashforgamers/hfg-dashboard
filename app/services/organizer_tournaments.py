@@ -7,6 +7,7 @@ from sqlalchemy import func
 
 from app.extension.extensions import db
 from app.models.event import Event, EventStatus
+from app.models.host_platform import TournamentDispute
 from app.models.matchDispute import MatchDispute
 from app.models.matchResultSubmission import MatchResultSubmission
 from app.models.organizer import OrganizerActivity
@@ -15,7 +16,7 @@ from app.models.team import Team
 from app.models.tournamentMatch import TournamentMatch
 from app.models.tournamentStage import Announcement, Lobby, TournamentStage
 from app.models.winner import Winner
-from app.services import event_service, tournament_entries
+from app.services import event_service, host_billing, host_secrets, tournament_entries
 from app.services.event_service import EventError, _whole, has_winners
 from app.services.organizer_accounts import _iso, web_address
 from app.services.tournament_engine_service import (
@@ -25,12 +26,11 @@ from app.services.tournament_entries import _now, _text, lock_event
 from app.services.tournament_stages import _when, clean_points_system, default_points, room_patch
 
 MAX_TEAMS = 512
-WEB = {"stream_url": "The stream link", "discord_url": "The Discord link", "banner_image_url": "The banner",
-       "qr_code_url": "The payment QR code"}
+WEB = {"stream_url": "The stream link", "discord_url": "The Discord link", "banner_image_url": "The banner"}
 COPIED = ("title", "description", "game", "format", "registration_fee", "prize_pool", "prize_breakdown", "prize_source",
           "sponsor_name", "sponsors", "team_size", "min_team_size", "max_team_size", "match_rules", "region", "server",
           "map_pool", "veto_mode", "capacity_team", "capacity_player", "visibility", "banner_image_url", "banner_public_id",
-          "qr_code_url", "venue_type", "venue", "stream_url", "discord_url", "entry_approval", "points_system",
+          "venue_type", "venue", "stream_url", "discord_url", "entry_approval", "points_system",
           "payment_mode", "allow_solo", "allow_individual")
 
 
@@ -46,7 +46,7 @@ def _split(payload, new):
     """(shared fields, organizer fields). Values only a cafe may use are dropped."""
     if not isinstance(payload, dict):
         raise EventError("A JSON object is required")
-    shared = {k: v for k, v in payload.items() if k not in {"prize_source", "payment_mode", *WEB}}
+    shared = {k: v for k, v in payload.items() if k not in {"prize_source", "payment_mode", "qr_code_url", *WEB}}
     extra = {}
     for field, label in WEB.items():
         if field in payload:
@@ -68,23 +68,51 @@ def _split(payload, new):
     return shared, extra
 
 
-def _guard(organizer):
+def _guard(organizer, was_draft=True, paid_for=0):
+    """``paid_for`` is the platform fee that covered the tournament before this change."""
     def check(event):
         if event.status in {EventStatus.DRAFT, EventStatus.CANCELED}:
             return
         if organizer.status != "verified":
-            raise EventError("Hash has to verify you before you can publish. You can prepare drafts until then.",
-                             "status", "not_verified", 403)
+            raise EventError("Hash has to verify you before you can publish", "status", "not_verified", 403)
         if not (event.match_rules or "").strip():
             raise EventError("Write the rules before publishing, so every team knows them", "match_rules")
         if not event.capacity_team:
             raise EventError("Choose how many teams can enter", "capacity_team")
         if event.venue_type == "venue" and not event.venue:
             raise EventError("Enter the address of the venue", "venue")
+        if event.registration_fee:
+            _refuse_fee(organizer)
+        if was_draft and overdue_prizes(organizer.id):
+            raise EventError("Pay the prizes of your last tournament first, then mark them as paid", "status", "prizes_overdue", 409)
+        due = host_billing.platform_due(organizer, event, paid_for)
+        if due:
+            raise EventError(f"Pay the platform fee of ₹{due:,.0f} to publish" if was_draft else
+                             "This needs a higher platform fee than you paid. Contact Hash support.", "status", "platform_fee", 402)
     return check
 
 
+def _refuse_fee(organizer):
+    """Only a college takes entry fees, paid straight to the account its committee named and Hash checked."""
+    if organizer.kind != "college":
+        raise EventError("Only a verified college can charge for entry. Make the entry free.", "registration_fee", "fee_not_allowed")
+    if not organizer.payment_set_at:
+        raise EventError("Hash has not set the payment details of your college yet", "registration_fee", "no_payment_details", 409)
+
+
+def _refuse_unverified(organizer):
+    if organizer.status != "verified":
+        raise EventError("Hash has to verify you before you can create a tournament", None, "not_verified", 403)
+
+
+def overdue_prizes(organizer_id):
+    return db.session.query(Winner.id).join(Event, Event.id == Winner.event_id).filter(
+        Event.organizer_id == organizer_id, Winner.prize_paid_at.is_(None), Winner.published_at < _now() - timedelta(days=7),
+        Event.prize_breakdown.op("@>")(func.jsonb_build_array(func.jsonb_build_object("rank", Winner.rank)))).first() is not None
+
+
 def create(organizer, payload):
+    _refuse_unverified(organizer)
     shared, extra = _split(payload, True)
     return event_service.create_event(owned(organizer), shared, extra, MAX_TEAMS, _guard(organizer))
 
@@ -95,11 +123,17 @@ def update(organizer, event_id, patch):
     if "points_system" in extra and extra["points_system"] != event.points_system and \
             Lobby.query.filter(Lobby.event_id == event.id, Lobby.results_at.isnot(None)).first():
         raise EventError("Matches were already scored with these points", "points_system", "has_results", 409)
-    return event_service.update_event(owned(organizer), event_id, shared, extra, MAX_TEAMS, _guard(organizer))
+    if "prize_breakdown" in shared and event_service.play_started(event.id):
+        if event_service._prizes(shared["prize_breakdown"]) != (event.prize_breakdown or []):
+            raise EventError("Play has started, so the prizes can no longer change", "prize_breakdown", "has_bracket", 409)
+    was_draft = event.status == EventStatus.DRAFT
+    guard = _guard(organizer, was_draft, 0 if was_draft else host_billing.platform_fee(organizer, event))
+    return event_service.update_event(owned(organizer), event_id, shared, extra, MAX_TEAMS, guard)
 
 
 def duplicate(organizer, event_id):
     """A draft with the same setup, one or more whole weeks later so the weekday stays."""
+    _refuse_unverified(organizer)
     source = find(organizer, event_id)
     weeks = max(1, -((source.start_at - _now()) // timedelta(days=7)))
     shift = timedelta(days=7 * weeks)
@@ -123,6 +157,8 @@ def decide(event, registration_ids, accept):
         raise EventError("The teams are already drawn. Clear the draw first.", code="has_bracket", status=409)
     rows = (Registration.query.filter(Registration.event_id == event.id, Registration.status == "pending",
                                       Registration.id.in_([UUID(str(r)) for r in registration_ids])).with_for_update().all())
+    if accept and event.registration_fee and any(r.payment_status != "paid" for r in rows):
+        raise EventError("Mark the entry fee as received first", code="not_paid", status=409)
     for reg in rows:
         if accept:
             reg.status = "confirmed"
@@ -221,13 +257,16 @@ def publish(event, winners):
     if open_matches:
         raise EventError(f"Settle {len(open_matches)} open dispute{'s' if len(open_matches) > 1 else ''} first",
                          code="open_disputes", status=409)
+    if TournamentDispute.query.filter_by(event_id=event.id, status="open").first():
+        raise EventError("Decide the open disputes first", code="open_disputes", status=409)
     return tournament_entries.publish_winners(event, winners)
 
 
-def prizes_payload(event):
+def prizes_payload(event, with_details=False):
     names = dict(db.session.query(Team.id, Team.team_name).filter(Team.event_id == event.id).all())
     prizes = {p["rank"]: p for p in event.prize_breakdown or []}
-    return [{"rank": w.rank, "team_id": str(w.team_id), "team_name": names.get(w.team_id),
+    regs = {r.team_id: r for r in Registration.query.filter_by(event_id=event.id)} if with_details else {}
+    return [{"rank": w.rank, "send_to": host_secrets.unseal_json(regs[w.team_id].prize_details) if w.team_id in regs else None, "team_id": str(w.team_id), "team_name": names.get(w.team_id),
              "prize": prizes.get(w.rank), "prize_paid_at": _iso(w.prize_paid_at), "prize_reference": w.prize_reference,
              "prize_confirmed_at": _iso(w.prize_confirmed_at)}
             for w in Winner.query.filter_by(event_id=event.id).order_by(Winner.rank.asc())]

@@ -181,6 +181,9 @@ def create_app():
     app.register_blueprint(bp_results)
     app.register_blueprint(bp_tournament_engine)
     app.register_blueprint(bp_teams)
+    from app.controllers import host_platform_controller  # noqa: F401  adds its routes to bp_organizer
+    from app.controllers.host_public_controller import bp_host_public
+    app.register_blueprint(bp_host_public)
     from app.controllers.organizer_controller import bp_organizer
     app.register_blueprint(bp_organizer)
     from app.controllers.admin_organizers_controller import bp_admin_organizers
