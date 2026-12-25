@@ -416,6 +416,20 @@ def test_admin_onboards_a_partner(world, admin):
     admin('DELETE', f"/{draft['id']}")
 
 
+def test_admin_hears_when_an_email_was_not_sent(world, admin, monkeypatch):
+    email = f'{uuid.uuid4().hex[:8]}@partner.test'
+    assert admin('POST', '', {'email': 'a' + email, 'name': 'Mail Works', 'verified': True}, 201)['email_sent'] is True
+    # As in production without MAIL_SERVER: everything is saved, only the email is missing.
+    monkeypatch.setitem(world[0].config, 'TESTING', False)
+    monkeypatch.setitem(world[0].config, 'MAIL_SUPPRESS_SEND', False)
+    monkeypatch.setitem(world[0].config, 'MAIL_SERVER', '')
+    made = admin('POST', '', {'email': 'b' + email, 'name': 'Mail Fails'}, 201)
+    assert made['email_sent'] is False
+    done = admin('POST', f"/{made['id']}/decision", {'action': 'verify'})
+    assert done['status'] == 'verified' and done['email_sent'] is False
+    assert admin('POST', f"/{made['id']}/team", {'email': 'c' + email, 'role': 'manager'}, 201)['email_sent'] is False
+
+
 def test_admin_sees_unpaid_prizes(world, admin, host):
     event = host.make(prize_breakdown=[{'rank': 1, 'amount': 100}])
     host.enter(event, 2)
