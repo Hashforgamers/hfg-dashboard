@@ -479,9 +479,9 @@ def change_owner_security(vendor_id):
     """Owner credentials are scoped by the signed session, never a supplied email."""
     import secrets
     from sqlalchemy import text
-    from werkzeug.security import check_password_hash
     from app.controllers.cafe_wallet_controller import staff_actor
     from app.services.cafe_wallet_service import CafeError, audit
+    from app.services.passwords import password_for_storage, verify_password
     if (get_jwt().get('staff') or {}).get('role')!='owner' or (get_jwt().get('staff') or {}).get('id')!=f'owner-{vendor_id}':
         raise CafeError('Only the owner can change owner credentials',403)
     actor=staff_actor(vendor_id,'account.manage')
@@ -498,17 +498,13 @@ def change_owner_security(vendor_id):
     rows=db.session.execute(text("""SELECT p.id,p.password FROM password_manager p JOIN vendors v ON v.id=p.parent_id
         WHERE p.parent_type='vendor' AND (v.id=:vid OR (:account IS NOT NULL AND v.account_id=:account))
         ORDER BY p.id"""+(' FOR UPDATE OF p' if db.engine.dialect.name=='postgresql' else '')),{'vid':vendor_id,'account':vendor.account_id}).mappings().all()
-    def matches(stored):
-        if not stored:return False
-        if secrets.compare_digest(str(stored).encode(),current.encode()):return True
-        try:return check_password_hash(stored,current)
-        except (ValueError,TypeError):return False
     # Match the login service's canonical account credential, then synchronize linked cafes.
-    if not current or not rows or not matches(rows[0]['password']):raise CafeError('Current owner password is incorrect',400)
+    if not current or not rows or not verify_password(rows[0]['password'],current):raise CafeError('Current owner password is incorrect',400)
     if kind=='password':
         if secrets.compare_digest(value.encode(),current.encode()):raise CafeError('Choose a different password')
         # Matches the login service's existing account-wide credential storage contract.
-        for row in rows:db.session.execute(text('UPDATE password_manager SET password=:value,must_change_password=false WHERE id=:id'),{'value':value,'id':row['id']})
+        stored=password_for_storage(value)
+        for row in rows:db.session.execute(text('UPDATE password_manager SET password=:value,must_change_password=false WHERE id=:id'),{'value':stored,'id':row['id']})
     else:
         if is_pin_in_use(vendor_id,value):raise CafeError('This PIN is already used by a team member',409)
         existing=db.session.execute(text('SELECT id FROM vendor_pins WHERE vendor_id=:vid'+(' FOR UPDATE' if db.engine.dialect.name=='postgresql' else '')),{'vid':vendor_id}).scalar()

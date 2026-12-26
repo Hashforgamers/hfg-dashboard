@@ -12,10 +12,10 @@ services:
       - BOOKING_WS_URL=ws://host.docker.internal:5054      
       - WS_HOST=0.0.0.0
       - WS_PORT=6789
-      - DATABASE_URI=postgresql://neondb_owner:Od9UnVJ2Wvfr@ep-square-star-a8fg370g-pooler.eastus2.azure.neon.tech/neondb?sslmode=require
-      - CLOUDINARY_CLOUD_NAME=dxjjigepf
-      - CLOUDINARY_API_KEY=181315914336585
-      - CLOUDINARY_API_SECRET=DpUMsRVIpXZ4P3pu63cb-jJGwXA
+      - DATABASE_URI=${DATABASE_URI:?Set DATABASE_URI in .env}
+      - CLOUDINARY_CLOUD_NAME=${CLOUDINARY_CLOUD_NAME:?Set CLOUDINARY_CLOUD_NAME in .env}
+      - CLOUDINARY_API_KEY=${CLOUDINARY_API_KEY:?Set CLOUDINARY_API_KEY in .env}
+      - CLOUDINARY_API_SECRET=${CLOUDINARY_API_SECRET:?Set CLOUDINARY_API_SECRET in .env}
       - SOCKETIO_URL=http://socketio:5054
       - BOOKING_SOCKET_URL=<placeholder>
       - BOOKING_BRIDGE_NAMESPACE=<placeholder>
@@ -24,7 +24,7 @@ services:
       - SUBSCRIPTION_DEV_MODE=true
       - SUBSCRIPTION_TEST_PRICE=1
       - SUBSCRIPTION_TEST_DURATION_DAYS=1
-      - JWT_SECRET_KEY=dev
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env}
 
     volumes:
       - .:/app

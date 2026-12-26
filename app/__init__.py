@@ -249,4 +249,7 @@ def create_app():
     register_dashboard_events()
     start_upstream_bridge(app)
 
+    from app.services.observability import install_observability
+    install_observability(app, "hfg-dashboard", db)
+
     return app

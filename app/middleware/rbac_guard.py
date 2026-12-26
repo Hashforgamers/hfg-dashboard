@@ -1,4 +1,5 @@
 import re
+import time
 from flask import current_app, jsonify, request
 from flask_jwt_extended import verify_jwt_in_request, get_jwt
 
@@ -81,6 +82,20 @@ def _extract_vendor_id_from_request(path: str, path_match: re.Match):
     return None
 
 
+_open_route_logged = {}
+
+
+def _log_open_route():
+    """One warning per route every 15 minutes for calls that RBAC_ENFORCEMENT=true would refuse."""
+    rule = f"{request.method} {request.url_rule.rule if request.url_rule else request.path}"
+    now = time.monotonic()
+    if now - _open_route_logged.get(rule, -900) < 900:
+        return
+    _open_route_logged[rule] = now
+    current_app.logger.warning("open_route %s origin=%s client=%s", rule,
+                               request.headers.get("Origin"), request.headers.get("X-Client-Source"))
+
+
 def enforce_rbac_permissions():
     if request.method == "OPTIONS":
         return None
@@ -117,6 +132,7 @@ def enforce_rbac_permissions():
 
     # Backward compatible mode: if no header and enforcement disabled, bypass.
     if not enforcement_enabled and not auth_header:
+        _log_open_route()
         return None
 
     try:

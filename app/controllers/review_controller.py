@@ -9,6 +9,7 @@ from typing import Optional
 from app.extension.extensions import db
 from app.models.cafeReview import CafeReview
 from app.models.user import User
+from app.services.circuit import circuit
 from app.services.websocket_service import socketio
 
 bp_reviews = Blueprint("reviews", __name__, url_prefix="/api/vendor/reviews")
@@ -63,7 +64,8 @@ def _proxy_get(path: str, params: Optional[dict] = None):
         return False, {"error": "REVIEW_SYNC_KEY not configured"}, 503
     url = f"{_user_onboard_base_url()}{path}"
     try:
-        response = requests.get(url, headers=_proxy_headers(), params=params or {}, timeout=8)
+        with circuit(url):
+            response = requests.get(url, headers=_proxy_headers(), params=params or {}, timeout=8)
     except requests.RequestException as exc:
         return False, {"error": f"user-onboard unreachable: {exc}"}, 502
     try:
@@ -79,7 +81,8 @@ def _proxy_patch(path: str, payload: dict):
         return False, {"error": "REVIEW_SYNC_KEY not configured"}, 503
     url = f"{_user_onboard_base_url()}{path}"
     try:
-        response = requests.patch(url, headers=_proxy_headers(), json=payload, timeout=8)
+        with circuit(url):
+            response = requests.patch(url, headers=_proxy_headers(), json=payload, timeout=8)
     except requests.RequestException as exc:
         return False, {"error": f"user-onboard unreachable: {exc}"}, 502
     try:
