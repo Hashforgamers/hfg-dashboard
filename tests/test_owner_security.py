@@ -114,18 +114,15 @@ def test_updated_owner_pin_is_used_by_real_kiosk_validation(security):
 
 
 def test_updated_password_matches_login_verifier(security):
-    import ast
+    import importlib.util
     from pathlib import Path
-    from werkzeug.security import check_password_hash
-    path=Path(__file__).parents[2]/'hfg-login-service/routes/auth_routes.py'
-    tree=ast.parse(path.read_text());fn=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='_verify_password')
-    scope={'check_password_hash':check_password_hash}
-    exec(compile(ast.Module(body=[fn],type_ignores=[]),str(path),'exec'),scope)
+    path=Path(__file__).parents[2]/'hfg-login-service/utils/passwords.py'
+    spec=importlib.util.spec_from_file_location('login_passwords',path);login=importlib.util.module_from_spec(spec);spec.loader.exec_module(login)
     response=change(security,{'kind':'password','current_password':'OldPassword123','new_value':'NewPassword123','confirm_value':'NewPassword123'})
     assert response.status_code==200
     stored=db.session.execute(text('SELECT password FROM password_manager WHERE parent_id=1')).scalar()
-    assert scope['_verify_password'](stored,'NewPassword123')
-    assert not scope['_verify_password'](stored,'OldPassword123')
+    assert login.verify_password(stored,'NewPassword123')
+    assert not login.verify_password(stored,'OldPassword123')
 
 
 def test_cross_cafe_owner_claim_cannot_change_credentials(security):
