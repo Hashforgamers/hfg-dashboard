@@ -6,10 +6,12 @@ from flask import Blueprint, jsonify, current_app, request
 from app.models.package import Package
 from app.models.subscription import Subscription
 from app.services.subscription_service import get_package_price
-from app.services.subscription_commerce import FEATURES, PLAN_VERSION, plan_entitlements, plan_version
+from app.services.subscription_commerce import FEATURES, PLAN_VERSION, included_messages, plan_entitlements, plan_version
 from app.services.pricing_math import money
 from app.extension.extensions import db
 
+
+MAX_PLAN_MESSAGES = 100000
 
 bp_packages = Blueprint('packages', __name__)
 
@@ -51,6 +53,7 @@ def _serialize_package(pkg: Package) -> dict:
         "legacy": bool(features.get("legacy")),
         "shared_stations": bool(features.get("shared_stations")),
         "sort_order": int(features.get("sort_order") or 100),
+        "whatsapp_messages": included_messages(features),
     }
 
 
@@ -181,6 +184,10 @@ def upsert_admin_catalog():
             if 'sort_order' in item:
                 if type(item['sort_order']) is not int or not 0<=item['sort_order']<=1000: raise ValueError('Order must be a whole number from 0 to 1000')
                 f['sort_order']=item['sort_order']
+            if 'whatsapp_messages' in item:
+                if type(item['whatsapp_messages']) is not int or not 0<=item['whatsapp_messages']<=MAX_PLAN_MESSAGES:
+                    raise ValueError('WhatsApp messages must be a whole number from 0 to 100000')
+                f['whatsapp_messages']=item['whatsapp_messages']
             if f.get('shared_stations') and plan_version(f)<PLAN_VERSION: raise ValueError('Older plans cannot share one station limit; create a new plan instead')
             entitlements=item.get('entitlements',plan_entitlements(f))
             if not isinstance(entitlements,list) or any(not isinstance(v,str) or v not in FEATURES for v in entitlements):
