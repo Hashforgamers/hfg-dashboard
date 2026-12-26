@@ -48,7 +48,7 @@ from .models.priceAndCost import PriceAndCost
 from .models.slot import Slot
 from .models.user import User
 from .models.additionalDetails import AdditionalDetails
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 from collections import defaultdict
 from sqlalchemy import and_
 from sqlalchemy.exc import SQLAlchemyError
@@ -1765,10 +1765,9 @@ def get_device_for_console_type(gameid, vendor_id):
 
         # ✅ Format the response
         devices = []
+        # Every row is for the requested console type, so one lookup is enough.
+        game = AvailableGame.query.filter_by(id=game_id_int).first() if result else None
         for row in result:
-            # Fetch the related AvailableGame instance by game_id
-            game = AvailableGame.query.filter_by(id=row.game_id).first()
-            
             devices.append({
                 "consoleId": row.console_id,
                 "consoleModelNumber": row.model_number,
@@ -4710,7 +4709,11 @@ def get_master_stats():
 # List categories with menus for vendor
 @dashboard_service.route('/vendor/<int:vendor_id>/extras/categories', methods=['GET'])
 def list_categories_with_menus(vendor_id):
-    categories = ExtraServiceCategory.query.filter_by(vendor_id=vendor_id, is_active=True).all()
+    categories = (
+        ExtraServiceCategory.query.filter_by(vendor_id=vendor_id, is_active=True)
+        .options(selectinload(ExtraServiceCategory.menus))
+        .all()
+    )
     result = []
     for cat in categories:
         menus = [
