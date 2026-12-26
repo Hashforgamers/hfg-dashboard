@@ -146,6 +146,8 @@ def create_app():
     Migrate(app, db)
     socketio.init_app(app, cors_allowed_origins=app.config.get("CORS_ALLOWED_ORIGINS", "*"),
                      message_queue=os.getenv("SOCKETIO_MESSAGE_QUEUE_URL") or os.getenv("REDIS_URL") or None)
+    from app.services.sealed_websocket import install_sealed_websocket
+    install_sealed_websocket(socketio)
 
     # Force model mapper registration order for relationship string references.
     from app.models.bookingSquadMember import BookingSquadMember  # noqa: F401
