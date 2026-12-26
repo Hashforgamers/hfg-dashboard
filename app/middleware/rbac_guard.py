@@ -61,6 +61,8 @@ RBAC_ROUTE_RULES = [
     ("POST", r"^/api/vendor/(?P<vendor_id>\d+)/bank-details$", "account.manage"),
     ("PUT", r"^/api/vendor/(?P<vendor_id>\d+)/bank-details$", "account.manage"),
     ("PATCH", r"^/api/vendor/(?P<vendor_id>\d+)/business-details$", "account.manage"),
+    ("GET", r"^/api/vendor/(?P<vendor_id>\d+)/public-profile$", CAFE_MEMBER),
+    ("PUT", r"^/api/vendor/(?P<vendor_id>\d+)/public-profile$", "account.manage"),
     ("GET", r"^/api/vendor/(?P<vendor_id>\d+)/notification-preferences$", "account.manage"),
     ("PUT", r"^/api/vendor/(?P<vendor_id>\d+)/notification-preferences$", "account.manage"),
     ("GET", r"^/api/vendor/(?P<vendor_id>\d+)/settlements/summary$", "transactions.view"),
@@ -80,7 +82,7 @@ RBAC_ROUTE_RULES = [
 # until that switch is on, because dashboards left open since before 2026-12 send none.
 ALWAYS_SIGNED_IN = re.compile(
     r"^/api/(transactionReport/\d+/|vendor/\d+/(bank-details|payouts|settlements|payment-methods/stats|knowYourGamer"
-    r"|tax-profile|notification-preferences|business-details|update-profile-image|delete-profile-image)(/|$))"
+    r"|tax-profile|notification-preferences|business-details|public-profile|update-profile-image|delete-profile-image)(/|$))"
 )
 
 
