@@ -416,27 +416,32 @@ def _safe(fn):
         return None
 
 
+def _window(days, back=0):
+    """Meta's day window: the last `days` days, or the same length `back` periods earlier."""
+    until = int(time.time()) - back * days * 86400
+    return {'period': 'day', 'since': until - days * 86400, 'until': until}
+
+
+def follows(vendor_id, days):
+    data = call(vendor_id, 'GET', '{ig}/insights', me=True, params=dict(
+        _window(days), metric='follows_and_unfollows', metric_type='total_value', breakdown='follow_type'))
+    out = {}
+    for item in data.get('data', []):
+        for breakdown in (item.get('total_value') or {}).get('breakdowns', []):
+            for result in breakdown.get('results', []):
+                key = (result.get('dimension_values') or [''])[0]
+                out[{'FOLLOWER': 'followed', 'NON_FOLLOWER': 'unfollowed'}.get(key, key.lower())] = result.get('value')
+    return out
+
+
 def insights(vendor_id, days):
     days = 7 if int(days or 7) <= 7 else 28
-    until = int(time.time())
-    since = until - days * 86400
-    window = {'period': 'day', 'since': since, 'until': until}
+    window = _window(days)
 
-    def totals():
+    def totals(back=0):
         data = call(vendor_id, 'GET', '{ig}/insights', me=True, params=dict(
-            window, metric='reach,views,accounts_engaged,total_interactions,profile_links_taps', metric_type='total_value'))
+            _window(days, back), metric='reach,views,accounts_engaged,total_interactions,profile_links_taps', metric_type='total_value'))
         return {item.get('name'): _total(item) for item in data.get('data', [])}
-
-    def follows():
-        data = call(vendor_id, 'GET', '{ig}/insights', me=True, params=dict(
-            window, metric='follows_and_unfollows', metric_type='total_value', breakdown='follow_type'))
-        out = {}
-        for item in data.get('data', []):
-            for breakdown in (item.get('total_value') or {}).get('breakdowns', []):
-                for result in breakdown.get('results', []):
-                    key = (result.get('dimension_values') or [''])[0]
-                    out[{'FOLLOWER': 'followed', 'NON_FOLLOWER': 'unfollowed'}.get(key, key.lower())] = result.get('value')
-        return out
 
     def reach_daily():
         data = call(vendor_id, 'GET', '{ig}/insights', me=True, params=dict(window, metric='reach', metric_type='time_series'))
@@ -461,7 +466,8 @@ def insights(vendor_id, days):
     return {
         'days': days,
         'totals': _safe(totals) or {},
-        'follows': _safe(follows),
+        'previous': _safe(lambda: totals(1)) or {},
+        'follows': _safe(lambda: follows(vendor_id, days)),
         'reach_daily': _safe(reach_daily) or [],
         'audience': {kind: _safe(lambda kind=kind: audience(kind)) for kind in ('city', 'age', 'gender')},
     }

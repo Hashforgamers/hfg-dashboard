@@ -7,6 +7,7 @@ import jwt
 from flask import Blueprint, current_app, jsonify, request
 from flask.cli import with_appcontext
 
+from app.services import instagram_growth as growth
 from app.services import instagram_service as ig
 from app.services.kiosk_security import KioskError, bearer_token, check_scope, vendor_identity
 
@@ -95,6 +96,12 @@ def delete_connection(vendor_id):
 def get_insights(vendor_id):
     _actor(vendor_id)
     return _ok(ig.insights(vendor_id, request.args.get('days', 7, type=int)))
+
+
+@bp_instagram.get('/growth')
+def get_growth(vendor_id):
+    _actor(vendor_id)
+    return _ok(growth.growth(vendor_id, request.args.get('days', 7, type=int)))
 
 
 @bp_instagram.get('/media')
@@ -195,7 +202,10 @@ def post_create(vendor_id):
 @bp_instagram.get('/posts/<post_id>')
 def get_post(vendor_id, post_id):
     _actor(vendor_id)
-    return _ok(ig.advance_post(vendor_id, post_id))
+    result = ig.advance_post(vendor_id, post_id)
+    if result['status'] == 'published':
+        growth.forget(vendor_id)
+    return _ok(result)
 
 
 @bp_instagram.get('/quota')
@@ -211,7 +221,24 @@ def refresh_tokens_command():
     click.echo(ig.refresh_due_tokens())
 
 
+# Anyone can tap a cafe's Instagram link, so this one route takes no login. It only adds to that
+# cafe's tap count (once per visitor a day, capped) and answers the same whether or not it counted.
+bp_instagram_link = Blueprint('instagram_link', __name__)
+
+
+@bp_instagram_link.post('/api/public/instagram-link/<int:vendor_id>/taps')
+def post_link_tap(vendor_id):
+    body = _body()
+    try:
+        growth.record_tap(vendor_id, body.get('source'), body.get('visitor'))
+    except Exception:  # noqa: BLE001 - counting must never get in a customer's way
+        growth.db.session.rollback()
+        current_app.logger.warning('Instagram link tap not counted for vendor %s', vendor_id)
+    return '', 204
+
+
 def register_instagram(app):
     app.register_blueprint(bp_instagram)
+    app.register_blueprint(bp_instagram_link)
     app.cli.add_command(refresh_tokens_command)
     ig.start_refresh_worker(app)
