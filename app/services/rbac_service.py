@@ -356,7 +356,8 @@ def claim_vendor_id(claims: dict) -> Optional[int]:
             pass
 
     sub = claims.get("sub")
-    if isinstance(sub, dict) and sub.get("id") is not None:
+    # Gamer logins are signed with the same key: {"id": <user id>, "type": "user"} is not a cafe.
+    if isinstance(sub, dict) and sub.get("type") == "vendor" and sub.get("id") is not None:
         try:
             return int(sub["id"])
         except (TypeError, ValueError):
