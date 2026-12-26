@@ -172,6 +172,8 @@ def create_app():
 
     # Register blueprints
     app.register_blueprint(dashboard_service, url_prefix="/api")
+    from app.controllers.cafe_public_profile_controller import bp_cafe_public_profile
+    app.register_blueprint(bp_cafe_public_profile)
     from app.controllers.subscription_commerce_controller import bp_commerce
     app.register_blueprint(bp_commerce)
     app.register_blueprint(bp_packages, url_prefix='/api/packages')
