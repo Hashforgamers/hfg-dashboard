@@ -78,6 +78,10 @@ class FakeMeta:
             return FakeResponse(200, {'id': '5010'})
         if path == '5002' and method in ('POST', 'DELETE'):
             return FakeResponse(200, {'success': True})
+        if path == '1789/stories':
+            return FakeResponse(200, {'data': []})
+        if path in ('901/insights', '902/insights'):
+            return FakeResponse(200, {'data': [{'name': 'reach', 'values': [{'value': 100}]}]})
         if path == '1789/insights':
             metric = params['metric']
             if metric == 'follower_demographics':
@@ -140,7 +144,15 @@ def env(monkeypatch):
         return module
 
     load('app.services.kiosk_security', 'app/services/kiosk_security.py')
+    load('app.services.demo_mode', 'app/services/demo_mode.py')
     service = load('app.services.instagram_service', 'app/services/instagram_service.py')
+    # Growth reads the cafe's habits from owner analytics; most tests here have none.
+    analytics = types.ModuleType('app.services.owner_analytics')
+    analytics.analytics = lambda vendor_id, days: {}
+    analytics._inr = lambda value: f'₹{int(value):,}'
+    monkeypatch.setitem(sys.modules, analytics.__name__, analytics)
+    sys.modules['app.services'].owner_analytics = analytics
+    growth = load('app.services.instagram_growth', 'app/services/instagram_growth.py')
     controller = load('app.controllers.instagram_controller', 'app/controllers/instagram_controller.py')
     controller.register_instagram(app)
     meta = FakeMeta()
@@ -162,8 +174,9 @@ def env(monkeypatch):
         db.session.execute(text('CREATE TABLE vendors(id integer primary key); INSERT INTO vendors VALUES (1),(2)'))
         db.session.execute(text((ROOT / 'sql/20261212_instagram.sql').read_text()))
         db.session.execute(text((ROOT / 'sql/20261214_instagram_post_steps.sql').read_text()))
+        db.session.execute(text((ROOT / 'sql/20261229_instagram_link_taps.sql').read_text()))
         db.session.commit()
-        yield SimpleNamespace(app=app, db=db, client=app.test_client(), meta=meta, service=service, uploads=uploads)
+        yield SimpleNamespace(app=app, db=db, client=app.test_client(), meta=meta, service=service, uploads=uploads, growth=growth)
         db.session.rollback()
         db.session.execute(text(f'DROP SCHEMA {schema} CASCADE'))
         db.session.commit()
