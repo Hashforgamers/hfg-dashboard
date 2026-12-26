@@ -10,6 +10,7 @@ rupees (float), times are cafe-local (IST).
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time as _time
@@ -19,7 +20,9 @@ from datetime import date, datetime, time, timedelta
 from sqlalchemy import text
 
 from app.extension.extensions import db
+from app.services import owner_analytics_reports as reports
 
+logger = logging.getLogger(__name__)
 IST_OFFSET = timedelta(hours=5, minutes=30)
 ALLOWED_DAYS = (7, 14, 30, 60, 90, 180)
 DEAD_SESSION_STATES = {"cancelled", "canceled", "rejected", "discarded", "no_show", "verification_failed"}
@@ -176,7 +179,8 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
     txns = [dict(r._mapping) for r in db.session.execute(text("""
         SELECT t.id, t.user_id, t.booking_id, t.booking_date, t.booking_time, t.amount,
                COALESCE(t.meals_amount, 0) AS meals_amount, t.source_channel, t.mode_of_payment,
-               t.booking_type, b.game_id
+               t.booking_type, t.booked_date, t.original_amount, t.discounted_amount, t.user_name,
+               t.initiated_by_staff_name AS staff_name, b.game_id, b.status AS booking_status
         FROM transactions t
         LEFT JOIN bookings b ON b.id = t.booking_id
         WHERE t.vendor_id = :v AND t.booking_date BETWEEN :f AND :t
@@ -186,9 +190,11 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
         SELECT t.user_id, MIN(t.booking_date) AS first_date, MAX(t.booking_date) AS last_date,
                COUNT(DISTINCT t.booking_date) AS visit_days, COALESCE(SUM(t.amount), 0) AS lifetime
         FROM transactions t
+        LEFT JOIN bookings b ON b.id = t.booking_id
         WHERE t.vendor_id = :v AND t.user_id IS NOT NULL
+          AND NOT (lower(COALESCE(b.status, '')) = ANY(CAST(:dead AS text[])))
         GROUP BY t.user_id
-    """), {"v": vendor_id})]
+    """), {"v": vendor_id, "dead": sorted(reports.DEAD_BOOKING_STATES)})]
 
     first_channel = {}
     for r in db.session.execute(text("""
@@ -204,7 +210,7 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
         utc_from = datetime.combine(prev_start, time.min) - IST_OFFSET
         utc_to = datetime.combine(end + timedelta(days=1), time.min) - IST_OFFSET
         ledger = [dict(r._mapping) for r in db.session.execute(text("""
-            SELECT kind, amount, created_at, user_id FROM cafe_wallet_ledger
+            SELECT kind, amount, created_at, user_id, actor_id, actor_name FROM cafe_wallet_ledger
             WHERE vendor_id = :v AND kind IN ('session_collection', 'food_collection')
               AND created_at >= :f AND created_at < :t AND amount <> 0
         """), {"v": vendor_id, "f": utc_from, "t": utc_to})]
@@ -275,6 +281,89 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
         "consoles": consoles, "games": games, "game_prices": game_prices, "sessions": sessions, "food": food,
         "opening": timing.opening_time if timing else None, "closing": timing.closing_time if timing else None,
         "users": users, "reviews": reviews, "active_passes": active_passes, "active_offers": active_offers,
+        "now_hour": _now_hour(), **_load_reports(vendor_id, today),
+    }
+
+
+def _now_hour():
+    now = datetime.utcnow() + IST_OFFSET
+    return now.hour + now.minute / 60.0
+
+
+def _optional(sql, params, *tables):
+    """Rows of a report that is nice to have: a cafe database without the table simply has none."""
+    try:
+        with db.session.begin_nested():
+            if not all(_exists(t) for t in tables):
+                return []
+            return [dict(r._mapping) for r in db.session.execute(text(sql), params)]
+    except Exception:
+        logger.warning("owner analytics: skipped a report", exc_info=True)
+        return []
+
+
+# Transactions are stamped in UTC, except imported history which is already cafe-local.
+_LOCAL_STAMP = """((t.booking_date + COALESCE(t.booking_time, TIME '00:00'))
+    + CASE WHEN t.source_channel = 'excel_import' THEN INTERVAL '0' ELSE INTERVAL '5 hours 30 minutes' END)"""
+
+
+def _load_reports(vendor_id, today):
+    """Rows for the pulse and the money, food and gamer reports, which look past the selected period."""
+    dead = sorted(reports.DEAD_BOOKING_STATES)
+    trend_from, log_from = today - timedelta(days=reports.TREND_DAYS), today - timedelta(days=reports.VISIT_LOG_DAYS)
+    trend = defaultdict(float)
+    for r in _optional(f"""
+            SELECT CAST({_LOCAL_STAMP} AS date) AS day, CAST(EXTRACT(HOUR FROM {_LOCAL_STAMP}) AS int) AS hour, SUM(t.amount) AS amount
+            FROM transactions t WHERE t.vendor_id = :v AND t.booking_date >= :f GROUP BY 1, 2
+            """, {"v": vendor_id, "f": trend_from}, "transactions"):
+        trend[(r["day"], r["hour"])] += float(r["amount"] or 0)
+    for r in _optional("""
+            SELECT CAST(created_at + INTERVAL '5 hours 30 minutes' AS date) AS day,
+                   CAST(EXTRACT(HOUR FROM created_at + INTERVAL '5 hours 30 minutes') AS int) AS hour, SUM(amount) AS paise
+            FROM cafe_wallet_ledger WHERE vendor_id = :v AND created_at >= :f
+              AND kind IN ('session_collection', 'food_collection') GROUP BY 1, 2
+            """, {"v": vendor_id, "f": trend_from}, "cafe_wallet_ledger"):
+        trend[(r["day"], r["hour"])] += float(r["paise"] or 0) / 100.0
+    return {
+        "trend": dict(trend),
+        "visit_log": _optional(f"""
+            SELECT DISTINCT t.user_id, CAST({_LOCAL_STAMP} AS date) AS day
+            FROM transactions t LEFT JOIN bookings b ON b.id = t.booking_id
+            WHERE t.vendor_id = :v AND t.user_id IS NOT NULL AND t.booking_date >= :f
+              AND NOT (lower(COALESCE(b.status, '')) = ANY(CAST(:dead AS text[])))
+            """, {"v": vendor_id, "f": log_from, "dead": dead}, "transactions"),
+        # Bills for play that is already over and still not paid. Money Hash collects online and
+        # gamer credit (its own balance below) are not the desk's to chase.
+        "dues": _optional("""
+            SELECT t.user_id, t.user_name AS name, SUM(t.amount) AS amount, MIN(t.booked_date) AS since
+            FROM transactions t LEFT JOIN bookings b ON b.id = t.booking_id
+            WHERE t.vendor_id = :v AND t.amount > 0 AND t.booked_date >= :f AND t.booked_date < :today
+              AND lower(COALESCE(t.settlement_status, '')) IN ('pending', 'unpaid', 'due')
+              AND lower(COALESCE(t.payment_use_case, '')) NOT IN ('monthly_credit', 'payment_gateway', 'hash_wallet', 'hash_global_pass')
+              AND lower(COALESCE(t.mode_of_payment, '')) NOT IN ('payment_gateway', 'gateway', 'online', 'hash_wallet')
+              AND NOT (lower(COALESCE(b.status, '')) = ANY(CAST(:dead AS text[])))
+            GROUP BY t.user_id, t.user_name
+            """, {"v": vendor_id, "f": today - timedelta(days=90), "today": today, "dead": dead}, "transactions"),
+        "credit": _optional("""
+            SELECT user_id, customer_name AS name, COALESCE(NULLIF(whatsapp_number, ''), phone_number) AS phone, outstanding_amount AS amount
+            FROM monthly_credit_accounts WHERE vendor_id = :v AND is_active AND outstanding_amount > 0
+            """, {"v": vendor_id}, "monthly_credit_accounts"),
+        "desk_food": _optional("""
+            SELECT i->>'name' AS name, CAST(s.created_at AT TIME ZONE 'Asia/Kolkata' AS date) AS date,
+                   SUM(CAST(i->>'quantity' AS numeric)) AS qty, SUM(CAST(i->>'total_price' AS numeric)) AS revenue
+            FROM desk_meal_sales s CROSS JOIN LATERAL jsonb_array_elements(s.items) i
+            WHERE s.vendor_id = :v AND s.created_at >= :f GROUP BY 1, 2
+            """, {"v": vendor_id, "f": today - timedelta(days=2 * max(ALLOWED_DAYS))}, "desk_meal_sales"),
+        "food_returns": _optional("""
+            SELECT item_name AS name, CAST(created_at AT TIME ZONE 'Asia/Kolkata' AS date) AS date,
+                   -SUM(quantity) AS qty, -SUM(bill_reduced + refunded) AS revenue
+            FROM meal_returns WHERE vendor_id = :v AND created_at >= :f GROUP BY 1, 2
+            """, {"v": vendor_id, "f": today - timedelta(days=2 * max(ALLOWED_DAYS))}, "meal_returns"),
+        "passes_ending": _optional("""
+            SELECT up.user_id, cp.name AS pass_name, up.valid_to
+            FROM user_passes up JOIN cafe_passes cp ON cp.id = up.cafe_pass_id
+            WHERE cp.vendor_id = :v AND up.is_active AND up.valid_to BETWEEN :d AND :e ORDER BY up.valid_to
+            """, {"v": vendor_id, "d": today, "e": today + timedelta(days=7)}, "user_passes", "cafe_passes"),
     }
 
 
@@ -312,8 +401,10 @@ def compute(raw: dict) -> dict:
     gamers = {"cur": set(), "prev": set()}
     daily = {start + timedelta(days=i): {"revenue": 0.0, "gaming": 0.0, "fnb": 0.0, "visits": set(), "new": 0}
              for i in range(days)}
-    payment_mix, type_revenue, gamer_spend = Counter(), Counter(), Counter()
-    booking_has_food = {}
+    payment_mix, gamer_spend = Counter(), Counter()
+    type_revenue = {"cur": Counter(), "prev": Counter()}
+    booking_gaming = defaultdict(float)   # booking -> gaming rupees paid in this period
+    food_visits, period_txns, period_ledger = set(), [], []
 
     def bucket(day):
         if start <= day <= end:
@@ -336,26 +427,28 @@ def compute(raw: dict) -> dict:
         p["fnb"] += meals
         p["gaming"] += amount - meals
         uid = txn.get("user_id")
-        if uid is not None:
+        came = uid is not None and not reports.is_dead(txn.get("booking_status"))
+        type_revenue[key][games.get(txn.get("game_id")) or "Other"] += amount - meals
+        if came:
             visits[key].add((uid, stamp.date()))
             gamers[key].add(uid)
         if txn.get("booking_id"):
             bookings[key].add(txn["booking_id"])
-            if meals > 0:
-                booking_has_food[txn["booking_id"]] = True
-            else:
-                booking_has_food.setdefault(txn["booking_id"], False)
         if key == "cur":
             d = daily[stamp.date()]
             d["revenue"] += amount
             d["fnb"] += meals
             d["gaming"] += amount - meals
-            if uid is not None:
+            period_txns.append(dict(txn, day=stamp.date()))
+            if txn.get("booking_id"):
+                booking_gaming[txn["booking_id"]] += amount - meals
+            if came:
                 d["visits"].add(uid)
+                if meals > 0:
+                    food_visits.add((uid, stamp.date()))
+            if uid is not None:
                 gamer_spend[uid] += amount
             payment_mix[str(txn.get("mode_of_payment") or "other").lower()] += amount
-            label = games.get(txn.get("game_id")) or "Other"
-            type_revenue[label] += amount - meals
 
     for entry in raw.get("ledger") or []:
         local = entry["created_at"] + IST_OFFSET
@@ -369,6 +462,9 @@ def compute(raw: dict) -> dict:
         if key == "cur":
             daily[local.date()]["revenue"] += amount
             daily[local.date()][part] += amount
+            period_ledger.append(dict(entry, day=local.date(), rupees=amount))
+            if part == "fnb" and (entry.get("user_id"), local.date()) in visits["cur"]:
+                food_visits.add((entry["user_id"], local.date()))
             if entry.get("user_id") is not None:
                 gamer_spend[entry["user_id"]] += amount
 
@@ -429,11 +525,12 @@ def compute(raw: dict) -> dict:
     weekday_count = Counter((start + timedelta(days=i)).weekday() for i in range(days))
     heat = defaultdict(float)          # (weekday, hour) -> station-hours
     hour_load = defaultdict(float)     # hour -> station-hours
-    station_hours = defaultdict(float)
+    station_hours, station_money = defaultdict(float), defaultdict(float)
+    heat_money = defaultdict(float)    # (weekday, hour) -> gaming rupees
     station_sessions = Counter()
     type_hours, type_sessions = defaultdict(float), Counter()
     prev_hours = 0.0
-    session_lengths = []
+    played = []
     for s in raw.get("sessions") or []:
         if str(s.get("booking_status") or "").lower() in DEAD_SESSION_STATES:
             continue
@@ -444,24 +541,31 @@ def compute(raw: dict) -> dict:
         key = bucket(s["date"])
         if key is None:
             continue
-        total = 0.0
-        for hour, fraction, offset in _session_hours(s["start_time"], s["end_time"]):
-            total += fraction
-            if key == "cur":
-                wd = (s["date"] + timedelta(days=offset)).weekday()
-                heat[(wd, hour)] += fraction
-                hour_load[hour] += fraction
+        pieces = list(_session_hours(s["start_time"], s["end_time"]))
+        total = sum(fraction for _, fraction, _ in pieces)
         if key == "prev":
             prev_hours += total
             continue
-        session_lengths.append(total)
+        earned = booking_gaming.get(s.get("book_id"), 0.0)
+        for hour, fraction, offset in pieces:
+            wd = (s["date"] + timedelta(days=offset)).weekday()
+            heat[(wd, hour)] += fraction
+            heat_money[(wd, hour)] += earned * fraction / total
+            hour_load[hour] += fraction
+        played.append(s)
         console = console_by_id.get(s.get("console_id"))
         if console:
             station_hours[console["id"]] += total
+            station_money[console["id"]] += earned
+        type_hours[games.get(s.get("game_id")) or (console or {}).get("console_type") or "Other"] += total
+
+    # A sitting is one session, however many slots it was booked as.
+    sittings = reports.merge_sessions(played)
+    for s in sittings:
+        console = console_by_id.get(s["console_id"])
+        if console:
             station_sessions[console["id"]] += 1
-        label = games.get(s.get("game_id")) or (console or {}).get("console_type") or "Other"
-        type_hours[label] += total
-        type_sessions[label] += 1
+        type_sessions[games.get(s["game_id"]) or (console or {}).get("console_type") or "Other"] += 1
 
     cur_hours = sum(station_hours.values()) or sum(type_hours.values())
     capacity = station_count * hours_per_day * days
@@ -474,7 +578,8 @@ def compute(raw: dict) -> dict:
         for hour in range(24):
             slots = station_count * weekday_count[wd]
             row.append(_pct(heat[(wd, hour)], slots, 0) if slots and hour in hours_open else None)
-        heatmap.append({"day": WEEKDAYS[wd], "hours": row})
+        heatmap.append({"day": WEEKDAYS[wd], "hours": row, "money": [
+            _round(heat_money[(wd, hour)] / weekday_count[wd]) if weekday_count[wd] and hour in hours_open else None for hour in range(24)]})
 
     by_hour = [{"hour": h, "label": _hour_label(h), "open": h in hours_open,
                 "occupancy": _pct(hour_load[h], station_count * days, 0)} for h in range(24)]
@@ -483,28 +588,31 @@ def compute(raw: dict) -> dict:
     for c in sorted(consoles, key=lambda c: (str(c.get("console_type") or ""), c.get("console_number") or 0)):
         hours = station_hours[c["id"]]
         stations.append({
-            "id": c["id"], "name": f"{str(c.get('console_type') or 'Station').upper()} {c.get('console_number') or ''}".strip(),
+            "id": c["id"], "name": f"{reports.nice_type(c.get('console_type')) or 'Station'} {c.get('console_number') or ''}".strip(),
             "type": c.get("console_type"), "model": c.get("model_number"), "hours": round(hours, 1),
             "sessions": station_sessions[c["id"]], "utilization": _pct(hours, hours_per_day * days),
+            "revenue": _round(station_money[c["id"]]), "per_hour": _round(station_money[c["id"]] / hours) if hours >= 1 else None,
         })
 
     console_types = []
-    for label in sorted(set(type_hours) | set(type_revenue), key=lambda k: -type_revenue.get(k, 0)):
+    for label in sorted(set(type_hours) | set(type_revenue["cur"]), key=lambda k: -type_revenue["cur"].get(k, 0)):
         type_stations = [c for c in consoles if (c.get("console_type") or "").lower() in label.lower()] or []
         cap = max(1, len(type_stations)) * hours_per_day * days
-        console_types.append({"name": label, "revenue": _round(type_revenue.get(label, 0)), "hours": round(type_hours[label], 1),
+        earned = type_revenue["cur"].get(label, 0)
+        console_types.append({"name": label, "label": reports.nice_type(label), "revenue": _round(earned), "hours": round(type_hours[label], 1),
+                              "stations": len(type_stations), "per_hour": _round(earned / type_hours[label]) if type_hours[label] >= 1 else None,
                               "sessions": type_sessions[label], "utilization": _pct(type_hours[label], cap) if type_stations else None})
 
     # ---- food & drinks
     food_items = Counter()
-    food_qty = Counter()
-    for f in raw.get("food") or []:
+    food_qty, food_before = Counter(), Counter()
+    for f in (raw.get("food") or []) + (raw.get("desk_food") or []) + (raw.get("food_returns") or []):
         if start <= f["date"] <= end:
             food_items[f["name"]] += float(f.get("revenue") or 0)
             food_qty[f["name"]] += int(f.get("qty") or 0)
-    cur_bookings = [b for b in bookings["cur"]]
-    with_food = sum(1 for b in cur_bookings if booking_has_food.get(b))
-    attach_rate = _pct(with_food, len(cur_bookings)) if cur_bookings else None
+        elif prev_start <= f["date"] < start:
+            food_before[f["name"]] += int(f.get("qty") or 0)
+    attach_rate = _pct(len(food_visits), len(visits["cur"])) if visits["cur"] else None
 
     cur, prev = periods["cur"], periods["prev"]
     visit_count = len(visits["cur"])
@@ -513,26 +621,43 @@ def compute(raw: dict) -> dict:
         "gaming_revenue": _round(cur["gaming"]), "fnb_revenue": _round(cur["fnb"]),
         "fnb_change": _change(cur["fnb"], prev["fnb"]),
         "visits": visit_count, "visits_change": _change(visit_count, len(visits["prev"])),
-        "bookings": len(bookings["cur"]),
+        "bookings": len(bookings["cur"]), "sessions": len(sittings),
         "gamers": len(gamers["cur"]), "gamers_change": _change(len(gamers["cur"]), len(gamers["prev"])),
         "new_gamers": len(new_ids), "new_gamers_change": _change(len(new_ids), len(prev_new)),
         "returning_gamers": len(returning_ids),
         "avg_spend_per_visit": _round(cur["revenue"] / visit_count) if visit_count else 0,
-        "avg_session_hours": round(sum(session_lengths) / len(session_lengths), 1) if session_lengths else 0,
+        "avg_session_hours": round(sum(s["hours"] for s in sittings) / len(sittings), 1) if sittings else 0,
         "utilization": utilization, "utilization_change": round(utilization - prev_utilization, 1) if prev_hours else None,
         "repeat_rate": repeat_rate, "fnb_attach_rate": attach_rate,
         "lapsed_regulars": len(lapsed), "regulars": len(regulars), "stations": len(consoles),
     }
 
+    # The chart compares each day with the same weekday earlier, so weekends sit on weekends.
+    # Longer periods than the trend reaches back for go without.
+    shift, earlier = 7 * (days // 7), defaultdict(float)
+    for (day, _hour), amount in (raw.get("trend") or {}).items():
+        earlier[day] += amount
+    comparable = days <= 30 and start - timedelta(days=shift) >= today - timedelta(days=reports.TREND_DAYS)
+
     series = [{"date": d.isoformat(), "label": d.strftime("%d %b"), "weekday": WEEKDAYS[d.weekday()],
                "revenue": _round(v["revenue"]), "gaming": _round(v["gaming"]), "fnb": _round(v["fnb"]),
-               "visits": len(v["visits"]), "new_gamers": v["new"]} for d, v in sorted(daily.items())]
+               "visits": len(v["visits"]), "new_gamers": v["new"],
+               "previous": _round(earlier[d - timedelta(days=shift)]) if comparable else None} for d, v in sorted(daily.items())]
 
     weekday_revenue = defaultdict(float)
     for d, v in daily.items():
         weekday_revenue[d.weekday()] += v["revenue"]
     by_weekday = [{"day": WEEKDAYS[wd], "avg_revenue": _round(weekday_revenue[wd] / weekday_count[wd]) if weekday_count[wd] else 0}
                   for wd in range(7)]
+
+    # ---- the deeper reports
+    parts = {key: {**{reports.nice_type(n): v for n, v in type_revenue[key].items()}, "Food & drinks": periods[key]["fnb"]} for key in periods}
+    ends = [{"user_id": p["user_id"], "name": (users.get(p["user_id"]) or {}).get("name") or f"Gamer {p['user_id']}",
+             "phone": (users.get(p["user_id"]) or {}).get("phone"), "pass_name": p["pass_name"],
+             "days_left": (p["valid_to"] - today).days} for p in raw.get("passes_ending") or []]
+    once, once_total = reports.first_timers(list(history.values()), users, today)
+    busiest, quietest = reports.windows(heatmap, {k: v / weekday_count[k[0]] for k, v in heat_money.items() if weekday_count[k[0]]})
+    hour_value = cur["gaming"] / cur_hours if cur_hours >= 5 and cur["gaming"] > 0 else None
 
     result = {
         "period": {"days": days, "from": start.isoformat(), "to": end.isoformat(),
@@ -552,17 +677,37 @@ def compute(raw: dict) -> dict:
             "acquisition": [{"channel": k, "gamers": v} for k, v in acquisition.most_common()],
             "top": top_gamers, "lapsed": lapsed[:25], "lapsed_total": len(lapsed),
             "repeat_rate": repeat_rate, "repeat_cohort": len(cohort),
+            "cohorts": reports.cohorts(list(history.values()), raw.get("visit_log") or [], today),
+            "habits": reports.habits(list(history.values()), raw.get("visit_log") or [], today),
+            "segments": reports.segments(list(history.values()), today, {g["user_id"] for g in lapsed}),
+            "concentration": reports.concentration(gamer_spend),
+            "first_timers": once, "first_timers_total": once_total, "passes_ending": ends[:25],
             "regular_monthly_spend": regular_monthly_spend,
         },
         "fnb": {
             "revenue": _round(cur["fnb"]), "attach_rate": attach_rate,
-            "top_items": [{"name": k, "revenue": _round(v), "qty": food_qty[k]} for k, v in food_items.most_common(8)],
+            "per_visit": _round(cur["fnb"] / visit_count) if visit_count else 0,
+            "visits_with_food": len(food_visits),
+            "top_items": [{"name": k, "revenue": _round(v), "qty": food_qty[k], "qty_before": food_before[k]} for k, v in food_items.most_common(8) if food_qty[k] > 0],
+        },
+        "pulse": reports.pulse(raw.get("trend") or {}, today, raw.get("now_hour") or 0),
+        "drivers": reports.drivers({"revenue": cur["revenue"], "visits": visit_count, "parts": parts["cur"]},
+                                   {"revenue": prev["revenue"], "visits": len(visits["prev"]), "parts": parts["prev"]}),
+        "money": reports.money(period_txns, period_ledger, raw.get("dues") or [], raw.get("credit") or [], users, today),
+        "session_lengths": reports.session_lengths(sittings),
+        "hours": {
+            "value_per_hour": None if hour_value is None else _round(hour_value),
+            # What filling one more hour in a hundred would bring in 30 days.
+            "one_percent_worth": None if hour_value is None else _round(hour_value * station_count * hours_per_day * 30 / 100),
+            "busiest": busiest, "quietest": quietest if utilization >= 8 else [],
         },
         "payment_mix": [{"method": k, "amount": _round(v)} for k, v in payment_mix.most_common() if v],
         "reviews": raw.get("reviews"),
         "setup": {"active_passes": raw.get("active_passes"), "active_offers": raw.get("active_offers")},
         "price_list": raw.get("game_prices") or [],
     }
+    result["hours"]["busiest"] = [_window(result, w) for w in result["hours"]["busiest"]]
+    result["hours"]["quietest"] = [_window(result, w, offer=True) for w in result["hours"]["quietest"]]
     result["insights"] = build_insights(result)
     result["plays"] = build_plays(result)
     return result
@@ -604,6 +749,15 @@ def _quiet_block(result, length=3, min_start=None, max_start=None):
                 cand = (sum(window) / length, wd, h, h + length)
                 best = cand if best is None or cand < best else best
     return best
+
+
+def _window(result, block, length=3, offer=False):
+    wd, start, occupancy, earned = block
+    span = _span_label(start, start + length)
+    return {"day": reports.WEEKDAY_NAMES[wd], "window": span, "occupancy": _round(occupancy), "revenue": _round(earned),
+            "action": offer_action(result, f"Happy hour {WEEKDAYS[wd]} {span}",
+                                   "Discounted play in a quiet window. Created from Hash insights.",
+                                   weekday=wd, start_hour=start, end_hour=start + length) if offer else None}
 
 
 def _round_to(value, step=50, floor=0):
@@ -665,12 +819,43 @@ def build_insights(result):
                     "owner_only": money, "priority": priority, "action": action})
 
     days = result["period"]["days"]
+    moved = result["drivers"]
     if k["revenue_change"] is not None:
         up = k["revenue_change"] >= 0
+        reason = ""
+        if moved:
+            by_visits = abs(moved["from_visits"]) >= abs(moved["from_spend"])
+            reason = (f" Mostly because of {'more' if moved['from_visits'] > 0 else 'fewer'} visits ({moved['visits_before']} → {moved['visits']})." if by_visits
+                      else f" Mostly because gamers spent {'more' if moved['from_spend'] > 0 else 'less'} per visit ({_inr(moved['spend_before'])} → {_inr(moved['spend'])}).")
         add("overview", "good" if up else "warn",
             f"Sales {'up' if up else 'down'} {abs(k['revenue_change']):.0f}% vs the previous {days} days",
-            f"{_inr(k['revenue'])} in the last {days} days, {_inr(k['avg_spend_per_visit'])} per visit on average.",
+            f"{_inr(k['revenue'])} in the last {days} days, {_inr(k['avg_spend_per_visit'])} per visit on average.{reason}",
             "/analytics", money=True, priority=90 if not up else 60)
+    owed = result["money"]["to_collect"]
+    if owed["total"] > 0:
+        add("overview", "warn", f"{_inr(owed['total'])} still to collect",
+            f"{owed['gamers']} gamer{'s' if owed['gamers'] != 1 else ''} played and {'have' if owed['gamers'] != 1 else 'has'} not paid yet. "
+            "A reminder on the same day works best.", "/analytics?tab=money", money=True, priority=92)
+    no_show = result["money"]["lost"]["no_show"]
+    if no_show["bookings"] >= 3:
+        add("overview", "warn", f"{no_show['bookings']} bookings were no-shows",
+            f"About {_inr(no_show['value'])} of play that held a station for nobody. Call ahead, or ask for payment while booking.",
+            "/analytics?tab=money", money=True, priority=78)
+    given = result["money"]["discounts"]
+    if given["share"] >= 10 and given["total"] >= 500:
+        add("overview", "tip", f"{given['share']:.0f}% of your sales went in discounts",
+            f"{_inr(given['total'])} given away in {days} days. See who gave it and check it was planned.",
+            "/analytics?tab=money", money=True, priority=74)
+    waiting = result["gamers"]["first_timers_total"]
+    if waiting >= 3:
+        soon = result["gamers"]["habits"]["days_to_second_visit"]
+        add("gamers", "tip", f"{waiting} new gamers came once and haven't returned",
+            (f"Those who do return usually come within {soon} day{'s' if soon != 1 else ''}. " if soon else "The first month decides if they become regulars. ")
+            + "A short message now is worth it.", "/analytics?tab=gamers", priority=77)
+    ending = result["gamers"]["passes_ending"]
+    if ending:
+        add("passes", "tip", f"{len(ending)} pass{'es end' if len(ending) != 1 else ' ends'} this week",
+            "Remind them to renew before it runs out.", "/analytics?tab=gamers", priority=83)
     peak, quiet = _peak_and_quiet(result)
     quiet_offer = None
     if quiet:
@@ -683,7 +868,7 @@ def build_insights(result):
             "Your busiest hour. Gamers may be turned away then; a small peak-time price can lift earnings without losing them.",
             "/console-pricing", priority=70)
     if k["stations"] and k["utilization"] < 8 and days >= 7:
-        add("stations", "warn", f"Stations are only {k['utilization']:.0f}% busy overall",
+        add("stations", "warn", f"Stations are {'only ' + format(k['utilization'], '.0f') if k['utilization'] >= 1 else 'less than 1'}% busy overall",
             f"Across open hours in the last {days} days. Getting new gamers in is the biggest lever right now.",
             "/analytics?tab=growth", priority=86, action=quiet_offer)
     elif quiet and quiet[0] <= 25:
@@ -715,18 +900,18 @@ def build_insights(result):
         add("gamers", "good" if up else "tip",
             f"{k['new_gamers']} new gamers ({'+' if up else ''}{k['new_gamers_change']:.0f}%)",
             "New faces vs the previous period.", "/know-your-gamers", priority=55)
-    if k["fnb_attach_rate"] is not None and k["bookings"] >= 10:
+    if k["fnb_attach_rate"] is not None and k["visits"] >= 10:
         if k["fnb_attach_rate"] < 20:
             item = (result["fnb"]["top_items"] or [{}])[0].get("name")
-            add("fnb", "tip", f"Only {k['fnb_attach_rate']:.0f}% of sessions include food or drinks",
+            add("fnb", "tip", f"Only {k['fnb_attach_rate']:.0f}% of visits include food or drinks" if k["fnb_attach_rate"] else "Nobody is buying food or drinks",
                 f"Offer a session + {item} combo at the desk." if item else "Add a snack combo and show it at check-in.",
                 "/manage-extraservice", priority=60)
         else:
-            add("fnb", "good", f"{k['fnb_attach_rate']:.0f}% of sessions add food or drinks",
+            add("fnb", "good", f"{k['fnb_attach_rate']:.0f}% of visits add food or drinks",
                 f"{_inr(k['fnb_revenue'])} from food & drinks this period.", "/manage-extraservice", money=True, priority=40)
     reviews = result.get("reviews") or {}
     if reviews and reviews.get("total", 0) < 10:
-        add("reviews", "tip", f"Only {reviews.get('total', 0)} review{'' if reviews.get('total', 0) == 1 else 's'} so far",
+        add("reviews", "tip", f"Only {reviews['total']} review{'' if reviews['total'] == 1 else 's'} so far" if reviews.get("total") else "No reviews yet",
             "Gamers pick cafes with more reviews. Ask regulars to rate you in the Hash app after a good session.", "/reviews", priority=50)
     elif reviews and reviews.get("average", 0) and reviews["average"] < 4:
         add("reviews", "warn", f"Average rating is {reviews['average']:.1f}",
@@ -743,8 +928,9 @@ def build_insights(result):
     top_types = [t for t in result["console_types"] if t["hours"]]
     if len(top_types) >= 2:
         best = max(top_types, key=lambda t: t["revenue"])
-        add("stations", "info", f"{best['name']} earns the most",
-            f"{_inr(best['revenue'])} from {best['sessions']} sessions this period.", "/gaming", money=True, priority=35)
+        add("stations", "info", f"{best['label']} earns the most",
+            f"{_inr(best['revenue'])} from {best['sessions']} session{'s' if best['sessions'] != 1 else ''} this period."
+            + (f" That is {_inr(best['per_hour'])} for every hour played." if best["per_hour"] else ""), "/gaming", money=True, priority=35)
     out.sort(key=lambda i: -i["priority"])
     return out
 
@@ -834,7 +1020,7 @@ def build_plays(result):
           "Ask staff to mention it to every regular at check-in."],
          "Create an offer", "/console-pricing", score=60, action=squad_offer)
     play("tournament", ["new", "return"], "Host a small monthly tournament",
-         (f"{max(result['console_types'], key=lambda t: t['sessions'])['name']} is your most played setup."
+         (f"{max(result['console_types'], key=lambda t: t['sessions'])['label']} is your most played setup."
           if result["console_types"] else "Tournaments bring groups who then return for practice."),
          ["Pick one popular game and a quiet weekend afternoon.",
           "Keep the entry fee low and the prize simple (free hours or a pass).",
@@ -895,19 +1081,19 @@ def build_plays(result):
     idle_types = [t for t in used if t["utilization"] < 10 and best_use >= max(10, 2 * t["utilization"])]
     if idle_types:
         t = min(idle_types, key=lambda t: t["utilization"])
-        play("underused", ["quiet"], f"Promote your {t['name']} setup",
-             f"{t['name']} is only {t['utilization']:.0f}% used.",
+        play("underused", ["quiet"], f"Promote your {t['label']} setup",
+             f"{t['label']} is only {t['utilization']:.0f}% used.",
              ["Add popular titles for it in the Game Library.", "Run a launch-week offer just for this setup."],
              "Open game library", "/games", score=55,
-             action=offer_action(result, f"{t['name']} launch week"[:100],
-                                 f"7 days of discounted {t['name']} play. Created from Hash insights.",
+             action=offer_action(result, f"{t['label']} launch week"[:100],
+                                 f"7 days of discounted {t['label']} play. Created from Hash insights.",
                                  days=7, discount_pct=20, game_names=[t["name"]]))
 
     # Spend per visit
     fnb_rate = result["fnb"]["attach_rate"]
     item = (result["fnb"]["top_items"] or [{}])[0].get("name")
     play("combo", ["spend"], f"Sell a session + {item or 'snack'} combo",
-         (f"Only {fnb_rate:.0f}% of sessions add food or drinks." if fnb_rate is not None else "Food is the easiest add-on at the desk."),
+         (f"Only {fnb_rate:.0f}% of visits add food or drinks." if fnb_rate is not None else "Food is the easiest add-on at the desk."),
          ["Create a combo price slightly below buying both separately.",
           "Mention it at check-in: 'Want the combo for ₹X?'",
           "Keep the top item always in stock."],
