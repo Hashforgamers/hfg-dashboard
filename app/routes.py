@@ -4584,6 +4584,15 @@ def get_your_gamers_stats(vendor_id):
 
 @dashboard_service.route('/vendor/master', methods=['GET'])
 def get_master_stats():
+    from flask_jwt_extended import get_jwt, verify_jwt_in_request
+    from app.services.rbac_service import claim_vendor_id, claims_permissions
+
+    try:
+        verify_jwt_in_request()
+        claims = get_jwt() or {}
+    except Exception:
+        return jsonify({"error": "Authorization required"}), 401
+
     email = request.args.get("email_id", type=str)
 
     if not email:
@@ -4600,6 +4609,11 @@ def get_master_stats():
 
     if not vendor_ids:
         return jsonify({"error": "No vendors linked to this account"}), 404
+
+    # Totals of every cafe on the account: only its owner, signed in at one of those cafes.
+    claim_vid = claim_vendor_id(claims)
+    if claim_vid not in vendor_ids or "account.manage" not in claims_permissions(claims, claim_vid):
+        return jsonify({"error": "Forbidden"}), 403
 
     def get_date_range(period):
         today = datetime.utcnow().date()
@@ -4962,6 +4976,11 @@ def list_pass_types():
 
 @dashboard_service.route('/pass_types', methods=['POST'])
 def add_pass_type():
+    from app.controllers.delay_strikes_controller import require_admin_key
+    refusal = require_admin_key()
+    if refusal:
+        return refusal
+
     data = request.get_json()
 
     if not data:
@@ -5148,9 +5167,10 @@ def get_extra_services_low_stock_alerts(vendor_id):
 
 @dashboard_service.route('/admin/hash_pass', methods=['POST'])
 def create_hash_pass():
-    # Security: Add your admin authentication/authorization here
-    # if not current_user.is_admin:
-    #     return jsonify({"error": "Unauthorized"}), 403
+    from app.controllers.delay_strikes_controller import require_admin_key
+    refusal = require_admin_key()
+    if refusal:
+        return refusal
 
     data = request.get_json()
     name = data.get('name')
@@ -6463,6 +6483,12 @@ def get_booking_details(booking_id):
         
         if not booking:
             return jsonify({"success": False, "error": "Booking not found"}), 404
+
+        from app.middleware.rbac_guard import refuse_other_cafes
+        game = db.session.get(AvailableGame, booking.game_id)
+        refusal = refuse_other_cafes(game.vendor_id if game else None)
+        if refusal:
+            return refusal
         
         # Get user details
         user = User.query.filter_by(id=booking.user_id).first()

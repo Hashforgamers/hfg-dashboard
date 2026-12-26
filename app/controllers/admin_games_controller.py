@@ -1,10 +1,12 @@
 # app/controllers/admin_games_controller.py (or add to vendor_games_controller.py)
 from flask import Blueprint, jsonify, request
+from app.controllers.delay_strikes_controller import require_admin_key
 from app.services.game_service import GameService
 from app.models.game import Game
 from app.extension.extensions import db
 
 admin_games_bp = Blueprint('admin_games', __name__)
+admin_games_bp.before_request(require_admin_key)
 
 
 @admin_games_bp.route('/games', methods=['POST'])
