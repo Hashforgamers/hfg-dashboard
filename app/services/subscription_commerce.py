@@ -59,6 +59,16 @@ def station_terms(features):
     return dict(plan_version=plan_version(features), shared_stations=bool(features.get('shared_stations')))
 
 
+def included_messages(value):
+    """WhatsApp messages per month in a catalog plan or in purchased terms. hfg-booking adds them to the cafe's balance."""
+    return int((value or {}).get('whatsapp_messages') or 0)
+
+
+def renewed_messages(saved, package):
+    """A renewal keeps the number the cafe bought, or takes the plan's current one when that is higher."""
+    return max(included_messages(saved), included_messages(package.features if package else None))
+
+
 def station_word(value):
     return 'stations' if (value or {}).get('shared_stations') else 'PCs'
 
@@ -135,7 +145,8 @@ def terms(sub):
     return dict(package_code=sub.package.code, package_name=sub.package.name,
                 pc_limit=sub.package.pc_limit, extra_pcs=0, billing_cycle='monthly',
                 recurring_paise=paise(sub.unit_amount or 0), entitlements=plan_entitlements(features),
-                extra_pc_monthly=features.get('extra_pc_monthly',0), **station_terms(features))
+                extra_pc_monthly=features.get('extra_pc_monthly',0),
+                whatsapp_messages=included_messages(features), **station_terms(features))
 
 
 def paid_through(sub):
@@ -173,7 +184,8 @@ def preview(vendor_id, data):
     recurring = paise(get_package_price_for_cycle(package,cycle)) + paise(extra_price)*extra*CYCLES[cycle]
     target = dict(package_code=package.code,package_name=package.name,pc_limit=package.pc_limit+extra,
                   extra_pcs=extra,billing_cycle=cycle,recurring_paise=recurring,
-                  extra_pc_monthly=float(extra_price),entitlements=plan_entitlements(f),**station_terms(f))
+                  extra_pc_monthly=float(extra_price),entitlements=plan_entitlements(f),
+                  whatsapp_messages=included_messages(f),**station_terms(f))
     if data.get('action') == 'add_pcs':
         if not current: raise ValueError('An active subscription is required to add PCs')
         old = terms(current)
@@ -305,6 +317,7 @@ def activate(row, payment=None, order_bound=True):
         # Extend the current entitlement; the invoice separately records the purchased future period.
         sub=current;sub.current_period_end=billing_datetime(row.snapshot['period_end'])
         saved=discounts.strip(terms(sub));saved.update({key:target[key] for key in discounts.KEYS if key in target});saved.setdefault('cycle_start',_as_utc(sub.current_period_start).isoformat());saved.setdefault('cycle_end',row.snapshot['base_period_end']);saved['recurring_paise']=target['recurring_paise'];saved['billing_cycle']=target['billing_cycle'];saved['paid_through']=row.snapshot['period_end']
+        saved['whatsapp_messages']=max(included_messages(saved),included_messages(target))
         if row.snapshot.get('cycle_changed'):
             # Later upgrades are prorated over the new, longer cycle.
             saved['cycle_start']=row.snapshot['period_start'];saved['cycle_end']=row.snapshot['period_end']

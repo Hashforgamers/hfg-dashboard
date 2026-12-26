@@ -189,7 +189,9 @@ def _package_id(mandate):
 def _extend(sub, mandate, period_start, period_end):
     saved = discounts.strip(commerce.terms(sub))
     paid = max(commerce.paid_through(sub), period_end)
+    messages = commerce.renewed_messages(saved, sub.package)
     saved.update(mandate.terms)
+    saved['whatsapp_messages'] = max(messages, commerce.included_messages(mandate.terms))
     saved['paid_through'] = paid.isoformat()
     saved['cycle_start'] = period_start.isoformat()
     saved['cycle_end'] = paid.isoformat()

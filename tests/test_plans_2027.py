@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import text
 from test_subscription_checkout import app, auth, db, Package, Subscription, Console
 from test_subscription_commerce import commerce, preview, pay, finish
-from test_subscription_autopay import rzp, start, reconcile
+from test_subscription_autopay import rzp, start, reconcile, webhook
 from app.controllers import subscription_commerce_controller as routes
 from app.models.console_link_session import ConsoleLinkSession
 from app.services import console_tv, link_service, subscription_commerce as service
@@ -212,3 +212,39 @@ def test_new_feature_gates(plans, path, method, ok):
     with plans.test_request_context(path, method=method):
         result = enforce_entitlements()
         assert (result is None) if ok else result[1] == 403
+
+
+def test_plan_messages_are_saved_bought_and_raised_on_renewal(plans, rzp, monkeypatch):
+    monkeypatch.setenv('SUPER_ADMIN_API_KEY', 'key')
+    base = dict(code='hash_starter', name='Starter', pc_limit=5, monthly=1499, quarterly=3999, yearly=11999,
+                extra_pc_monthly=149, entitlements=['kiosk', 'pricing'], features=[])
+    def save(**more):
+        return plans.test_client().put('/api/packages/admin/catalog', headers={'x-admin-key': 'key'}, json={'models': [dict(base, **more)]})
+    for bad in (-1, 1.5, '100', True, 100001):
+        assert save(whatsapp_messages=bad).status_code == 400
+    done = save(whatsapp_messages=100)
+    assert next(m for m in done.json['models'] if m['code'] == 'hash_starter')['whatsapp_messages'] == 100
+    # An older admin page that does not know the field keeps the saved number.
+    assert next(m for m in save().json['models'] if m['code'] == 'hash_starter')['whatsapp_messages'] == 100
+    bought = lambda: service.included_messages(service.terms(get_active_subscription(1)))
+    buy(plans, 'hash_starter')
+    assert bought() == 100
+    save(whatsapp_messages=300); assert bought() == 100
+    buy(plans, 'hash_starter'); assert bought() == 300
+    save(whatsapp_messages=50); buy(plans, 'hash_starter'); assert bought() == 300
+
+
+def test_autopay_renewal_picks_up_added_messages(plans, rzp):
+    quote = preview(plans, 'hash_starter')
+    sid = start(plans, quote)['razorpay_subscription_id']
+    begin = service.utcnow()
+    bought = lambda: service.included_messages(service.terms(get_active_subscription(1)))
+    rzp.charge(sid, quote['amount_paise'], begin, begin + timedelta(days=30))
+    webhook(plans, sid)
+    assert bought() == 0
+    package = Package.query.filter_by(code='hash_starter').one()
+    package.features = dict(package.features, whatsapp_messages=200); db.session.commit()
+    assert bought() == 0
+    rzp.charge(sid, quote['amount_paise'], begin + timedelta(days=30), begin + timedelta(days=60))
+    webhook(plans, sid)
+    assert bought() == 200
