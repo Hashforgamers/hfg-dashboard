@@ -11,7 +11,8 @@ Rule: extra play costs the MARGINAL rate-card price of the whole session,
     quote(card, played_before + extra, players) - quote(card, played_before, players)
 so a gamer who plays on reaches the owner's cheaper long-session tiers.
 Callers cap the result at the old slot-rate price, so this pricing can only
-ever lower what a gamer pays for extra time.
+ever lower what a gamer pays for extra time. A card that would make extra play
+free is not used: callers bill the slot rate.
 """
 import json
 import math
@@ -147,7 +148,10 @@ def best_extra_price(cards, booked_minutes, extra_minutes, players, paid_base=No
     best = (None, None)
     for card in cards:
         price = marginal_extra(card["definition"], booked_minutes, extra_minutes, players, paid_base)
-        if price is not None and (best[0] is None or price < best[0]):
+        if price is None:
+            continue
+        # A free card is only the answer when no other card has a price.
+        if best[0] is None or (price > 0 and (best[0] <= 0 or price < best[0])):
             best = (price, card)
     return best
 

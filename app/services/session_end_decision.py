@@ -283,8 +283,10 @@ def _check_window(row, start, end):
     return local_start, local_end
 
 
-def add_desk_time(row, start, end):
-    """Pay-at-desk time [start, end) for a booking runtime, metered per second."""
+def add_desk_time(row, start, end, free=False):
+    """Pay-at-desk time [start, end) for a booking runtime, metered per second.
+
+    free: a hold nobody asked for, in a cafe that does not charge extra time."""
     se = engine()
     if end <= start:
         raise CafeError('Choose a later end time', 409)
@@ -296,7 +298,7 @@ def add_desk_time(row, start, end):
             if part.is_overrun and part.ends_at <= start:
                 part.closed = True
     local_start, local_end = _check_window(row, start, end)
-    amount = se.overtime_amount(row, start, end)
+    amount = 0 if free else se.overtime_amount(row, start, end)
     _hold_capacity(row, local_start, local_end)
     part = ExtensionSegment(id=se.uid(), runtime_id=row.id, starts_at=start, ends_at=end, amount=amount,
                             funding=0, captured=0, charged=0, credit_due=0, credit_paid=0, closed=False,
@@ -315,13 +317,13 @@ def hold_segment(row):
                                             is_overrun=False, credit_basis=PAY_AT_DESK).first()
 
 
-def resize(row, part, end):
+def resize(row, part, end, free=False):
     """Move the end of an open desk segment (hold -> extension)."""
     se = engine()
     if end > part.ends_at:
         local_start, local_end = _check_window(row, part.ends_at, end)
         _hold_capacity(row, local_start, local_end)
-    part.amount = max(se.overtime_amount(row, part.starts_at, end), part.charged or 0)
+    part.amount = max(0 if free else se.overtime_amount(row, part.starts_at, end), part.charged or 0)
     part.ends_at = end
     db.session.flush()
 
@@ -406,6 +408,7 @@ def grant_hold(row, now, cfg, data):
     nxt = next_booking(row, now)
     data['next_booking_at'] = stamp(nxt['start']) if nxt else None
     end = _hold_end(row, boundary, nxt, cfg)
+    free = se.extra_time_is_free(row)
     reason = None
     if row.last_seen_at and row.last_seen_at < now - OFFLINE_AFTER:
         reason = 'The PC is not reporting, so it was not held open.'
@@ -415,7 +418,7 @@ def grant_hold(row, now, cfg, data):
     else:
         try:
             with db.session.begin_nested():
-                add_desk_time(row, boundary, end)
+                add_desk_time(row, boundary, end, free=free)
         except CafeError as exc:
             reason = f'The PC could not be held open: {exc.message}'
     if reason:
@@ -427,7 +430,8 @@ def grant_hold(row, now, cfg, data):
     row.status = 'staff_hold'
     row.reason = 'staff_decision_pending'
     data.update(status='hold', hold_until=stamp(end), ends_at=stamp(end), can_hold=True,
-                message=f'Held open until {ist_clock(end)} while staff decide. Billed at the desk per minute played.')
+                message=f'Held open until {ist_clock(end)} while staff decide. '
+                        + ('Not charged.' if free else 'Billed at the desk per minute played.'))
     save(row, data)
     se.notice(row, 'end_decision_hold', hold_until=stamp(end))
     se.changed(row, availability_changed=True, decision_event=True)
@@ -729,7 +733,7 @@ def _use_freed_window(row, now):
         if target > part.ends_at:
             try:
                 with db.session.begin_nested():
-                    resize(row, part, target)
+                    resize(row, part, target, free=engine().extra_time_is_free(row))
             except CafeError:
                 return
             row.reserved_until = target

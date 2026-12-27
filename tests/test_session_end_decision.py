@@ -528,3 +528,63 @@ def test_unpaid_pc_time_keeps_the_ended_booking_at_the_desk(env, monkeypatch):
                            'idempotency_key': 'desk-collects-pc-time'}, {'id': '1', 'name': 'Sam'})
         e.db.session.commit()
         assert se().unpaid_ended_bookings(1, since) == {}
+
+
+# ---- cafe setting "Charge extra time: No" -----------------------------------------
+
+def charge_extra(e, value):
+    e.db.session.execute(text("""CREATE TABLE IF NOT EXISTS vendor_extra_time_settings
+        (vendor_id integer PRIMARY KEY, charge_extra_time boolean NOT NULL DEFAULT true)"""))
+    e.db.session.execute(text("""INSERT INTO vendor_extra_time_settings VALUES (1,:v)
+        ON CONFLICT(vendor_id) DO UPDATE SET charge_extra_time=excluded.charge_extra_time"""), {'v': value})
+    e.db.session.commit()
+
+
+def due(e, rid):
+    return se().snapshot(get(e, rid))['billing']['amount_due_paise']
+
+
+def test_extra_time_is_free_when_the_cafe_does_not_charge_it(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch, hold=False)
+        charge_extra(e, False)
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=20))
+        assert due(e, rid) == 0
+        clock(monkeypatch, boundary + timedelta(minutes=30))
+        se().finish(locked(e, rid), boundary + timedelta(minutes=30)); e.db.session.commit()
+        assert due(e, rid) == 0
+
+
+def test_changing_the_extra_time_setting_updates_a_running_session(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch, hold=False)
+        charge_extra(e, True)
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=10))
+        charged = due(e, rid)
+        assert charged > 0
+        charge_extra(e, False)
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=10, seconds=2))
+        assert due(e, rid) == 0
+        ledger = sum(x.amount for x in models().SessionCreditEntry.query.filter_by(runtime_id=rid))
+        assert ledger == 0
+        # Switched back on: the whole overrun is billed again, the same total included.
+        charge_extra(e, True)
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=10, seconds=2))
+        assert due(e, rid) == charged
+        assert sum(x.amount for x in models().SessionCreditEntry.query.filter_by(runtime_id=rid)) == charged
+
+
+def test_free_hold_becomes_charged_time_only_when_staff_extend(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch)
+        charge_extra(e, False)
+        tick(e, monkeypatch, rid, boundary - timedelta(minutes=4))
+        row = tick(e, monkeypatch, rid, boundary - timedelta(seconds=80))
+        assert row.status == 'staff_hold' and 'Not charged' in se().snapshot(row)['end_decision']['message']
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=2))
+        assert due(e, rid) == 0
+        ed().staff_extend(locked(e, rid), {'minutes': 30, 'idempotency_key': 'extend-free-hold'}, ACTOR); e.db.session.commit()
+        assert [p.amount for p in se().segments(get(e, rid)) if not p.is_overrun][0] > 0
