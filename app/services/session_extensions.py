@@ -27,6 +27,7 @@ PLAYER_CONSENT='player_consent'
 CAFE_POLICY='cafe_policy'
 PAY_AT_DESK='pay_at_desk'
 KIOSK_AUTO_EXTEND='kiosk_auto_extend'
+FREE_EXTRA='extra-free:'
 
 def settings(vendor_id):
     row=db.session.get(SessionExtensionPolicy,vendor_id)
@@ -314,9 +315,12 @@ def accrue(row,now=None,close=False):
                 fingerprint([part.id,funded]),session_id=row.source_id,reason='Metered session extension')
         credit_delta=used-funded-part.credit_due
         if credit_delta:
+            # After a forgiven overrun the same total can be billed again, so its key needs a suffix.
+            forgiven=SessionCreditEntry.query.filter(SessionCreditEntry.segment_id==part.id,
+                SessionCreditEntry.idempotency_key.like(FREE_EXTRA+'%')).count()
             if row.source_kind=='self_qr' and part.credit_due==0: notice(row,'wallet_exhausted',amount_due_paise=credit_delta)
             db.session.add(SessionCreditEntry(id=uid(),runtime_id=row.id,segment_id=part.id,amount=credit_delta,kind='charge',
-                credit_basis=part.credit_basis,idempotency_key=f'credit:{part.id}:{used-funded}'))
+                credit_basis=part.credit_basis,idempotency_key=f'credit:{part.id}:{used-funded}'+(f':{forgiven}' if forgiven else '')))
         part.charged=used;part.credit_due=used-funded
         if close or (now>=part.ends_at and not part.is_overrun):
             unused=part.funding-part.captured
@@ -355,11 +359,40 @@ def desk_amount(row,paise):
 def rate_card_capped(row,start,end,amount):
     """The cafe's rate-card price for this stretch when it is lower than the
     slot-rate amount (None when slot pricing failed). It is never used to
-    raise a price, so this can only lower what a gamer pays for extra time."""
+    raise a price, so this can only lower what a gamer pays for extra time.
+    A card that makes the stretch free (a flat "whole session" price) is ignored,
+    so extra time is never free while the console has a slot rate."""
     from app.services.rate_card_pricing import extra_play_paise
     card=extra_play_paise(row,start,end)
     if card is None:return amount
-    return card if amount is None else min(amount,card)
+    if amount is None:return card
+    return amount if card<=0 else min(amount,card)
+
+def extra_time_is_free(row):
+    """The cafe set "Charge extra time" to No (hfg-booking services/extra_time_setting.py).
+    Only play past a desk booking's paid end is free; time bought or added on
+    purpose, and Self QR play, are always charged."""
+    if row.source_kind!='booking':return False
+    from sqlalchemy import inspect
+    if db.engine.dialect.name=='postgresql':
+        ready=db.session.execute(text("SELECT to_regclass('vendor_extra_time_settings') IS NOT NULL")).scalar()
+    else:ready=inspect(db.engine).has_table('vendor_extra_time_settings')
+    if not ready:return False
+    return db.session.execute(text('SELECT charge_extra_time FROM vendor_extra_time_settings WHERE vendor_id=:v'),
+        {'v':row.vendor_id}).scalar() is False
+
+def overrun_amount(row,start,end):
+    """Price of play past the paid end: nothing when the cafe does not charge extra time."""
+    return 0 if extra_time_is_free(row) else overtime_amount(row,start,end)
+
+def forgive_overrun(row,part):
+    """The cafe stopped charging extra time during this overrun: drop what it has
+    billed so far, unless money already moved. The ledger keeps the reversal."""
+    if part.funding or part.captured or part.credit_paid:return
+    if part.credit_due:
+        db.session.add(SessionCreditEntry(id=uid(),runtime_id=row.id,segment_id=part.id,amount=-part.credit_due,kind='waiver',
+            credit_basis=part.credit_basis,idempotency_key=f'{FREE_EXTRA}{uid()}'))
+    part.amount=part.charged=part.credit_due=0
 
 def overtime_amount(row,start,end):
     """Price play from start to end: the slot-rate price, lowered to the cafe's rate card when that is cheaper."""
@@ -428,8 +461,10 @@ def meter_overrun(row,now,count_offline=False):
     previous=next((p for p in reversed(parts) if p.is_overrun and not p.closed),None)
     start=previous.starts_at if previous else max([row.reserved_until]+[p.ends_at for p in parts])
     if now<=start:return
-    amount=overtime_amount(row,start,now)
+    free=extra_time_is_free(row)
+    amount=0 if free else overtime_amount(row,start,now)
     if previous:
+        if free:forgive_overrun(row,previous)
         previous.ends_at=max(previous.ends_at,now);previous.amount=max(previous.amount,amount)
     else:
         db.session.add(ExtensionSegment(id=uid(),runtime_id=row.id,starts_at=start,ends_at=now,amount=amount,
@@ -450,7 +485,7 @@ def absorb_overrun(row,old,new):
             db.session.delete(part)
         else:
             part.starts_at = new  # play beyond the extension stays metered
-            part.amount = overtime_amount(row, new, part.ends_at)
+            part.amount = overrun_amount(row, new, part.ends_at)
     db.session.flush()
 
 
@@ -466,8 +501,8 @@ def offline_overtime(row,now=None):
     previous=next((p for p in reversed(parts) if p.is_overrun and not p.closed),None)
     start=previous.starts_at if previous else max([row.reserved_until]+[p.ends_at for p in parts])
     if now<=start:return None
-    metered=overtime_amount(row,start,max(start,metered_until)) if metered_until>start else 0
-    full=overtime_amount(row,start,now)
+    metered=overrun_amount(row,start,max(start,metered_until)) if metered_until>start else 0
+    full=overrun_amount(row,start,now)
     return {'last_seen_at':stamp(row.last_seen_at),'metered_until':stamp(max(start,metered_until)),
             'unmetered_seconds':int((now-max(start,metered_until)).total_seconds()),
             'extra_paise':max(0,full-metered),'until':stamp(now)}

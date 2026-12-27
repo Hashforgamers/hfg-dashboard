@@ -732,6 +732,19 @@ def test_kiosk_rate_card_never_raises_the_price(env):
         assert overrun_total(e, row, minutes=1) == 167
 
 
+@pytest.mark.parametrize('rules', [
+    [dict(amount='80', min_minutes=1, max_minutes=None, min_players=1, max_players=1000, unit_minutes=0, per_player=False)],
+    tiered((80, 1, 60), (20, 61, None)),
+    tiered((0, 1, None)),
+], ids=['flat whole session', 'much cheaper long sessions', 'zero price'])
+def test_kiosk_rate_card_never_makes_extra_time_free(env, rules):
+    e = env
+    with e.app.app_context():
+        row, qr = drained(e); booked_hour(e, row); rate_card(e, rules)
+        # The card adds nothing for the extra minute, so the slot rate is billed.
+        assert overrun_total(e, row, minutes=1) == 167
+
+
 def test_kiosk_card_mapped_to_another_console_is_ignored(env):
     e = env
     with e.app.app_context():
