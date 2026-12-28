@@ -331,6 +331,22 @@ def test_state_names_the_cafe_and_a_new_tv_is_locked_at_once(tv):
     assert [(c['commandType'], c['reason']) for c in first] == [('LOCK', 'paired')]
 
 
+def test_a_tv_can_unlink_with_its_bearer_and_a_pc_still_needs_its_body(tv):
+    e = tv
+    import ast
+    from flask import request
+    fn = next(n for n in ast.parse((ROOT / 'app/routes.py').read_text()).body
+              if isinstance(n, ast.FunctionDef) and n.name == 'kiosk_unlink')
+    fn.decorator_list = []
+    scope = dict(request=request, db=e.db, text=text, jsonify=jsonify, _invalidate_vendor_caches=lambda vendor_id: None)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), '<unlink>', 'exec'), scope)
+    e.app.add_url_rule('/unlink', view_func=scope['kiosk_unlink'], methods=['POST'])
+    assert e.client.post('/unlink', headers=auth('agent-other')).status_code == 401
+    assert e.client.post('/unlink', headers=auth('nonsense')).status_code == 401
+    assert e.client.post('/unlink', headers=auth('agent-secret')).json['closed'] == 1
+    assert e.client.get('/api/kiosk/device/state', headers=auth('agent-secret')).status_code == 401
+
+
 def test_pc_kiosk_session_keeps_existing_overtime_and_gets_no_tv_traffic(tv):
     e = tv
     with e.app.app_context():
