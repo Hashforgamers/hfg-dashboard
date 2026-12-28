@@ -528,6 +528,8 @@ def claim_pairing(challenge_id, body):
                        {'lid': link_id, 'id': challenge_id})
     link = link_by_id(link_id)
     event(link, 'system', 'device.paired', {'challengeId': challenge_id})
+    # Without this a new TV stays "Not securely locked" on the dashboard until its first session ends.
+    issue_command(link, 'LOCK', reason='paired', dedupe_key=f'{link_id}:LOCK:paired')
     db.session.commit()
     notify_vendor(link, 'paired')
     return 200, {'status': 'paired', 'deviceToken': token, 'deviceId': link_id, 'vendorId': link['vendor_id'],
@@ -712,6 +714,46 @@ def issue_command(link, command_type, runtime=None, reason=None, actor=None, ded
     event(link, 'out', COMMAND_EVENTS[command_type], {'commandId': command_id, 'reason': reason, **({'queued': True} if queued else {})},
           runtime=runtime, actor=actor)
     return command_payload(cmd, link, runtime)
+
+
+RETRY_REASON = 'tv_back_online'
+
+
+def retry_missed_display(link, runtime, now):
+    """The TV just called in, and its last LOCK/UNLOCK ran out unanswered (it was off or
+    offline). Ask once more, so staff do not have to press Lock on every TV after a power
+    cut. Only what is right now: a LOCK when nothing is authorized, or the UNLOCK of the
+    session still running. A staff LOCK during a session is never repeated late."""
+    latest = db.session.execute(text("""SELECT id, command_type, runtime_id, reason FROM device_commands
+        WHERE link_id=:lid AND command_type IN ('LOCK','UNLOCK') AND command_status <> 'SUPERSEDED'
+        ORDER BY issued_at DESC LIMIT 1"""), {'lid': link['id']}).mappings().first()
+    if not latest or latest['reason'] == RETRY_REASON:
+        return None
+    missed = db.session.execute(text("""SELECT 1 FROM device_commands WHERE id=:id AND (command_status='EXPIRED'
+        OR (command_status='PENDING' AND expires_at <= CURRENT_TIMESTAMP))"""), {'id': latest['id']}).scalar()
+    if not missed:
+        return None
+    if lifecycle(runtime, now) in ('ACTIVE', 'EXPIRING'):
+        if latest['command_type'] != 'UNLOCK' or str(latest['runtime_id']) != str(runtime.id):
+            return None
+        kind = 'UNLOCK'
+    elif maintenance(link, now)['active']:
+        return None
+    else:
+        kind = 'LOCK'
+    return issue_command(link, kind, runtime=runtime, reason=RETRY_REASON,
+                         dedupe_key=f"{link['id']}:{kind}:again:{latest['id']}")
+
+
+def cafe_view(vendor_id):
+    """Cafe name and logo for the TV's lock screen, as the gamer app shows them."""
+    from app.models.vendor import Vendor
+    vendor = db.session.get(Vendor, vendor_id)
+    logo = None
+    if db.session.execute(text("SELECT to_regclass('vendor_profile_images')")).scalar():
+        logo = db.session.execute(text('SELECT image_url FROM vendor_profile_images WHERE vendor_id=:v'), {'v': vendor_id}).scalar()
+    logo = str(logo or '').strip()
+    return {'name': getattr(vendor, 'public_name', None), 'logoUrl': logo if logo.startswith('https://') else None}
 
 
 def pending_commands(link):
@@ -1100,11 +1142,12 @@ def device_state(link):
     sweep(link_id=link['id'])
     now = utcnow()
     runtime = current_runtime(link['id'], now)
+    retry_missed_display(link, runtime, now)
     commands = pending_commands(link)
     state = {'serverTime': iso(now), 'device': device_view(link, now), 'station': station_view(link),
              'session': session_contract(runtime, now), 'display': display_state(link, runtime, now),
              'pendingCommands': commands, 'heartbeatIntervalSeconds': heartbeat_interval(),
-             'eventVersion': EVENT_VERSION}
+             'eventVersion': EVENT_VERSION, 'cafe': cafe_view(link['vendor_id'])}
     if v2_ready():
         from app.services import console_tv_settings
         state['settingsVersion'] = console_tv_settings.version(link['vendor_id'], link['console_id'])

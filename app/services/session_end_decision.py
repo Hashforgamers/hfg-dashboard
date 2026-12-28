@@ -23,9 +23,11 @@ needs no change: everything here is server side and additive (snapshot field
 ``end_decision``; old clients ignore it). Applies only to booking runtimes (never
 Self QR), while not rolling and with no stop set.
 
-Console Lock TVs get the same card and the same three staff actions, but never a
-hold: with no decision the TV still locks at the paid end. The cafe turns the card
-off with the PS TV setting ``session_end.staff_card``.
+Console Lock TVs get the same card and the same three staff actions. With no
+decision the TV locks at the paid end, unless the cafe turned on the PS TV setting
+``session_end.hold_open`` (off by default): then it is held open and billed exactly
+like a PC, for the same ``end_hold_minutes``. ``session_end.staff_card`` turns the
+card, and with it the hold, off.
 """
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -111,7 +113,7 @@ def save(row, data):
 
 
 def is_pc(row):
-    """Console Lock TVs stop at the authorized end; only PC kiosks get a hold."""
+    """PC kiosks follow the cafe's end_hold_enabled; TVs have their own setting (tv_holds)."""
     try:
         from app.services import console_tv
     except ImportError:
@@ -134,6 +136,12 @@ def is_tv(row):
 def tv_card_enabled(vendor_id):
     from app.services import console_tv_settings
     return console_tv_settings.read(vendor_id)['settings']['session_end']['staff_card']
+
+
+def tv_holds(vendor_id):
+    from app.services import console_tv_settings
+    chosen = console_tv_settings.read(vendor_id)['settings']['session_end']
+    return bool(chosen['staff_card'] and chosen.get('hold_open'))
 
 
 def screen(row):
@@ -337,6 +345,15 @@ def _hold_end(row, boundary, nxt, cfg):
     return end
 
 
+def close_hold(row, until):
+    """No one decided before the hold ran out."""
+    data = decision(row)
+    data.update(status='ending', ends_at=stamp(until),
+                message='No one decided before the hold ended, so the session ended.')
+    save(row, data)
+    engine().notice(row, 'end_decision_hold_expired', ended_at=stamp(until))
+
+
 def step(row, now):
     """Called by tick() for each live runtime. True when it handled this boundary."""
     se = engine()
@@ -345,18 +362,21 @@ def step(row, now):
     if status == 'hold' and not row.ended_at and row.stop_at is None:
         if now >= row.reserved_until:
             until = row.reserved_until
-            data.update(status='ending', ends_at=stamp(until),
-                        message='No one decided before the hold ended, so the session ended.')
-            save(row, data)
-            se.notice(row, 'end_decision_hold_expired', ended_at=stamp(until))
+            close_hold(row, until)
             se.finish(row, until)
             se.changed(row, state_changed=False, decision_event=True)
             return True
         return False
-    if _eligible(row) and is_tv(row):
-        return _step_tv(row, now, data)
     cfg = config(row.vendor_id)
-    if not applies(row, cfg) or status == 'ending':
+    tv = _eligible(row) and is_tv(row)
+    if tv:
+        if now < row.reserved_until - ALERT_BEFORE or now >= row.reserved_until:
+            return False
+        if not tv_holds(row.vendor_id):
+            return _step_tv(row, now, data)
+    elif not applies(row, cfg):
+        return False
+    if status == 'ending':
         return False
     boundary = row.reserved_until
     if now < boundary - ALERT_BEFORE or now >= boundary:
@@ -367,14 +387,15 @@ def step(row, now):
         data = {'status': 'awaiting_staff', 'boundary': stamp(boundary), 'alerted_at': stamp(now),
                 'ends_at': stamp(boundary), 'hold_until': None, 'extended_minutes': None,
                 'next_booking_at': stamp(nxt['start']) if nxt else None, 'can_hold': can_hold,
-                'message': (f"Time ends at {ist_clock(boundary)}. If no one decides, the PC stays open up to "
+                'message': (f"Time ends at {ist_clock(boundary)}. If no one decides, the {screen(row)} stays open up to "
                             f"{cfg['minutes']} min, billed at the desk.") if can_hold else
-                           (f"Time ends at {ist_clock(boundary)}. The next booking starts then, so the PC will lock "
+                           (f"Time ends at {ist_clock(boundary)}. The next booking starts then, so the {screen(row)} will lock "
                             "unless you push the next gamer back.")}
         save(row, data)
         se.notice(row, 'end_decision_required', ends_at=stamp(boundary), can_hold=can_hold,
                   next_booking_at=data['next_booking_at'])
-        se.changed(row, decision_event=True)
+        # TV: same revision, see _step_tv.
+        se.changed(row, state_changed=not tv, decision_event=True)
         return True
     if status == 'awaiting_staff' and now >= boundary - HOLD_AT and data.get('hold_attempted') != stamp(boundary):
         grant_hold(row, now, cfg, data)
@@ -383,7 +404,7 @@ def step(row, now):
 
 
 def _step_tv(row, now, data):
-    """Card only: a TV is never held open past the paid end."""
+    """Card only: without session_end.hold_open a TV is not held open past the paid end."""
     boundary = row.reserved_until
     if (data.get('boundary') == stamp(boundary) or now < boundary - ALERT_BEFORE or now >= boundary
             or not tv_card_enabled(row.vendor_id)):
@@ -411,16 +432,16 @@ def grant_hold(row, now, cfg, data):
     free = se.extra_time_is_free(row)
     reason = None
     if row.last_seen_at and row.last_seen_at < now - OFFLINE_AFTER:
-        reason = 'The PC is not reporting, so it was not held open.'
+        reason = f'The {screen(row)} is not reporting, so it was not held open.'
     elif end <= boundary:
-        reason = (f"The next booking starts at {ist_clock(nxt['start'])}, so the PC will lock at the paid end "
+        reason = (f"The next booking starts at {ist_clock(nxt['start'])}, so the {screen(row)} will lock at the paid end "
                   "unless you push the next gamer back.")
     else:
         try:
             with db.session.begin_nested():
                 add_desk_time(row, boundary, end, free=free)
         except CafeError as exc:
-            reason = f'The PC could not be held open: {exc.message}'
+            reason = f'The {screen(row)} could not be held open: {exc.message}'
     if reason:
         data.update(can_hold=False, message=reason)
         save(row, data)

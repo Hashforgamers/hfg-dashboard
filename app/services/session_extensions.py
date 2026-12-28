@@ -680,6 +680,8 @@ def tick():
             row=lock_row(rid);now=datetime.utcnow()
             if _console_tv_stop_due(row,now):
                 # Console TV stations stop at the authorized end (no metered overtime).
+                decisions=_decisions()
+                if decisions and (row.end_decision or {}).get('status')=='hold': decisions.close_hold(row,row.reserved_until)
                 finish(row,row.reserved_until);db.session.commit();continue
             previous_charge=sum(p.charged for p in segments(row));previous_sequence=row.event_sequence
             meter_overrun(row,now)
