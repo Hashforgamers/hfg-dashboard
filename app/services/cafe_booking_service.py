@@ -147,6 +147,11 @@ def reserve_booking(link, user_id, booking_id, idem):
     ids = [r['id'] for r in group]
     if CafeBookingClaim.query.filter(CafeBookingClaim.booking_id.in_(ids)).first():
         raise CafeError('Booking already has a PC session', 409)
+    if db.engine.dialect.name == 'postgresql':
+        from app.services.station_service import refusal
+        blocked = refusal(db.session, [console.id])
+        if blocked:
+            raise CafeError(blocked, 409)
     available = db.session.execute(text(f'SELECT is_available FROM VENDOR_{int(link.vendor_id)}_CONSOLE_AVAILABILITY WHERE console_id=:cid'
         + (' FOR UPDATE' if db.engine.dialect.name == 'postgresql' else '')), {'cid': console.id}).all()
     if not available or not all(r[0] for r in available):

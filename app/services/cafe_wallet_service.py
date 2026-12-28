@@ -245,6 +245,11 @@ def reserve(vendor_id, user_id, link, minutes, idem, expected_amount=None, *, ow
     # Existing dashboard assignments remain the authority for legacy bookings.
     from sqlalchemy import text
     if db.engine.dialect.name == 'postgresql':
+        # Scanning a PC ignores the cafe's online limit (hfg-booking online_consoles), never this.
+        from app.services.station_service import refusal
+        blocked = refusal(db.session, [console.id])
+        if blocked:
+            raise CafeError(blocked, 409)
         busy = db.session.execute(text(f'SELECT is_available FROM VENDOR_{int(vendor_id)}_CONSOLE_AVAILABILITY WHERE console_id = :cid FOR UPDATE'), {'cid': console.id}).all()
         if not busy or not all(row[0] for row in busy):
             raise CafeError('PC is unavailable', 409)

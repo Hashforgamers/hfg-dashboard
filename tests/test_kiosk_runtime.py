@@ -110,6 +110,8 @@ class KioskTests(unittest.TestCase):
         fake_late=ModuleType('app.services.late_start')
         fake_late.__dict__.update(load('app/services/late_start.py',db=db,
             slot_window=load('app/services/pricing_math.py')['slot_window']))
+        fake_station=ModuleType('app.services.station_service')
+        fake_station.__dict__.update(load('app/services/station_service.py'))
         fake_extensions=ModuleType('app.services.session_extensions')
         fake_extensions.ready=lambda:False
         fake_extensions.attach=Mock()
@@ -117,7 +119,7 @@ class KioskTests(unittest.TestCase):
             'app.services.websocket_service': fake_ws, 'app.services.kiosk_runtime': fake_runtime,
             'app.services.kiosk_security': fake_security,'app.services.pc_commands':fake_commands,
             'app.services.session_extensions':fake_extensions,'app.services.flex_bookings':fake_flex,
-            'app.services.late_start':fake_late})
+            'app.services.late_start':fake_late,'app.services.station_service':fake_station})
         self.modules.start()
         self.ws = fake_ws
         self.extensions = fake_extensions
@@ -294,6 +296,47 @@ class KioskTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(self.calls,1)
 
+    def station(self):
+        """The production out-of-service rules on this schema."""
+        db.session.execute(text("ALTER TABLE consoles ADD COLUMN IF NOT EXISTS model_number text DEFAULT 'PC 1'"))
+        db.session.execute(text('CREATE TABLE maintenance_status(id serial PRIMARY KEY, console_id integer, available_status text NOT NULL, condition text NOT NULL, last_maintenance date NOT NULL, next_maintenance date NOT NULL)'))
+        db.session.commit()
+        module = sys.modules['app.services.station_service']
+        def change(console_id, value, vendor_id=1):
+            result = module.set_out_of_service(db.session, vendor_id, console_id, {'out_of_service': value})
+            db.session.commit()
+            return result
+        return module, change
+
+    def free_flag(self, console_id):
+        return db.session.execute(text('SELECT is_available FROM vendor_1_console_availability WHERE console_id=:c'), {'c': console_id}).scalar_one()
+
+    def test_station_out_of_service_cannot_start_until_it_is_back(self):
+        module, change = self.station()
+        self.assertIsNone(module.refusal(db.session, [10, 11]))
+        self.assertEqual(change(11, True), {'console_id': 11, 'out_of_service': True, 'in_session': False, 'upcoming_bookings': 0})
+        self.assertFalse(self.free_flag(11))
+        self.assertEqual(module.refusal(db.session, [10, 11]), 'PC 1 is out of service. Choose another station.')
+        change(11, True)  # saving it twice keeps one row
+        self.assertEqual(db.session.execute(text('SELECT count(*) FROM maintenance_status')).scalar_one(), 1)
+        change(11, False)
+        self.assertTrue(self.free_flag(11))
+        self.assertIsNone(module.refusal(db.session, [11]))
+
+    def test_out_of_service_keeps_the_running_session(self):
+        module, change = self.station()
+        self.assertTrue(change(10, True)['in_session'])
+        change(10, False)
+        self.assertFalse(self.free_flag(10))  # still being played on
+
+    def test_out_of_service_checks_the_cafe_and_the_value(self):
+        module, change = self.station()
+        for console_id, value, status in ((20, True, 404), (10, 'yes', 400), (10, None, 400)):
+            with self.assertRaises(module.StationServiceError) as caught:
+                change(console_id, value)
+            self.assertEqual(caught.exception.status, status)
+            db.session.rollback()
+
     def test_real_assignment_starts_booking_in_same_transaction_as_redemption(self):
         from sqlalchemy.ext.automap import automap_base
         from flask import current_app
@@ -318,6 +361,11 @@ class KioskTests(unittest.TestCase):
                      _resolve_console_group_from_name=lambda *a,**k:'pc',_invalidate_vendor_caches=Mock(),
                      KIOSK_GRACE_MIN=0,_emit_to_kiosk=Mock(),_ACCESS_CODE_ALPHABET='ABCDEFGHJKLMNPQRSTUVWXYZ23456789',**models)
         exec(compile(tree,'<production kiosk start>','exec'),scope)
+        module, change = self.station()
+        change(10, True)
+        self.assertEqual(scope['_assign_console_to_multiple_bookings_core'](console_id=10,additional_console_ids=[],game_id=100,booking_ids=[5],vendor_id=1),
+                         ({'error': 'PC is out of service. Choose another station.'}, 409))
+        change(10, False)
         with self.app.test_request_context('/start',method='POST',json={'console_id':10,'access_code':'123456'},
                                           headers={'Authorization':'Bearer link-a'}):
             # Notification formatting is unrelated to the transaction; missing optional

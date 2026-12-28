@@ -34,6 +34,12 @@ def flows(env,monkeypatch):
     services = types.ModuleType('services'); services.__path__=[]
     monkeypatch.setitem(sys.modules,'services',services)
     capacity = load_source(monkeypatch,'services.slot_capacity',ROOT.parent/'hfg-booking/services/slot_capacity.py')
+    # Their own checks are tested in hfg-booking tests/test_online_consoles_db.py.
+    live=types.ModuleType('services.live_slot_capacity')
+    live.load_console_holds=lambda *a:None; live.out_of_service_units=lambda *a:0
+    online=types.ModuleType('services.online_consoles'); online.has_room=lambda *a:True
+    monkeypatch.setitem(sys.modules,'services.live_slot_capacity',live)
+    monkeypatch.setitem(sys.modules,'services.online_consoles',online)
     class Booking(e.db.Model):
         __tablename__='bookings'
         id=e.db.Column(e.db.Integer,primary_key=True)
@@ -478,3 +484,27 @@ def test_unrelated_time_slots_can_book_while_qr_transaction_is_open(flows):
         finally:
             release.set()
         qr.result(timeout=5)
+
+
+@pytest.mark.parametrize('start', ['wallet', 'booking'])
+def test_scanning_a_pc_ignores_the_online_limit_but_not_out_of_service(flows, start):
+    e=flows
+    with e.app.app_context():
+        for statement in ("ALTER TABLE consoles ADD COLUMN IF NOT EXISTS model_number text DEFAULT 'PC 1'",
+                          'CREATE TABLE online_console_limits(vendor_id integer, available_game_id integer, max_units integer)',
+                          'INSERT INTO online_console_limits SELECT 1, id, 0 FROM available_games',
+                          'CREATE TABLE maintenance_status(console_id integer, available_status text)',
+                          "INSERT INTO maintenance_status SELECT console_id, 'Under Maintenance' FROM console_link_sessions WHERE id=1"):
+            e.db.session.execute(text(statement))
+        if start == 'booking':
+            seed_booking(e)
+        e.db.session.commit()
+        def scan(key):
+            link=e.db.session.get(e.Link,1)
+            return e.b.reserve_booking(link,1,101,key) if start == 'booking' else e.s.reserve(1,1,link,60,key)
+        # The station still looks free, as after a session that was running when it broke.
+        with pytest.raises(e.s.CafeError, match='out of service'):
+            scan('scan-broken-station')
+        e.db.session.rollback()
+        e.db.session.execute(text("UPDATE maintenance_status SET available_status='Available'"))
+        assert scan('scan-working-station').state == 'reserved'
