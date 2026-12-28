@@ -310,3 +310,23 @@ def test_tv_booking_qr_names_the_station_by_console_type(tv, monkeypatch):
     qr = e.client.post('/api/cafe/agent/qr', headers=auth('agent-secret'), json={})
     assert qr.status_code == 200, qr.json
     assert qr.json['console_name'] == 'PS5 1'
+
+
+def test_google_play_release_is_offered_but_never_pushed_as_a_file(tv):
+    e = tv
+    play = 'https://play.google.com/store/apps/details?id=com.hashforgamers.pstv'
+    with e.app.app_context():
+        try:
+            e.db.session.execute(text(RELEASES))
+            e.db.session.execute(text("""INSERT INTO console_tv_releases (version, download_url, status, is_current, required, published_at)
+                VALUES ('1.3.0',:u,'published',true,true,now())"""), {'u': play})
+            e.db.session.commit()
+            info = e.client.get('/api/vendors/1/console-devices/app', headers=owner(e)).json
+            assert info['latestVersion'] == '1.3.0' and info['downloadUrl'] == play and info['store'] == 'google_play'
+            assert claim(e, appUpdate=True)['app']['updateRequired'] is True
+            assert not emitted(e, 'device.app_update.requested', 'device_1')
+            assert send(e, {'commandType': 'UPDATE_APP'}, headers=auth(staff_token(e, 'manager'))).json['code'] == 'tv_app_updates_from_google_play'
+        finally:
+            e.db.session.rollback()
+            e.db.session.execute(text('DROP TABLE IF EXISTS console_tv_releases'))
+            e.db.session.commit()

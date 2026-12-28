@@ -1386,6 +1386,8 @@ def _command_params(kind, params, link):
         info = app_info(link)
         if not info.get('downloadUrl') or not info.get('latestVersion'):
             raise KioskError('tv_app_release_not_configured', 409)
+        if info['store']:  # a store page, not a file a TV can install
+            raise KioskError('tv_app_updates_from_google_play', 409)
         return {'version': info['latestVersion'], 'url': info['downloadUrl'], 'sha256': info.get('sha256')}
     return None
 
@@ -1725,6 +1727,11 @@ def sweep(vendor_id=None, link_id=None):
     return len(ids)
 
 
+def _store(url):
+    """'google_play' when the release is a Play Store listing: Google Play installs and updates it."""
+    return 'google_play' if str(url or '').startswith('https://play.google.com/store/apps/details?') else None
+
+
 def _release():
     """Current PS TV release published in the super admin console (console_tv_releases,
     same database), or None. Falls back to the CONSOLE_TV_* settings when absent."""
@@ -1738,7 +1745,7 @@ def _release():
         current_app.logger.warning('Console TV release lookup failed', exc_info=True)
         return None
     current = next((dict(r) for r in rows if r['is_current']), None)
-    if not current or not current.get('sha256'):
+    if not current or not (current.get('sha256') or _store(current['download_url'])):
         return None
     required = [r['version'] for r in rows if r['required'] and _version(r['version']) <= _version(current['version'])]
     current['minVersion'] = max(required, key=_version) if required else None
@@ -1764,6 +1771,7 @@ def app_info(link=None):
                 'sha256': str(cfg.get('CONSOLE_TV_APK_SHA256') or '').strip().lower() or None,
                 'sizeBytes': None, 'notes': '', 'publishedAt': None, 'autoUpdate': False,
                 'source': 'settings' if latest else None}
+    info['store'] = _store(info['downloadUrl'])
     info['packageName'] = str(cfg.get('CONSOLE_TV_PACKAGE') or 'com.hashforgamers.pstv')
     if link is not None:
         current = (link.get('last_heartbeat') or {}).get('appVersion') or (link.get('device_metadata') or {}).get('appVersion')
