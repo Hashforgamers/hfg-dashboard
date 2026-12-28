@@ -18,6 +18,7 @@ RBAC_ROUTE_RULES = [
     ("DELETE", r"^/api/console/(?P<vendor_id>\d+)/\d+$", "gaming.manage"),
     ("PUT", r"^/api/console/update/vendor/(?P<vendor_id>\d+)$", "gaming.manage"),
     ("PUT", r"^/api/vendor/(?P<vendor_id>\d+)/console-screen-sizes$", "gaming.manage"),
+    ("PUT", r"^/api/vendor/(?P<vendor_id>\d+)/consoles/\d+/out-of-service$", "gaming.manage"),
     ("GET", r"^/api/vendor/(?P<vendor_id>\d+)/station-map$", "dashboard.view"),
     ("PUT", r"^/api/vendor/(?P<vendor_id>\d+)/station-map$", "gaming.manage"),
 

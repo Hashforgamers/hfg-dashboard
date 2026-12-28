@@ -1513,6 +1513,24 @@ def update_console_screen_sizes(vendor_id):
         current_app.logger.error("console screen sizes vendor=%s failed: %s", vendor_id, error)
         return jsonify(success=False, error="Could not save TV sizes."), 500
 
+@dashboard_service.route('/vendor/<int:vendor_id>/consoles/<int:console_id>/out-of-service', methods=['PUT'])
+def set_console_out_of_service(vendor_id, console_id):
+    """Take one station out of service, or put it back."""
+    from app.services.station_service import StationServiceError, set_out_of_service
+    try:
+        result = set_out_of_service(db.session, vendor_id, console_id, request.get_json(silent=True))
+        db.session.commit()
+    except StationServiceError as error:
+        db.session.rollback()
+        return jsonify(success=False, error=str(error)), error.status
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("out of service change failed vendor=%s console=%s", vendor_id, console_id)
+        return jsonify(success=False, error="Could not save this station."), 500
+    _invalidate_vendor_caches(vendor_id)
+    return jsonify(success=True, **result), 200
+
+
 @dashboard_service.route('/console/update/vendor/<int:vendor_id>', methods=['PUT'])
 def update_console(vendor_id):
     started_at = time.perf_counter()
@@ -1729,6 +1747,11 @@ def get_device_for_console_type(gameid, vendor_id):
                       WHERE b.console_id = ca.console_id
                         AND b.book_status = 'current'
                   )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM maintenance_status ms
+                      WHERE ms.console_id = ca.console_id
+                        AND lower(COALESCE(ms.available_status, '')) LIKE '%maintenance%'
+                  )
             """),
             {"game_id": game_id_int},
         ).fetchall()
@@ -1751,7 +1774,11 @@ def get_device_for_console_type(gameid, vendor_id):
                 ca.console_id,
                 c.model_number,
                 c.brand,
-                MIN(CASE WHEN ca_all.is_available THEN 1 ELSE 0 END) AS is_available_int,
+                MIN(CASE WHEN ca_all.is_available AND NOT EXISTS (
+                    SELECT 1 FROM maintenance_status ms
+                    WHERE ms.console_id = ca_all.console_id
+                      AND lower(COALESCE(ms.available_status, '')) LIKE '%maintenance%'
+                ) THEN 1 ELSE 0 END) AS is_available_int,
                 :game_id AS game_id
             FROM {console_table_name} ca
             JOIN consoles c ON ca.console_id = c.id
@@ -1854,6 +1881,11 @@ def update_console_status(gameid, console_id, booking_id, vendor_id):
         reserved_ids = squad_details.get("desk_console_ids") or []
         if reserved_ids and set(selected_console_ids) != set(reserved_ids):
             return jsonify({"error": "Start this session on its reserved consoles. Change the booking to use a different variant."}), 409
+
+        from app.services.station_service import refusal
+        out_of_service = refusal(db.session, selected_console_ids)
+        if out_of_service:
+            return jsonify({"error": out_of_service}), 409
 
         # Free only flags with no live owner. The old check looked at desk
         # bookings alone and could take a PC from an active QR/kiosk session.
@@ -2298,6 +2330,11 @@ def _assign_console_to_multiple_bookings_core(console_id, additional_console_ids
         reserved_ids = (item.squad_details or {}).get("desk_console_ids", []) if item else []
         if reserved_ids and set(selected_console_ids) != set(reserved_ids):
             return {"error": "These bookings must start on their reserved consoles. Start different console assignments separately."}, 409
+
+    from app.services.station_service import refusal
+    out_of_service = refusal(db.session, selected_console_ids)
+    if out_of_service:
+        return {"error": out_of_service}, 409
 
     for selected_console_id in selected_console_ids:
         stale_current = db.session.execute(

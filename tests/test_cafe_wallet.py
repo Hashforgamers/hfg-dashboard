@@ -112,6 +112,7 @@ def env(monkeypatch):
     load('app.services.pricing_math','app/services/pricing_math.py')
     load('app.services.slot_capacity','app/services/slot_capacity.py')
     load('app.services.cafe_slot_reservations','app/services/cafe_slot_reservations.py')
+    load('app.services.station_service','app/services/station_service.py')
     load('app.services.cafe_session_pricing','app/services/cafe_session_pricing.py')
     load('app.services.rate_card_pricing','app/services/rate_card_pricing.py')
     methods=load('app.services.payment_methods','app/services/payment_methods.py')
