@@ -374,3 +374,27 @@ def test_no_action_after_the_tv_locked_itself(booked, monkeypatch):
     CafeError = sys.modules['app.services.cafe_wallet_service'].CafeError
     with pytest.raises(CafeError, match='TV is locked'):
         ed().staff_extend(se().lock_row(rid, vendor_id=1), {'minutes': 15, 'idempotency_key': 'tv-late-1'}, ACTOR)
+
+
+def test_a_cafe_can_hold_tvs_open_like_pcs(booked, monkeypatch):
+    e, rid, end, _ = booked
+    call(e, 'put', f'{BASE}/settings', {'session_end': {'hold_open': True}})
+    row = tick(e, monkeypatch, rid, end - timedelta(minutes=4))
+    assert row.end_decision['can_hold'] is True and 'the TV stays open' in row.end_decision['message']
+    row.last_seen_at = end - timedelta(seconds=70); e.db.session.commit()
+    row = tick(e, monkeypatch, rid, end - timedelta(seconds=60))
+    assert row.status == 'staff_hold' and row.reserved_until == end + timedelta(minutes=10)
+    assert emitted(e, 'session.extended', 'device_1')[-1]['session']['runtimeState'] == 'staff_hold'
+    row = tick(e, monkeypatch, rid, end + timedelta(minutes=3))
+    assert row.ended_at is None  # still playing while the desk decides
+    row = tick(e, monkeypatch, rid, end + timedelta(minutes=10, seconds=2))
+    assert row.ended_at == end + timedelta(minutes=10) and row.end_decision['status'] == 'ending'
+    assert se().snapshot(row)['billing']['total_paise'] > 0
+    assert emitted(e, 'device.lock.requested', 'device_1')
+
+
+def test_the_hold_needs_the_staff_card(booked, monkeypatch):
+    e, rid, end, _ = booked
+    call(e, 'put', f'{BASE}/settings', {'session_end': {'hold_open': True, 'staff_card': False}})
+    tick(e, monkeypatch, rid, end - timedelta(seconds=60))
+    assert tick(e, monkeypatch, rid, end + timedelta(seconds=2)).ended_at == end

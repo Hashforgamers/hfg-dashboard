@@ -266,6 +266,87 @@ def test_session_start_unlocks_and_backend_expiry_locks_without_overtime(tv):
         assert station['device']['capabilityVerification']['lockEnforcement']['status'] == 'DEVICE_REPORTED_SUCCESS'
 
 
+def _state(e):
+    return e.client.get('/api/kiosk/device/state', headers=auth('agent-secret')).json
+
+
+def _lapse(e):
+    e.db.session.execute(text("UPDATE device_commands SET expires_at=now()-interval '1 second' WHERE command_status='PENDING'"))
+    e.db.session.commit()
+
+
+def test_a_lock_the_tv_missed_while_off_is_asked_once_more(tv):
+    e = tv
+    with e.app.app_context():
+        row, qr = running_tv_session(e)
+        e.engine.dispatch()
+        row = e.db.session.get(e.engine.RuntimeSession, row.id)
+        row.reserved_until = datetime.utcnow() - timedelta(seconds=5); e.db.session.commit()
+        e.engine.tick()
+        assert commands(e)[-1]['reason'] == 'session_expired'
+        _lapse(e)  # the TV was off when the session ended
+        back = _state(e)
+        assert [(c['commandType'], c['reason']) for c in back['pendingCommands']] == [('LOCK', 'tv_back_online')]
+        assert len(_state(e)['pendingCommands']) == 1 and len(commands(e)) == 3  # asking twice does not add another
+        _lapse(e)
+        assert _state(e)['pendingCommands'] == [] and len(commands(e)) == 3  # one retry, never a loop
+
+
+def test_a_missed_unlock_is_repeated_only_for_the_session_still_running(tv):
+    e = tv
+    with e.app.app_context():
+        row, qr = running_tv_session(e)
+        e.engine.dispatch()
+        _lapse(e)
+        again = _state(e)['pendingCommands']
+        assert [(c['commandType'], c['sessionId']) for c in again] == [('UNLOCK', row.id)]
+
+
+def test_a_staff_lock_during_a_session_is_never_repeated_late(tv):
+    e = tv
+    with e.app.app_context():
+        running_tv_session(e)
+        e.engine.dispatch()
+        sent = e.client.post('/api/vendors/1/console-devices/1/commands', headers=auth(vendor_token(e)), json={'commandType': 'LOCK'})
+        assert sent.status_code == 202
+        _lapse(e)
+        assert _state(e)['pendingCommands'] == []
+
+
+def test_state_names_the_cafe_and_a_new_tv_is_locked_at_once(tv):
+    e = tv
+    with e.app.app_context():
+        assert _state(e)['cafe'] == {'name': 'Test Cafe', 'logoUrl': None}
+        e.db.session.execute(text("""CREATE TABLE IF NOT EXISTS vendor_profile_images(vendor_id integer, image_url text);
+            INSERT INTO vendor_profile_images VALUES (1, 'https://img.example/logo.png')"""))
+        e.db.session.commit()
+        assert _state(e)['cafe']['logoUrl'] == 'https://img.example/logo.png'
+        e.db.session.execute(text('DROP TABLE vendor_profile_images')); e.db.session.commit()
+    code = e.client.post('/api/kiosk/device/pairing/challenges', json={'deviceType': 'CONSOLE_TV', 'tvPlatform': 'ANDROID_TV'}).json
+    e.client.post('/api/vendors/1/console-devices/pairing/approve', headers=auth(vendor_token(e)),
+                  json={'pairingCode': code['pairingCode'], 'consoleId': 3})
+    token = e.client.post(f"/api/kiosk/device/pairing/challenges/{code['challengeId']}/claim",
+                          json={'claimSecret': code['claimSecret']}).json['deviceToken']
+    first = e.client.get('/api/kiosk/device/state', headers=auth(token)).json['pendingCommands']
+    assert [(c['commandType'], c['reason']) for c in first] == [('LOCK', 'paired')]
+
+
+def test_a_tv_can_unlink_with_its_bearer_and_a_pc_still_needs_its_body(tv):
+    e = tv
+    import ast
+    from flask import request
+    fn = next(n for n in ast.parse((ROOT / 'app/routes.py').read_text()).body
+              if isinstance(n, ast.FunctionDef) and n.name == 'kiosk_unlink')
+    fn.decorator_list = []
+    scope = dict(request=request, db=e.db, text=text, jsonify=jsonify, _invalidate_vendor_caches=lambda vendor_id: None)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), '<unlink>', 'exec'), scope)
+    e.app.add_url_rule('/unlink', view_func=scope['kiosk_unlink'], methods=['POST'])
+    assert e.client.post('/unlink', headers=auth('agent-other')).status_code == 401
+    assert e.client.post('/unlink', headers=auth('nonsense')).status_code == 401
+    assert e.client.post('/unlink', headers=auth('agent-secret')).json['closed'] == 1
+    assert e.client.get('/api/kiosk/device/state', headers=auth('agent-secret')).status_code == 401
+
+
 def test_pc_kiosk_session_keeps_existing_overtime_and_gets_no_tv_traffic(tv):
     e = tv
     with e.app.app_context():
@@ -310,7 +391,8 @@ def test_stale_superseded_and_expired_results_cannot_reopen_a_station(tv):
         expired = e.client.post(f'/api/kiosk/device/commands/{lock_id}/result', headers=auth('agent-secret'), json={'status': 'SUCCEEDED'})
         assert expired.status_code == 409 and expired.json['code'] == 'command_expired'
         state = e.client.get('/api/kiosk/device/state', headers=auth('agent-secret')).json
-        assert state['display']['controlStatus'] == 'FAILED' and state['display']['security'] == 'NOT_SECURE'
+        # The TV is back, so it is asked once more; the late answer still proves nothing.
+        assert state['display']['controlStatus'] == 'PENDING' and state['display']['security'] == 'NOT_SECURE'
 
 
 def test_late_unlock_success_after_end_triggers_relock(tv):

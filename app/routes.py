@@ -2876,7 +2876,17 @@ def kiosk_start_session():
 def kiosk_unlink():
     from app.services.kiosk_security import linked_identity, KioskError, positive_id
     data = request.get_json(silent=True) or {}
-    identity = linked_identity(data.get("session_token"))
+    token = data.get("session_token")
+    if token is None:
+        # A PS TV unlinks with its bearer and no body; PC kiosks send session_token.
+        from app.services.kiosk_security import bearer_token
+        try:
+            from app.services import console_tv
+            if console_tv.ready() and console_tv.device_link(bearer_token()):
+                token = bearer_token()
+        except (ImportError, KioskError):
+            pass
+    identity = linked_identity(token)
     for field in ("console_id", "vendor_id"):
         if data.get(field) is not None and positive_id(data[field]) != identity[field]:
             raise KioskError(field + "_mismatch", 403)

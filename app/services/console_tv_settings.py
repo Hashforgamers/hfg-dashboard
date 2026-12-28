@@ -60,6 +60,7 @@ DEFAULTS = {
         'show_extend_qr': True,
         'review_url': '',
         'staff_card': True,
+        'hold_open': False,
     },
     'idle': {
         'screen_off_minutes': 0,
@@ -176,6 +177,7 @@ VALIDATORS = {
         'show_extend_qr': lambda v: _bool(v, 'show_extend_qr'),
         'review_url': _review_url,
         'staff_card': lambda v: _bool(v, 'staff_card'),
+        'hold_open': lambda v: _bool(v, 'hold_open'),
     },
     'idle': {
         'screen_off_minutes': lambda v: _int(v, 'screen_off_minutes', 0, 240),
