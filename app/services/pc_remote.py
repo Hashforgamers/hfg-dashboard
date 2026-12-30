@@ -1258,20 +1258,36 @@ def search_catalog(query, store='steam'):
 
 # ----------------------------------------------------------------- screens
 
+# The dashboard's screen wall asks for 480 px pictures; a PC that staff opened, for 1280 px.
+WALL_MAX_WIDTH = 480
+
+
 def _watching(link):
-    """A screenshot/screen-watch for this PC is open: only then do we accept its screen."""
+    """A screenshot/screen-watch for this PC is open: only then do we accept its screen.
+
+    Copying the screen every few seconds, with the privacy mark on top, can make a game stutter. So
+    the wall (small pictures of every PC, open all day) ends for a PC once a game opens on it.
+    """
     rows = db.session.execute(text("""
         SELECT action, params, created_at, status FROM pc_remote_commands
         WHERE link_id=:l AND action IN ('screen_watch','screenshot') AND created_at >= :since
             AND status NOT IN ('cancelled','rejected','failed','expired')"""),
         {'l': link.id, 'since': utcnow() - timedelta(seconds=330)}).mappings().all()
     now = utcnow()
+    in_game = None
     for row in rows:
         if row['action'] == 'screenshot':
             if row['status'] in OPEN and (now - row['created_at']).total_seconds() <= 120:
                 return True
             continue
-        seconds = (_json(row['params']) or {}).get('seconds') or 60
+        params = _json(row['params']) or {}
+        if (params.get('max_width') or 640) <= WALL_MAX_WIDTH:
+            if in_game is None:
+                from app.services.pc_control import in_game as check
+                in_game = check(link)
+            if in_game:
+                continue  # Refusing the picture (409) makes the kiosk stop capturing.
+        seconds = params.get('seconds') or 60
         if (now - row['created_at']).total_seconds() <= seconds + 15:
             return True
     return False

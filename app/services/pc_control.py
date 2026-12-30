@@ -280,6 +280,15 @@ def _guess(inventory):
     return None
 
 
+def in_game(link):
+    """This PC's kiosk says a game is open or opening right now."""
+    if not ready():
+        return False
+    return bool(db.session.execute(text("""
+        SELECT 1 FROM kiosk_pc_activity WHERE link_id=:l AND state IN ('launching','playing') AND updated_at >= :since"""),
+        {'l': link.id, 'since': utcnow() - timedelta(seconds=ACTIVITY_FRESH_SECONDS)}).first())
+
+
 def now_playing(vendor_id):
     """console_id -> {state, game, since, foreground, source, updated_at} for this cafe's PCs."""
     out = {}
