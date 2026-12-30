@@ -936,7 +936,8 @@ def save_lan_peers(link, data):
             heard[console_id] = seen
     mine = set(_pcs(link.vendor_id)) if heard else set()
     accepted = 0
-    for console_id, seen in heard.items():
+    # Always in the same order: PCs reporting each other at the same moment would deadlock otherwise.
+    for console_id, seen in sorted(heard.items()):
         if console_id not in mine:
             continue
         db.session.execute(text("""
