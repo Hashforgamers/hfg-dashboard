@@ -280,13 +280,25 @@ def _guess(inventory):
     return None
 
 
-def in_game(link):
-    """This PC's kiosk says a game is open or opening right now."""
+def in_game(link_id, console_id):
+    """The kiosk says a game is open or opening right now, or the gamer has the whole PC: games
+    they start from the Windows desktop are not reported by the kiosk."""
     if not ready():
         return False
-    return bool(db.session.execute(text("""
+    if db.session.execute(text("""
         SELECT 1 FROM kiosk_pc_activity WHERE link_id=:l AND state IN ('launching','playing') AND updated_at >= :since"""),
-        {'l': link.id, 'since': utcnow() - timedelta(seconds=ACTIVITY_FRESH_SECONDS)}).first())
+            {'l': link_id, 'since': utcnow() - timedelta(seconds=ACTIVITY_FRESH_SECONDS)}).first():
+        return True
+    return console_id in whole_pcs([console_id])
+
+
+def whole_pcs(console_ids):
+    """Which of these PCs are handed over to a gamer now (app/services/pc_whole_session.py)."""
+    if not console_ids or not db.session.execute(text("SELECT to_regclass('pc_whole_sessions')")).scalar():
+        return set()
+    return set(db.session.execute(text(
+        "SELECT console_id FROM pc_whole_sessions WHERE console_id = ANY(:c) AND state='open'"),
+        {'c': list(console_ids)}).scalars())
 
 
 def now_playing(vendor_id):

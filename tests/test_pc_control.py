@@ -343,10 +343,10 @@ def test_the_screen_wall_leaves_a_pc_alone_while_a_game_is_open(api):
         client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
         jpeg = dict(PC1, **{'Content-Type': 'image/jpeg'})
 
-        def watch(**params):
+        def watch(status=201, **params):
             got = client.post('/api/cafe/1/pc-commands', headers=owner, json={
                 'action': 'screen_watch', 'console_ids': [1], 'params': {'seconds': 60, **params}})
-            assert got.status_code == 201
+            assert got.status_code == status
 
         def upload():
             return client.post('/api/kiosk/screen', headers=jpeg, data=b'\xff\xd8\xff\xe0' + b'0' * 2000).status_code
@@ -360,6 +360,7 @@ def test_the_screen_wall_leaves_a_pc_alone_while_a_game_is_open(api):
         for value in ('launching', 'playing'):
             state(value)
             assert upload() == 409  # the kiosk stops capturing on this answer
+            watch(status=409, interval=5, max_width=480)  # and a wall left open can't start it again
         # Staff opened this PC: that is on purpose and still works.
         watch(interval=5, max_width=1280)
         assert upload() == 200
@@ -372,3 +373,36 @@ def test_the_screen_wall_leaves_a_pc_alone_while_a_game_is_open(api):
         assert upload() == 409
         state('session')
         assert upload() == 200
+
+
+def test_the_screen_wall_leaves_a_handed_over_pc_alone(api):
+    """Games started from the Windows desktop are not reported, so the hand-over itself counts."""
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        jpeg = dict(PC1, **{'Content-Type': 'image/jpeg'})
+
+        def watch(width):
+            return client.post('/api/cafe/1/pc-commands', headers=owner, json={
+                'action': 'screen_watch', 'console_ids': [1], 'params': {'seconds': 60, 'interval': 5, 'max_width': width}}).status_code
+
+        def upload():
+            return client.post('/api/kiosk/screen', headers=jpeg, data=b'\xff\xd8\xff\xe0' + b'0' * 2000).status_code
+
+        def shown():
+            return {i['console_id']: i['whole_pc'] for i in client.get('/api/cafe/1/pc-fleet', headers=owner).json['items']}[1]
+
+        assert watch(480) == 201 and upload() == 200 and shown() is False  # also before the migration ran
+        raw = e.db.engine.raw_connection()
+        try:
+            raw.cursor().execute((ROOT / 'sql/20261225_pc_whole_sessions.sql').read_text()); raw.commit()
+        finally:
+            raw.close()
+        e.db.session.execute(text("""INSERT INTO pc_whole_sessions (id, vendor_id, console_id, state, created_at)
+            VALUES ('11111111-1111-1111-1111-111111111111', 1, 1, 'open', now())""")); e.db.session.commit()
+        assert shown() is True and upload() == 409 and watch(480) == 409
+        assert watch(1280) == 201 and upload() == 200  # staff opened this PC on purpose
+        e.db.session.execute(text("DELETE FROM pc_remote_commands WHERE action='screen_watch'"))
+        e.db.session.execute(text("UPDATE pc_whole_sessions SET state='done'")); e.db.session.commit()
+        assert shown() is False and watch(480) == 201 and upload() == 200
