@@ -334,3 +334,41 @@ def test_owner_can_give_and_take_pc_control_per_role(api):
         manager = auth(staff_token(e, 'manager'))
         assert start(manager).status_code == 403
         assert client.post('/api/cafe/1/pc-commands', headers=manager, json={'action': 'unlock_pc', 'console_ids': [1]}).status_code == 403
+
+
+def test_the_screen_wall_leaves_a_pc_alone_while_a_game_is_open(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        client.post('/api/kiosk/inventory', headers=PC1, json=inventory(ALL))
+        jpeg = dict(PC1, **{'Content-Type': 'image/jpeg'})
+
+        def watch(**params):
+            got = client.post('/api/cafe/1/pc-commands', headers=owner, json={
+                'action': 'screen_watch', 'console_ids': [1], 'params': {'seconds': 60, **params}})
+            assert got.status_code == 201
+
+        def upload():
+            return client.post('/api/kiosk/screen', headers=jpeg, data=b'\xff\xd8\xff\xe0' + b'0' * 2000).status_code
+
+        def state(value):
+            assert client.post('/api/kiosk/activity', headers=PC1, json={'state': value, 'game': {'name': 'CS2'}}).json['stored']
+
+        watch(interval=5, max_width=480)
+        state('session')
+        assert upload() == 200
+        for value in ('launching', 'playing'):
+            state(value)
+            assert upload() == 409  # the kiosk stops capturing on this answer
+        # Staff opened this PC: that is on purpose and still works.
+        watch(interval=5, max_width=1280)
+        assert upload() == 200
+        e.db.session.execute(text("DELETE FROM pc_remote_commands WHERE params->>'max_width' = '1280'")); e.db.session.commit()
+        assert upload() == 409
+        # The game closed, or its last report is too old to trust: the wall works again.
+        e.db.session.execute(text("UPDATE kiosk_pc_activity SET updated_at = updated_at - interval '10 minutes'")); e.db.session.commit()
+        assert upload() == 200
+        state('playing')
+        assert upload() == 409
+        state('session')
+        assert upload() == 200
