@@ -9,7 +9,7 @@ import socketio
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-BOOKING_SOCKET_URL = os.getenv("BOOKING_SOCKET_URL", "wss://hfg-booking-hmnx.onrender.com")
+BOOKING_SOCKET_URL = os.getenv("BOOKING_SOCKET_URL", "wss://hfg-booking.onrender.com")
 BOOKING_NAMESPACE = os.getenv("BOOKING_BRIDGE_NAMESPACE")  # optional, e.g. "/booking"
 
 _sio = socketio.Client(
