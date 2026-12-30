@@ -167,3 +167,24 @@ def test_shift_at_matches_across_naive_and_aware_datetimes(env):
     assert svc.shift_at(naive_windows, (base + timedelta(hours=1)).replace(tzinfo=timezone.utc).astimezone(ist))[:2] == ('a', 'Sam')
     assert svc.shift_at(naive_windows, (base + timedelta(hours=5)).replace(tzinfo=timezone.utc))[:2] == ('b', 'Riya')
     assert svc.naive_utc(datetime(2026, 12, 6, 12, 0, tzinfo=ist)) == datetime(2026, 12, 6, 6, 30)
+
+
+def test_activity_of_one_shift_lists_only_that_shift(env):
+    e = env; client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam', 'owner'))
+    with e.app.app_context():
+        start = datetime(2026, 12, 30, 10, 0)
+        shift = dict(vendor_id=1, actor_id='1', actor_name='Arun', opening_cash=0)
+        e.db.session.add_all([
+            e.m.CafeShift(id='first', opened_at=start, closed_at=start + timedelta(hours=2), **shift),
+            e.m.CafeShift(id='second', opened_at=start + timedelta(hours=2), **shift)])
+        for action, hours, details in [('before', -1, {}), ('menu.hidden', 1, {'item': 'Nimbus'}),
+                                       ('shift.closed', 2.001, {'shift_id': 'first'}), ('menu.added', 3, {'item': 'Sprite'})]:
+            e.db.session.add(e.m.CafeAudit(vendor_id=1, actor_id='1', actor_name='Arun', action=action, details=details,
+                                           created_at=start + timedelta(hours=hours)))
+        e.db.session.commit()
+        listed = lambda shift_id: client.get(f'/api/cafe/1/activity?page=1&shift_id={shift_id}', headers=sam)
+        assert [r['action'] for r in listed('first').json['items']] == ['shift.closed', 'menu.hidden']
+        second = [r['action'] for r in listed('second').json['items']]
+        assert 'menu.added' in second and 'shift.closed' not in second
+        assert listed('missing').status_code == 404

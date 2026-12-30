@@ -77,7 +77,7 @@ def create_app():
     CORS(app, 
      origins=app.config.get("CORS_ALLOWED_ORIGINS", "*"),
      methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-     allow_headers=["Content-Type", "Authorization", "X-Requested-With", "Cache-Control", "Pragma", "Expires"],
+     allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-Staff-Token", "Cache-Control", "Pragma", "Expires"],
      # The screen wall reads when a PC's picture was taken, to mark old pictures.
      expose_headers=["X-Captured-At"],
      supports_credentials=False
@@ -207,6 +207,8 @@ def create_app():
     register_cafe_runtime(app, socketio)
     from app.services.cafe_audit_hooks import install_cafe_audit_hooks
     install_cafe_audit_hooks(app)
+    from app.services.staff_activity import install_staff_activity
+    install_staff_activity(app)
 
     from app.controllers.kiosk_controller import bp_kiosk, install_kiosk_errors
     app.register_blueprint(bp_kiosk)
