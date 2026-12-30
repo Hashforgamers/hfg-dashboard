@@ -5083,9 +5083,10 @@ def add_pass_type():
 
 @dashboard_service.route('/vendor/<int:vendor_id>/extra-services', methods=['GET'])
 def get_extra_services(vendor_id):
-    """Get all categories and menu items"""
+    """Get all categories and menu items (?include_hidden=1 adds each category's hidden_menus)"""
     try:
-        result, status_code = ExtraServiceService.get_categories_with_menus(vendor_id)
+        include_hidden = request.args.get('include_hidden') == '1'
+        result, status_code = ExtraServiceService.get_categories_with_menus(vendor_id, include_hidden)
         return jsonify(result), status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500

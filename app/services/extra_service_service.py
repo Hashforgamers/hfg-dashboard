@@ -52,8 +52,33 @@ class ExtraServiceService:
             amenity.available = bool(active_item_exists)
     
     @staticmethod
-    def get_categories_with_menus(vendor_id):
-        """Get all active categories with their menu items for a vendor"""
+    def _menu_json(menu):
+        return {
+            'id': menu.id,
+            'name': menu.name,
+            'price': float(menu.price),  # Ensure float for JSON
+            'description': menu.description or '',
+            'is_active': bool(menu.is_active),
+            'stock_quantity': int(menu.stock_quantity) if menu.stock_quantity is not None else None,
+            'stock_unit': menu.stock_unit or 'units',
+            'low_stock_threshold': int(menu.low_stock_threshold or 0),
+            'is_low_stock': bool(
+                menu.stock_quantity is not None
+                and int(menu.stock_quantity) <= int(menu.low_stock_threshold or 0)
+            ),
+            'images': [
+                {'id': img.id, 'image_url': img.image_url, 'public_id': img.public_id}
+                for img in menu.images
+            ]
+        }
+
+    @staticmethod
+    def get_categories_with_menus(vendor_id, include_hidden=False):
+        """Active categories with their menu items for a vendor.
+
+        include_hidden adds `hidden_menus` to each category: items that were switched off or
+        deleted. They stay out of `menus`, which every ordering screen sells from.
+        """
         try:
             current_app.logger.info(f"Fetching extra services for vendor {vendor_id}")
             
@@ -77,37 +102,10 @@ class ExtraServiceService:
             total_items = 0
             
             for category in categories:
-                # Filter only active menu items
-                active_menus = [menu for menu in category.menus if menu.is_active]
-                
-                menu_items = []
-                for menu in active_menus:
-                    # Get menu images
-                    menu_images = []
-                    for img in menu.images:
-                        menu_images.append({
-                            'id': img.id,
-                            'image_url': img.image_url,
-                            'public_id': img.public_id
-                        })
-
-                    menu_item = {
-                        'id': menu.id,
-                        'name': menu.name,
-                        'price': float(menu.price),  # Ensure float for JSON
-                        'description': menu.description or '',
-                        'is_active': menu.is_active,
-                        'stock_quantity': int(menu.stock_quantity) if menu.stock_quantity is not None else None,
-                        'stock_unit': menu.stock_unit or 'units',
-                        'low_stock_threshold': int(menu.low_stock_threshold or 0),
-                        'is_low_stock': bool(
-                            menu.stock_quantity is not None
-                            and int(menu.stock_quantity) <= int(menu.low_stock_threshold or 0)
-                        ),
-                        'images': menu_images
-                    }
-                    menu_items.append(menu_item)
-                    total_items += 1
+                # By id, so an item keeps its place in the list after it is edited or sold.
+                menus = sorted(category.menus, key=lambda menu: menu.id)
+                menu_items = [ExtraServiceService._menu_json(menu) for menu in menus if menu.is_active]
+                total_items += len(menu_items)
 
                 category_data = {
                     'id': category.id,
@@ -117,6 +115,10 @@ class ExtraServiceService:
                     'menu_count': len(menu_items),
                     'menus': menu_items
                 }
+                if include_hidden:
+                    category_data['hidden_menus'] = [
+                        ExtraServiceService._menu_json(menu) for menu in menus if not menu.is_active
+                    ]
                 result.append(category_data)
 
             current_app.logger.info(f"Found {len(categories)} categories with {total_items} total menu items")
@@ -334,9 +336,10 @@ class ExtraServiceService:
             else:
                 low_stock_threshold = 0
 
-        # Check if menu item name already exists in this category
+        # Only items on the menu block a name; a hidden or deleted one must not.
             existing = db.session.query(ExtraServiceMenu).filter(
                    ExtraServiceMenu.category_id == category_id,
+                   ExtraServiceMenu.is_active == True,
                    ExtraServiceMenu.name.ilike(name)
             ).first()
 
@@ -740,6 +743,16 @@ class ExtraServiceService:
 
             if not menu_item:
                 return {'success': False, 'error': 'Menu item not found'}, 404
+
+            if is_active and not menu_item.is_active:
+                duplicate = db.session.query(ExtraServiceMenu.id).filter(
+                    ExtraServiceMenu.category_id == category_id,
+                    ExtraServiceMenu.id != menu_item.id,
+                    ExtraServiceMenu.is_active == True,
+                    ExtraServiceMenu.name.ilike(menu_item.name)
+                ).first()
+                if duplicate:
+                    return {'success': False, 'error': f'{menu_item.name} is already on the menu in this category'}, 409
 
             menu_item.is_active = bool(is_active)
             ExtraServiceService._sync_food_amenity(vendor_id)
