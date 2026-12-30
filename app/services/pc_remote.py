@@ -550,6 +550,12 @@ def create(vendor_id, actor, role, data, can_unlock=False):
                 skipped.append({'console_id': console_id, 'console_name': name, 'busy': True,
                                 'reason': 'A gamer is playing on this PC.'})
                 continue
+            if action == 'screen_watch' and params['max_width'] <= WALL_MAX_WIDTH:
+                from app.services.pc_control import in_game
+                if in_game(link_id, console_id):
+                    skipped.append({'console_id': console_id, 'console_name': name, 'busy': True,
+                                    'reason': 'A game is open. Open this PC to see its screen.'})
+                    continue
             run_params, run_link, run_console = params, link_id, console_id
         command_id = str(uuid.uuid4())
         row = {'id': command_id, 'batch_id': batch_id, 'vendor_id': vendor_id, 'console_id': run_console,
@@ -930,7 +936,8 @@ def save_lan_peers(link, data):
             heard[console_id] = seen
     mine = set(_pcs(link.vendor_id)) if heard else set()
     accepted = 0
-    for console_id, seen in heard.items():
+    # Always in the same order: PCs reporting each other at the same moment would deadlock otherwise.
+    for console_id, seen in sorted(heard.items()):
         if console_id not in mine:
             continue
         db.session.execute(text("""
@@ -1091,10 +1098,11 @@ def fleet(vendor_id, role, can_control, can_unlock):
         ORDER BY console_id, COALESCE(finished_at, created_at) DESC"""),
         {'v': vendor_id, 'a': list(DOWNLOAD_ACTIONS), 'since': utcnow() - timedelta(days=1)}).mappings().all()}
     now = utcnow()
-    playing, open_sessions = {}, {}
+    playing, open_sessions, whole = {}, {}, set()
     try:
         from app.services import pc_control
         playing = pc_control.now_playing(vendor_id)
+        whole = pc_control.whole_pcs(list(names))
         if pc_control.ready():
             pc_control._expire(vendor_id=vendor_id)
             db.session.commit()
@@ -1146,6 +1154,8 @@ def fleet(vendor_id, role, can_control, can_unlock):
             'downloads': _downloads(open_by_pc.get(console_id, [])),
             'last_download': last_download.get(console_id),
             'now_playing': playing.get(console_id),
+            # The gamer has the Windows desktop, so the kiosk can't say which game is open.
+            'whole_pc': console_id in whole,
             'remote_sessions': open_sessions.get(console_id, []),
         })
     from app.services.kiosk_pc_settings import _console_names
@@ -1267,6 +1277,7 @@ def _watching(link):
 
     Copying the screen every few seconds, with the privacy mark on top, can make a game stutter. So
     the wall (small pictures of every PC, open all day) ends for a PC once a game opens on it.
+    create() does not start it there either.
     """
     rows = db.session.execute(text("""
         SELECT action, params, created_at, status FROM pc_remote_commands
@@ -1284,7 +1295,7 @@ def _watching(link):
         if (params.get('max_width') or 640) <= WALL_MAX_WIDTH:
             if in_game is None:
                 from app.services.pc_control import in_game as check
-                in_game = check(link)
+                in_game = check(link.id, link.console_id)
             if in_game:
                 continue  # Refusing the picture (409) makes the kiosk stop capturing.
         seconds = params.get('seconds') or 60
