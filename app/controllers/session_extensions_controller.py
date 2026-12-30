@@ -86,11 +86,20 @@ def current_session():
             timer=state['session'],display=state['display'],station=state['station'],pending_commands=state['pendingCommands'])
     row=RuntimeSession.query.filter_by(link_id=link.id,ended_at=None).order_by(RuntimeSession.started_at.desc()).first()
     if not row:
-        return jsonify(session=None,capabilities=pc_capabilities(link.vendor_id),server_time=service.stamp(service.datetime.utcnow()),
+        # A session that was moved to another PC is over here, also for a kiosk that missed the event.
+        return jsonify(session=moved_away(link),capabilities=pc_capabilities(link.vendor_id),server_time=service.stamp(service.datetime.utcnow()),
             **pc_settings_marker(link.vendor_id,link))
     service.seen(row)
     result=service.snapshot(row);db.session.commit();service.dispatch()
     return jsonify(session=result,capabilities=pc_capabilities(link.vendor_id),**pc_settings_marker(link.vendor_id,link))
+
+def moved_away(link):
+    try:
+        from app.services.session_move import ended_for_old_pc
+        return ended_for_old_pc(link)
+    except ImportError: return None
+    except Exception:
+        db.session.rollback();return None
 
 def pc_capabilities(vendor_id):
     # Additive, PC kiosks only: kiosk_settings_v1 means GET /api/kiosk/settings and

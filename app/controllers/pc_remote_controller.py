@@ -255,6 +255,27 @@ def start_session_on_pc(vendor_id, console_id):
     return jsonify(pc_session_start.start_again(vendor_id, actor, console_id))
 
 
+# ---- the gamer moves to another PC while playing (the game is not on this one, a PC breaks down).
+
+MOVE_ACCESS = ('booking.manage', 'gaming.manage')
+
+
+@bp_pc_remote.get('/api/cafe/<int:vendor_id>/session-moves/<int:console_id>')
+@jwt_required()
+def list_session_moves(vendor_id, console_id):
+    from app.services import session_move
+    staff_actor(vendor_id, MOVE_ACCESS)
+    return jsonify(session_move.options(vendor_id, console_id))
+
+
+@bp_pc_remote.post('/api/cafe/<int:vendor_id>/session-moves/<int:console_id>')
+@jwt_required()
+def move_session(vendor_id, console_id):
+    from app.services import session_move
+    actor = staff_actor(vendor_id, MOVE_ACCESS)
+    return jsonify(session_move.move(vendor_id, actor, console_id, _body().get('to_console_id')))
+
+
 @bp_pc_remote.post('/api/cafe/<int:vendor_id>/pc-remote-sessions')
 @jwt_required()
 def start_remote_session(vendor_id):
