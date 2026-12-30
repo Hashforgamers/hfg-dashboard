@@ -518,6 +518,17 @@ def desk_activity(vendor_id):
     offset = (page-1)*size
     queries = [CafeAudit.query.filter_by(vendor_id=vendor_id), CafeLedger.query.filter_by(vendor_id=vendor_id)]
     models = [CafeAudit, CafeLedger]
+    if request.args.get('shift_id'):
+        shift = CafeShift.query.filter_by(id=request.args['shift_id'], vendor_id=vendor_id).first()
+        if not shift:
+            raise CafeError('Shift not found', 404)
+        # Rows that name a shift belong to it (a close is written just after closed_at); the rest go by time.
+        for index, model in enumerate(models):
+            named = CafeAudit.details['shift_id'].as_string() if index == 0 else CafeLedger.shift_id
+            during = [named.is_(None), model.created_at >= shift.opened_at]
+            if shift.closed_at:
+                during.append(model.created_at < shift.closed_at)
+            queries[index] = queries[index].filter(or_(named == shift.id, and_(*during)))
     for index, model in enumerate(models):
         query = queries[index]
         if request.args.get('staff'):

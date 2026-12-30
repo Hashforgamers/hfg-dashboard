@@ -10,6 +10,7 @@ from flask import current_app
 from sqlalchemy.orm import joinedload
 from app.services import form_validation as fv
 from app.services import menu_photos
+from app.services.staff_activity import describe
 
 class ExtraServiceService:
 
@@ -232,6 +233,7 @@ class ExtraServiceService:
 
             db.session.add(category)
             db.session.commit()
+            describe('menu.category_added', category=name)
 
             return {
                 'success': True,
@@ -404,6 +406,7 @@ class ExtraServiceService:
                    image_error = 'The item was saved, but its photo could not be added. Edit the item to try again.'
 
             db.session.commit()
+            describe('menu.added', item=name, price=price, stock=stock_quantity)
             current_app.logger.info(f"Menu item created successfully: {name} (ID: {menu_item.id})")
 
             # Ensure Food amenity is enabled when at least one menu exists.
@@ -453,6 +456,8 @@ class ExtraServiceService:
             if not category:
                 return {'error': 'Category not found'}, 404
 
+            describe('menu.category_deleted', category=category.name, items=', '.join(
+                menu.name for menu in category.menus if menu.is_active)[:500] or None)
             # Soft delete category and its menus
             category.is_active = False
             db.session.query(ExtraServiceMenu).filter(
@@ -486,6 +491,7 @@ class ExtraServiceService:
                 return {'error': 'Menu item not found'}, 404
 
             menu_item.is_active = False
+            describe('menu.deleted', item=menu_item.name, stock=menu_item.stock_quantity)
             ExtraServiceService._sync_food_amenity(vendor_id)
             db.session.commit()
 
@@ -561,6 +567,7 @@ class ExtraServiceService:
                     return {'success': False, 'error': 'low_stock_threshold cannot be negative'}, 400
                 menu_item.low_stock_threshold = threshold
 
+            describe('menu.stock_changed', item=menu_item.name, **{'from': menu_item.stock_quantity, 'to': next_qty})
             menu_item.stock_quantity = next_qty
             db.session.commit()
 
@@ -601,6 +608,8 @@ class ExtraServiceService:
                 return {'success': False, 'error': 'Menu item not found'}, 404
 
             category = menu_item.category
+            tracked = ('name', 'price', 'description', 'stock_quantity', 'stock_unit', 'low_stock_threshold')
+            before = {field: getattr(menu_item, field) for field in tracked}
 
             if 'name' in data and data.get('name') is not None:
                 name = str(data.get('name')).strip()
@@ -692,6 +701,11 @@ class ExtraServiceService:
                         alt_text=menu_photos.credit_for(photo_url)
                     ))
 
+            changes = [f"{field.replace('_', ' ')} {before[field] if before[field] not in (None, '') else 'none'} → {getattr(menu_item, field)}"
+                       for field in tracked if (before[field] or '') != (getattr(menu_item, field) or '')]
+            if has_file or photo_url or remove_image:
+                changes.append('photo')
+            describe('menu.edited', item=before['name'], change='; '.join(changes)[:500] or 'nothing')
             db.session.commit()
 
             for public_id in old_public_ids:
@@ -755,6 +769,7 @@ class ExtraServiceService:
                     return {'success': False, 'error': f'{menu_item.name} is already on the menu in this category'}, 409
 
             menu_item.is_active = bool(is_active)
+            describe('menu.shown' if is_active else 'menu.hidden', item=menu_item.name, stock=menu_item.stock_quantity)
             ExtraServiceService._sync_food_amenity(vendor_id)
             db.session.commit()
 

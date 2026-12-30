@@ -67,12 +67,15 @@ def menu(monkeypatch):
     fv = load('form_validation_under_test', 'app/services/form_validation.py')
     fake('app.services', __path__=[], form_validation=fv, menu_photos=types.SimpleNamespace())
     fake('app.extension.extensions', db=db)
+    notes = []
+    fake('app.services.staff_activity', describe=lambda action, **details: notes.append((action, details)))
     fake('app.models.extraServiceCategory', ExtraServiceCategory=ExtraServiceCategory)
     fake('app.models.extraServiceMenu', ExtraServiceMenu=ExtraServiceMenu)
     fake('app.models.extraServiceMenuImage', ExtraServiceMenuImage=ExtraServiceMenuImage)
     fake('app.models.amenity', Amenity=Amenity)
     fake('app.services.cloudinary_services', CloudinaryMenuImageService=None)
     service = load('extra_service_under_test', 'app/services/extra_service_service.py').ExtraServiceService
+    service.notes = notes
 
     app = Flask(__name__)
     app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite://'
@@ -128,3 +131,20 @@ def test_a_hidden_name_can_be_added_again_but_not_twice(menu):
     assert menu.create_menu_item(7, 1, {'name': 'nimbus', 'price': '20'})[1] == 400
     assert menu.update_menu_item_status(7, 1, old, True)[1] == 409
     assert names(menu) == ['Nimbus']
+
+
+def test_every_menu_change_says_what_was_changed(menu):
+    nimbus = add(menu, 'Nimbus')
+    menu.update_menu_inventory(7, 1, nimbus, {'mode': 'increment', 'quantity': 6})
+    menu.update_menu_item(7, 1, nimbus, {'price': '25', 'name': 'Nimbus'})
+    menu.update_menu_item_status(7, 1, nimbus, False)
+    menu.update_menu_item_status(7, 1, nimbus, True)
+    menu.delete_menu_item(7, 1, nimbus)
+    assert menu.notes == [
+        ('menu.added', {'item': 'Nimbus', 'price': 20.0, 'stock': 24}),
+        ('menu.stock_changed', {'item': 'Nimbus', 'from': 24, 'to': 30}),
+        ('menu.edited', {'item': 'Nimbus', 'change': 'price 20.0 → 25.0'}),
+        ('menu.hidden', {'item': 'Nimbus', 'stock': 30}),
+        ('menu.shown', {'item': 'Nimbus', 'stock': 30}),
+        ('menu.deleted', {'item': 'Nimbus', 'stock': 30}),
+    ]
