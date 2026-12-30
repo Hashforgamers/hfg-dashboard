@@ -59,7 +59,7 @@ class Config:
     KIOSK_EXPIRY_ENABLED = os.getenv("KIOSK_EXPIRY_ENABLED", "true").lower() == "true"
 
     # Booking bridge
-    BOOKING_SOCKET_URL = os.getenv("BOOKING_SOCKET_URL", "wss://hfg-booking-hmnx.onrender.com")
+    BOOKING_SOCKET_URL = os.getenv("BOOKING_SOCKET_URL", "wss://hfg-booking.onrender.com")
     BOOKING_BRIDGE_NAMESPACE = os.getenv("BOOKING_BRIDGE_NAMESPACE") 
     
     RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID')

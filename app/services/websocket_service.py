@@ -35,7 +35,7 @@ socketio = SocketIO(
 # -----------------------------------------------------------------------------
 # Upstream booking service client (single persistent connection)
 # -----------------------------------------------------------------------------
-BOOKING_SOCKET_URL = os.getenv("BOOKING_SOCKET_URL", "wss://hfg-booking-hmnx.onrender.com")
+BOOKING_SOCKET_URL = os.getenv("BOOKING_SOCKET_URL", "wss://hfg-booking.onrender.com")
 BOOKING_HTTP_URL = os.getenv("BOOKING_HTTP_URL", "https://hfg-booking.onrender.com").rstrip("/")
 BOOKING_NAMESPACE = os.getenv("BOOKING_BRIDGE_NAMESPACE")  # unset or "/" => default namespace
 BOOKING_AUTH_TOKEN = os.getenv("BOOKING_AUTH_TOKEN")       # optional bearer token
