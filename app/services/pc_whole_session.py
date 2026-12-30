@@ -171,6 +171,43 @@ def end(vendor_id, actor, console_id):
     return _public(row, pc_remote._pcs(vendor_id))
 
 
+def follow_move(vendor_id, runtime_id, source, target):
+    """The session goes to another PC (session_move): lock the old one, hand over the new one if it can be.
+    The caller commits, then calls ``advance_console``."""
+    if not ready():
+        return
+    row = db.session.execute(text(
+        "SELECT * FROM pc_whole_sessions WHERE console_id=:c AND state IN ('waiting','open') FOR UPDATE"),
+        {'c': source}).mappings().first()
+    if not row:
+        return
+    now = pc_remote.utcnow()
+    opened = row['state'] == 'open'
+    db.session.execute(text("""UPDATE pc_remote_commands SET status='cancelled', finished_at=:now, message='The gamer moved to another PC'
+        WHERE id=:id AND status IN ('queued','sent')"""), {'id': row['unlock_command_id'], 'now': now})
+    _set(row['id'], state='locking' if opened else 'done', ended_at=now, finished_at=None if opened else now,
+         note='The gamer moved to another PC')
+    if _problem(vendor_id, target, pc_remote._links(vendor_id), pc_remote._inventories(vendor_id), now):
+        return  # The session runs in the kiosk there.
+    db.session.execute(text("""
+        INSERT INTO pc_whole_sessions (id, vendor_id, console_id, booking_ids, runtime_id, state,
+            requested_by_id, requested_by, requested_role, created_at, attached_at)
+        SELECT :id, vendor_id, :c, booking_ids, :r, 'waiting', requested_by_id, requested_by, requested_role, :now, :now
+        FROM pc_whole_sessions WHERE id=:old"""),
+        {'id': str(uuid.uuid4()), 'c': target, 'r': runtime_id, 'now': now, 'old': row['id']})
+
+
+def advance_console(vendor_id, console_ids):
+    if not ready():
+        return
+    ids = db.session.execute(text(
+        "SELECT id FROM pc_whole_sessions WHERE vendor_id=:v AND console_id=ANY(:c) AND state <> 'done'"),
+        {'v': vendor_id, 'c': console_ids}).scalars().all()
+    db.session.rollback()
+    for row_id in ids:
+        _advance(row_id)
+
+
 # ----------------------------------------------------------------- worker
 
 def sweep():
