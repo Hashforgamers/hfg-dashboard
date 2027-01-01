@@ -47,6 +47,8 @@ def test_cash_to_upi_moves_the_money_out_of_the_drawer(desk):
     t = desk.totals()
     # Not shown as cash given back, and still one payment.
     assert (t['expected_cash'], t['cash_returned'], t['wallet_upi'], t['payments_count']) == (0, 0, 12500, 1)
+    listed = desk.http.get(f'/api/cafe/1/shifts/{desk.shift}/cash-entries', headers=desk.staff).json
+    assert listed['entries'] == [] and listed['expected_cash'] == 0
     with desk.app.app_context():
         rows = desk.m.CafeLedger.query.order_by(desk.m.CafeLedger.id).all()
         assert [(r.amount, r.method) for r in rows] == [(12500, 'cash'), (-12500, 'cash'), (12500, 'cafe_upi')]

@@ -8,9 +8,9 @@ shift is open belongs to it:
 Amounts are integer paise.
 """
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, text
+from sqlalchemy import bindparam, func, text
 
 from app.extension.extensions import db
 from app.models.cafe_wallet import CafeShift, CafeLedger, CafeAudit, replaced_entry
@@ -63,43 +63,54 @@ def _transaction_columns():
     return _TX_COLUMNS
 
 
-def _booking_payments(vendor_id, start, end):
-    """Desk-paid booking transactions recorded in [start, end). Returns (cash, digital, count)."""
+def _desk_transactions(vendor_id, start, end):
+    """(time column, WHERE clause, params) of desk-paid booking transactions recorded in [start, end),
+    or None on a schema that cannot tell. Totals and the entry list share it so they always agree."""
     columns = _transaction_columns()
     if not {'mode_of_payment', 'amount', 'vendor_id'} <= columns:
-        return 0, 0, 0
+        return None
     # created_at is the UTC moment the payment was recorded; older schemas fall back
     # to booking_date + booking_time (also UTC, see routes._transaction_local_stamp).
     if 'created_at' in columns:
-        stamp = 'created_at'
+        stamp = 't.created_at'
     elif {'booking_date', 'booking_time'} <= columns:
-        stamp = '(booking_date + booking_time)'
+        stamp = '(t.booking_date + t.booking_time)'
     else:
-        return 0, 0, 0
-    has_status = 'settlement_status' in _TX_COLUMNS
-    has_source = 'source_channel' in _TX_COLUMNS
-    sql = ("SELECT lower(coalesce(mode_of_payment,'')) mode, "
-           "coalesce(sum(CAST(round(CAST(amount AS numeric)*100) AS bigint)),0) total, count(*) n "
-           f"FROM transactions WHERE vendor_id=:vendor AND {stamp}>=:start AND {stamp}<:end")
-    if 'booking_date' in _TX_COLUMNS:
+        return None
+    where = f"t.vendor_id=:vendor AND {stamp}>=:start AND {stamp}<:end"
+    params = {'vendor': vendor_id, 'start': start, 'end': end}
+    if 'booking_date' in columns:
         # Lets Postgres use the (vendor_id, booking_date) index; booking_date is the UTC record date.
-        sql += " AND booking_date BETWEEN :first_day AND :last_day"
-    if has_status:
-        sql += " AND lower(coalesce(settlement_status,'')) NOT IN :void"
+        where += " AND t.booking_date BETWEEN :first_day AND :last_day"
+        params.update(first_day=(start - timedelta(days=1)).date(), last_day=(end + timedelta(days=1)).date())
+    if 'settlement_status' in columns:
+        where += " AND lower(coalesce(t.settlement_status,'')) NOT IN :void"
+        params['void'] = list(VOID_STATUSES)
         # A charge still waiting to be paid (pay-later, kiosk extension, food on the tab) is not cash
         # in the drawer yet; hfg-booking re-stamps it with the collection time when it is settled.
-        sql += " AND NOT (lower(coalesce(settlement_status,'')) IN ('pending','unpaid','due') AND amount > 0)"
-    if has_source:
-        sql += " AND coalesce(source_channel,'') <> 'excel_import'"
-    sql += " GROUP BY 1"
-    from sqlalchemy import bindparam
-    statement = text(sql)
-    from datetime import timedelta
-    params = {'vendor': vendor_id, 'start': start, 'end': end,
-              'first_day': (start - timedelta(days=1)).date(), 'last_day': (end + timedelta(days=1)).date()}
-    if has_status:
-        statement = statement.bindparams(bindparam('void', expanding=True))
-        params['void'] = list(VOID_STATUSES)
+        where += " AND NOT (lower(coalesce(t.settlement_status,'')) IN ('pending','unpaid','due') AND t.amount > 0)"
+    if 'source_channel' in columns:
+        where += " AND coalesce(t.source_channel,'') <> 'excel_import'"
+    return stamp, where, params
+
+
+_PAISE = 'CAST(round(CAST(t.amount AS numeric)*100) AS bigint)'
+_MODE = "lower(coalesce(t.mode_of_payment,''))"
+
+
+def _expanding(sql, params):
+    """Bind every list parameter as an IN (...) list."""
+    return text(sql).bindparams(*(bindparam(k, expanding=True) for k, v in params.items() if isinstance(v, list)))
+
+
+def _booking_payments(vendor_id, start, end):
+    """Desk-paid booking transactions recorded in [start, end). Returns (cash, digital, count)."""
+    source = _desk_transactions(vendor_id, start, end)
+    if not source:
+        return 0, 0, 0
+    _, where, params = source
+    statement = _expanding(f"SELECT {_MODE} mode, coalesce(sum({_PAISE}),0) total, count(*) n "
+                           f"FROM transactions t WHERE {where} GROUP BY 1", params)
     cash = digital = count = 0
     for mode, total, n in db.session.execute(statement, params):
         if mode in CASH_MODES:
@@ -173,6 +184,66 @@ def shift_totals(row, until=None):
         'payments_count': booking_count + ledger['count'],
         'sessions_started': _sessions_started(row.vendor_id, row.opened_at, end),
     }
+
+
+# What a cash entry was for, by transactions.booking_type or cafe wallet ledger kind.
+ENTRY_LABELS = {
+    'extra': 'Extra time', 'kiosk_extension': 'Extra time', 'session_collection': 'Extra time',
+    'extra_controller': 'Extra controller', 'additional_meals': 'Food & drinks', 'meals_only': 'Food & drinks',
+    'food_collection': 'Food & drinks', 'meal_return': 'Food return', 'settlement_waive_off': 'Discount',
+    'monthly_credit_settlement': 'Credit paid back', 'cancellation_fee': 'Cancellation fee',
+    'no_show_refund': 'No-show refund', 'refund': 'Refund', 'pass_purchase': 'Pass', 'topup': 'Wallet top-up',
+}
+
+
+def _booking_cash_entries(vendor_id, start, end):
+    source = _desk_transactions(vendor_id, start, end)
+    if not source:
+        return []
+    stamp, where, params = source
+    columns = _transaction_columns()
+    pick = lambda name: f't.{name}' if name in columns else 'NULL'
+    params['cash'] = sorted(CASH_MODES)
+    statement = _expanding(
+        f"SELECT t.id, {stamp} recorded_at, {_PAISE} paise, {pick('booking_id')} booking_id, "
+        f"{pick('booking_type')} kind, coalesce(u.name, {pick('user_name')}) gamer, "
+        f"{pick('initiated_by_staff_name')} staff "
+        f"FROM transactions t LEFT JOIN users u ON u.id=t.user_id "
+        f"WHERE {where} AND {_MODE} IN :cash AND t.amount <> 0", params).columns(recorded_at=db.DateTime)
+    return [{'id': f'booking-{r.id}', 'group': 'booking', 'at': r.recorded_at, 'amount': int(r.paise),
+             'label': ENTRY_LABELS.get(r.kind, 'Refund' if r.paise < 0 else 'Session'), 'gamer': r.gamer,
+             'booking_id': r.booking_id, 'staff': r.staff, 'note': None}
+            for r in db.session.execute(statement, params)]
+
+
+def _wallet_cash_entries(shift_id):
+    from app.models.user import User
+    rows = (db.session.query(CafeLedger, User.name).outerjoin(User, User.id == CafeLedger.user_id)
+            .filter(CafeLedger.shift_id == shift_id, CafeLedger.amount != 0, CafeLedger.method == 'cash',
+                    ~replaced_entry()).all())
+    return [{'id': f'wallet-{r.id}', 'group': 'wallet' if r.amount > 0 else 'returned', 'at': r.created_at,
+             'amount': int(r.amount), 'label': ENTRY_LABELS.get(r.kind, r.kind.replace('_', ' ').capitalize()),
+             'gamer': name, 'booking_id': None, 'staff': r.actor_name,
+             'note': r.reason if r.amount < 0 else None} for r, name in rows]
+
+
+def cash_entries(row):
+    """Every cash movement behind the shift's expected cash, newest first.
+    Opening cash plus these amounts is what should be in the drawer (see shift_totals)."""
+    entries = _booking_cash_entries(row.vendor_id, row.opened_at, row.closed_at or datetime.utcnow())
+    entries += _wallet_cash_entries(row.id)
+    for drop in cash_drops(row):
+        details = drop.details or {}
+        if details.get('phase') == 'during':
+            entries.append({'id': f'drop-{drop.id}', 'group': 'owner', 'at': drop.created_at,
+                            'amount': -int(details.get('amount') or 0), 'label': 'Handed to owner',
+                            'gamer': details.get('received_by'), 'booking_id': None, 'staff': drop.actor_name,
+                            'note': details.get('note')})
+    entries.sort(key=lambda e: naive_utc(e['at']), reverse=True)
+    for entry in entries:
+        entry['at'] = _iso(naive_utc(entry['at']))
+    return {'shift_id': row.id, 'opened_at': _iso(row.opened_at), 'opening_cash': row.opening_cash,
+            'expected_cash': row.opening_cash + sum(e['amount'] for e in entries), 'entries': entries}
 
 
 def _iso(value):
