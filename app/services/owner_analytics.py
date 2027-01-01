@@ -593,10 +593,11 @@ def compute(raw: dict) -> dict:
                 "occupancy": _pct(hour_load[h], station_count * use_days, 0)} for h in range(24)]
 
     stations = []
-    for c in sorted(consoles, key=lambda c: (str(c.get("console_type") or ""), c.get("console_number") or 0)):
+    for console_id, station_name in reports.station_names(consoles).items():
+        c = console_by_id[console_id]
         hours = station_hours[c["id"]]
         stations.append({
-            "id": c["id"], "name": f"{reports.nice_type(c.get('console_type')) or 'Station'} {c.get('console_number') or ''}".strip(),
+            "id": c["id"], "name": station_name,
             "type": c.get("console_type"), "model": c.get("model_number"), "hours": round(hours, 1),
             "sessions": station_sessions[c["id"]], "utilization": _pct(hours, hours_per_day * use_days),
             "revenue": _round(station_money[c["id"]]), "per_hour": _round(station_money[c["id"]] / hours) if hours >= 1 else None,

@@ -19,7 +19,7 @@ from datetime import date, datetime, time, timedelta
 from sqlalchemy import text
 
 from app.extension.extensions import db
-from app.services.owner_analytics_reports import is_dead, nice_type
+from app.services.owner_analytics_reports import is_dead, nice_type, station_names
 
 IST_OFFSET = timedelta(hours=5, minutes=30)
 MAX_DAYS = 92
@@ -88,7 +88,7 @@ def load(vendor_id, start, end, now):
             WHERE p.vendor_id = :v AND p.kind <> 'existing_booking' AND p.state NOT IN ('reserved', 'failed')
               AND p.started_at >= :f AND p.started_at < :t
             """, v=vendor_id, **utc)
-    consoles = _rows('SELECT id, console_number, console_type FROM consoles WHERE vendor_id = :v', v=vendor_id)
+    consoles = _rows('SELECT id, console_number, console_type, model_number FROM consoles WHERE vendor_id = :v', v=vendor_id)
     return {'start': start, 'end': end, 'now': now, 'consoles': consoles, 'bookings': bookings, 'runs': runs, 'qr': qr}
 
 
@@ -216,6 +216,7 @@ def compute(raw):
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     opens, closes = datetime.combine(start, time.min), datetime.combine(end + timedelta(days=1), time.min)
     names = {c['id']: c for c in raw['consoles']}
+    labels = station_names(raw['consoles'])
 
     spans, log = defaultdict(list), []
     for cid, a, b, user, gamer in _played(raw):
@@ -238,13 +239,12 @@ def compute(raw):
             sessions.append(latest[key])
 
     def label(cid):
-        c = names.get(cid)
-        if c:
-            return f"{nice_type(c.get('console_type')) or 'Station'} {c.get('console_number') or ''}".strip()
+        if cid in labels:
+            return labels[cid]
         return 'Station not recorded' if cid is None else 'Removed stations'
 
-    consoles, order = [], sorted(names, key=lambda i: (str(names[i].get('console_type') or '').lower(), names[i].get('console_number') or 0))
-    for cid in order + [c for c in (0, None) if c in spans]:
+    consoles = []
+    for cid in list(labels) + [c for c in (0, None) if c in spans]:
         # Two gamers sharing one station still fill one station. Without a known station, add them up.
         seconds = dict.fromkeys(days, 0.0)
         for a, b in (_union(spans[cid]) if cid else spans[cid]):

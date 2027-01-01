@@ -141,6 +141,14 @@ def test_scan_and_play_sessions_and_unknown_stations():
     json.dumps(r)
 
 
+def test_stations_use_the_name_the_cafe_gave_them():
+    row = lambda id, number, name, type='pc': dict(id=id, console_number=number, console_type=type, model_number=name)
+    r = pr.compute(dict(start=D, end=D, now=NOW, bookings=[booking(1, time(10), time(11), console=11)], runs=[], qr=[], consoles=[
+        row(11, 11, 'PC10'), row(3, 3, 'PC2'), row(4, 4, ' '), row(5, 1, 'PlayStation', 'ps5'), row(6, 2, 'PlayStation', 'ps5')]))
+    assert [c['name'] for c in r['consoles']] == ['PC2', 'PC 4', 'PC10', 'PlayStation (#1)', 'PlayStation (#2)']
+    assert r['sessions'][0]['console'] == 'PC10'
+
+
 def test_date_range():
     today = NOW.date()
     assert pr.parse_range('2026-12-01', '2027-01-30', today) == (date(2026, 12, 1), today)
@@ -157,8 +165,8 @@ def test_reads_the_database(monkeypatch):
     engine = create_engine(uri, connect_args={'options': f'-csearch_path={schema}'})
     with Session(engine) as s:
         for sql in (f'CREATE SCHEMA {schema}', 'CREATE TABLE users(id int, name text)', "INSERT INTO users VALUES(5,'Asha')",
-                    'CREATE TABLE consoles(id int, vendor_id int, console_number int, console_type text)',
-                    "INSERT INTO consoles VALUES(1,1,1,'pc'),(2,1,2,'pc'),(9,2,9,'pc')",
+                    'CREATE TABLE consoles(id int, vendor_id int, console_number int, console_type text, model_number text)',
+                    "INSERT INTO consoles VALUES(1,1,1,'pc','Alpha'),(2,1,2,'pc',''),(9,2,9,'pc','')",
                     'CREATE TABLE bookings(id int, status text, squad_details json)'):
             s.execute(text(sql))
         fake = type('Db', (), {'session': s})
@@ -191,7 +199,7 @@ def test_reads_the_database(monkeypatch):
                 s.execute(text(sql))
             r = pr.compute(pr.load(1, D, D, NOW))
             assert [(x['console'], x['gamer'], x['minutes']) for x in r['sessions']] == [
-                ('PC 1', 'Asha', 90), ('PC 2', 'Dev', 30), ('PC 1', 'Asha', 30)]
+                ('Alpha', 'Asha', 90), ('PC 2', 'Dev', 30), ('Alpha', 'Asha', 30)]
         finally:
             s.rollback()
     engine.dispose()
