@@ -7,6 +7,7 @@ Money is in rupees (float), dates and hours are cafe-local (IST).
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from statistics import median
@@ -46,6 +47,24 @@ def nice_type(name):
     if raw and (raw == raw.lower() or "_" in raw):
         return " ".join(TYPE_LABELS.get(w.lower(), w.capitalize()) for w in raw.replace("_", " ").split())
     return raw
+
+
+def station_names(consoles):
+    """{console id: name}, in the order to list them: the Console Name the cafe set (kept in
+    ``model_number``), else its type and number. Stations sharing a name get their number too."""
+    def fallback(c):
+        return f"{nice_type(c.get('console_type')) or 'Station'} {c.get('console_number') or ''}".strip()
+
+    chosen = {c["id"]: str(c.get("model_number") or "").strip() or fallback(c) for c in consoles}
+    used = Counter(name.lower() for name in chosen.values())
+
+    def order(c):
+        parts = re.split(r"(\d+)", chosen[c["id"]].lower().replace(" ", ""))   # PC2 before PC10
+        return (str(c.get("console_type") or "").lower(), [(p.isdigit(), int(p) if p.isdigit() else 0, p) for p in parts],
+                c.get("console_number") or 0)
+
+    return {c["id"]: chosen[c["id"]] if used[chosen[c["id"]].lower()] == 1 or not c.get("console_number")
+            else f"{chosen[c['id']]} (#{c['console_number']})" for c in sorted(consoles, key=order)}
 
 
 def source_label(channel):
