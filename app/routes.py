@@ -452,6 +452,11 @@ def _group_checkout_transactions(rows):
                        transactionIds=[tx_id for charge in charges for tx_id in charge["transactionIds"]])
         for field in money_fields:
             summary[field] = round(fsum(float(charge[field] or 0) for charge in charges), 2)
+        played = [charge for charge in charges if charge.get("playStart")]
+        if played:
+            ends = [charge["playEnd"] for charge in played]
+            summary["playStart"] = min(charge["playStart"] for charge in played)
+            summary["playEnd"] = max(ends) if all(ends) else None
         result.append(summary)
     return result
 
@@ -531,12 +536,42 @@ def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
             "appFeeAmount": 0.0, "netAmount": amount, "taxableAmount": amount, "gstRate": 0.0,
             "cgstAmount": 0.0, "sgstAmount": 0.0, "igstAmount": 0.0, "totalWithTax": amount,
             "reason": entry.reason, "_shiftId": getattr(entry, "shift_id", None),
+            "_sessionId": getattr(entry, "session_id", None) if entry.kind == "session_collection" else None,
             **_settlement_fields(amount, 0.0, entry.method or "cafe_wallet", entry.method, "completed", "cafe_wallet"),
             "walletKind": entry.kind,
             # What Edit payment changes: extra time the desk took by cash, UPI or card.
             "collectionId": entry.id if entry.kind == "session_collection" and entry.method in ("cash", "cafe_upi", "upi", "card") else None,
         })
     return rows
+
+
+def _attach_play_times(vendor_id, rows):
+    """When the gamer of each row started and stopped playing ("playStart", "playEnd"; cafe-local time).
+
+    "playEnd" is None while they still play; rows without play (food, top-ups) get neither."""
+    keys = {}
+    for row in rows:
+        # Extra time taken at the desk names its booking, or its scan-and-play session.
+        session = str(row.get("_sessionId") or "")
+        keys[row["id"]] = row.get("bookingId") or (int(session) if session.isdigit() else session or None)
+    wanted = set(keys.values()) - {None}
+    if not wanted:
+        return
+    try:
+        from app.services import playtime_report
+        now = datetime.utcnow() + playtime_report.IST_OFFSET
+        found = playtime_report.times(playtime_report.load_times(
+            vendor_id, [k for k in wanted if isinstance(k, int)], [k for k in wanted if isinstance(k, str)], now))
+    except Exception as exc:
+        # The money report must still open without them.
+        db.session.rollback()
+        current_app.logger.warning("Play times skipped vendor=%s error=%s", vendor_id, exc)
+        return
+    for row in rows:
+        if keys[row["id"]] in found:
+            start, end = found[keys[row["id"]]]
+            row["playStart"] = start.isoformat(timespec="minutes")
+            row["playEnd"] = end.isoformat(timespec="minutes") if end else None
 
 
 def _attach_shift_names(vendor_id, from_date, to_date, report):
@@ -714,13 +749,16 @@ def get_transaction_report(to_date, from_date, vendor_id):
 
         _label_meal_sales(result)
         _attach_staff_family(vendor_id, result)
-        report = _group_checkout_transactions(result) + _cafe_wallet_report_rows(vendor_id, from_date, to_date)
+        wallet_rows = _cafe_wallet_report_rows(vendor_id, from_date, to_date)
+        _attach_play_times(vendor_id, [row for row, _, _ in result] + wallet_rows)
+        report = _group_checkout_transactions(result) + wallet_rows
         _attach_shift_names(vendor_id, from_date, to_date, report)
         report.sort(key=lambda row: (row.get("slotDate") or "", row.get("_sortStamp") or ""), reverse=True)
         for row in report:
             row.pop("_sortStamp", None)
             row.pop("_recordedAt", None)
             row.pop("_shiftId", None)
+            row.pop("_sessionId", None)
     except Exception as e:
         db.session.rollback()
         current_app.logger.exception("transaction_report_failed vendor_id=%s", vendor_id)

@@ -218,6 +218,37 @@ def test_reads_the_database(monkeypatch):
                 ('Alpha', 'Asha', 90), ('PC 2', 'Dev', 30), ('Alpha', 'Asha', 30)]
             assert [x['bill'] for x in r['sessions']] == [{'gaming': 130.0, 'food': 50.0, 'unpaid': 0.0},
                                                           {'gaming': 80.0, 'food': 0.0, 'unpaid': 80.0}, None]
+            # The Transactions page asks for a few bookings and scan-and-play sessions; another cafe's ('y') is not read.
+            assert pr.times(pr.load_times(1, [1, 2], ['q', 'y'], NOW)) == {1: (at(10), at(11, 30)), 2: (at(14), at(14, 30)), 'q': (at(16), at(16, 30))}
+            assert pr.times(pr.load_times(1, [], ['q'], NOW)) == {'q': (at(16), at(16, 30))}
         finally:
             s.rollback()
     engine.dispose()
+
+
+# --- time in and time out on the Transactions page
+
+def in_out(bookings=(), runs=(), qr=(), now=NOW):
+    return pr.times(dict(now=now, bookings=list(bookings), runs=list(runs), qr=list(qr)))
+
+
+def test_time_out_is_when_play_really_stopped():
+    # Booked to 18:00, ended at the desk at 18:40.
+    assert in_out([booking(1, time(17), time(18), released_at='2026-12-12T18:40:00')]) == {1: (at(17), at(18, 40))}
+    # The PC clock wins over the booked slot.
+    assert in_out([booking(2, time(17), time(18))], [run(at(17, 5), at(18), at(18, 25), [2], metered=at(18, 25))]) == {2: (at(17, 5), at(18, 25))}
+
+
+def test_still_playing_has_no_time_out_and_unplayed_bookings_have_no_times():
+    live = booking(1, time(17), time(18), status='current')
+    assert in_out([live, booking(2, time(20), time(21), status='upcoming', user=6)], now=at(17, 30)) == {1: (at(17), None)}
+
+
+def test_slots_of_one_sitting_share_the_last_time_out():
+    both = in_out([booking(1, time(23), time(23, 30)), booking(2, time(23, 30), time(0))])
+    assert both == dict.fromkeys((1, 2), (at(23), datetime(2026, 12, 13)))
+
+
+def test_scan_and_play_times_are_found_by_session():
+    qr = dict(id='abc', console_id=1, user_id=5, gamer='G5', started_at=at(17) - IST, ends_at=at(18) - IST, ended_at=at(17, 50) - IST)
+    assert in_out(qr=[qr]) == {'abc': (at(17), at(17, 50))}
