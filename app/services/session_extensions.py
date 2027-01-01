@@ -78,6 +78,25 @@ def debt(vendor_id,user_id):
         .filter(RuntimeSession.vendor_id==vendor_id,RuntimeSession.user_id==user_id,
                 RuntimeSession.source_kind=='self_qr').scalar() or 0)
 
+def booking_extra_dues(vendor_id,booking_by_console):
+    """{console_id: paise} still owed at the desk for PC time added to, or played past,
+    the booking running on each console. The same figure as snapshot()'s
+    amount_due_paise, read in one query for the station floor."""
+    if not booking_by_console or not ready():return {}
+    rows=db.session.query(RuntimeSession.console_id,RuntimeSession.booking_ids,
+            db.func.coalesce(db.func.sum(ExtensionSegment.charged-ExtensionSegment.captured-ExtensionSegment.credit_paid),0))\
+        .join(ExtensionSegment,ExtensionSegment.runtime_id==RuntimeSession.id)\
+        .filter(RuntimeSession.vendor_id==vendor_id,RuntimeSession.source_kind=='booking',
+            RuntimeSession.console_id.in_(list(booking_by_console)),
+            # Same reach as the live list: a run that just ended is still on the open bill.
+            db.or_(RuntimeSession.ended_at.is_(None),RuntimeSession.ended_at>=datetime.utcnow()-timedelta(hours=12)))\
+        .group_by(RuntimeSession.id).all()
+    result={}
+    for console_id,booking_ids,due in rows:
+        if int(booking_by_console[console_id]) in {int(b) for b in booking_ids or []}:
+            result[console_id]=result.get(console_id,0)+int(due or 0)
+    return result
+
 def segments(row):
     return ExtensionSegment.query.filter_by(runtime_id=row.id).order_by(ExtensionSegment.starts_at).all()
 

@@ -530,6 +530,33 @@ def test_unpaid_pc_time_keeps_the_ended_booking_at_the_desk(env, monkeypatch):
         assert se().unpaid_ended_bookings(1, since) == {}
 
 
+def test_floor_due_counts_time_added_to_a_running_booking(env, monkeypatch):
+    """The station map showed only the first hour's booking charge after the
+    session was extended on the PC run."""
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch, hold=None)
+        assert se().booking_extra_dues(1, {1: 999}) == {}  # nothing added yet
+        clock(monkeypatch, boundary - timedelta(minutes=2))
+        ed().staff_extend(locked(e, rid), {'minutes': 60, 'idempotency_key': 'floor-due-extend'}, ACTOR)
+        e.db.session.commit()
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=30))
+        owed = due(e, rid)
+        assert owed > 0 and se().booking_extra_dues(1, {1: 999}) == {1: owed}
+        # Another booking on the PC, another cafe, or no live booking: not theirs to pay.
+        assert se().booking_extra_dues(1, {1: 1000}) == {}
+        assert se().booking_extra_dues(2, {1: 999}) == {}
+        assert se().booking_extra_dues(1, {}) == {}
+        # Ended but not collected is still due; collected is not.
+        se().finish(locked(e, rid), boundary + timedelta(minutes=30)); e.db.session.commit()
+        owed = due(e, rid); row = get(e, rid)
+        assert se().booking_extra_dues(1, {1: 999}) == {1: owed}
+        se().receipt(row, {'amount_paise': owed, 'revision': row.revision, 'method': 'card',
+                           'idempotency_key': 'floor-due-collect'}, {'id': '1', 'name': 'Sam'})
+        e.db.session.commit()
+        assert se().booking_extra_dues(1, {1: 999}) == {1: 0}
+
+
 # ---- cafe setting "Charge extra time: No" -----------------------------------------
 
 def charge_extra(e, value):
