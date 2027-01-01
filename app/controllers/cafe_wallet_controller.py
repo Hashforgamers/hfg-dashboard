@@ -330,12 +330,38 @@ def collections_summary(vendor_id):
                    net=sum(value['net'] for value in methods.values()))
 
 
+@bp_cafe.get('/<int:vendor_id>/collections/<int:entry_id>/payment')
+@jwt_required()
+def get_collection_payment(vendor_id, entry_id):
+    staff_actor(vendor_id, 'wallet.refund')
+    from app.services.collection_edit import read
+    return jsonify(payment=read(vendor_id, entry_id))
+
+
+@bp_cafe.put('/<int:vendor_id>/collections/<int:entry_id>/payment')
+@jwt_required()
+def put_collection_payment(vendor_id, entry_id):
+    actor = staff_actor(vendor_id, 'wallet.refund')
+    from app.services.collection_edit import edit
+    body = request.get_json(silent=True)
+    payment, changed = edit(vendor_id, entry_id, body if isinstance(body, dict) else {}, actor)
+    db.session.commit()
+    if changed:
+        try:
+            from app.services.websocket_service import socketio
+            socketio.emit('booking_payment_update', {'vendor_id': vendor_id, 'payment_use_case': 'payment_edited', 'status': 'paid'},
+                          room=f'vendor_{vendor_id}')
+        except Exception:
+            current_app.logger.warning('collection edit: socket emit failed for vendor %s', vendor_id)
+    return jsonify(payment=payment, changed=changed)
+
+
 @bp_cafe.get('/<int:vendor_id>/wallets/<int:user_id>')
 @jwt_required()
 def get_wallet(vendor_id, user_id):
     staff_actor(vendor_id, 'wallet.topup')
     row = CafeWallet.query.filter_by(vendor_id=vendor_id, user_id=user_id).first()
-    entries = CafeLedger.query.filter_by(vendor_id=vendor_id, user_id=user_id).order_by(CafeLedger.id.desc()).limit(100).all()
+    entries = CafeLedger.query.filter_by(vendor_id=vendor_id, user_id=user_id).filter(~replaced_entry()).order_by(CafeLedger.id.desc()).limit(100).all()
     from app.services.session_extensions import ready, debt
     due=debt(vendor_id,user_id) if ready() else 0
     return jsonify(balance=row.balance if row else 0, reserved=row.reserved if row else 0,
@@ -516,7 +542,9 @@ def desk_activity(vendor_id):
     except (ValueError, TypeError):
         raise CafeError('Invalid activity page or page size',400)
     offset = (page-1)*size
-    queries = [CafeAudit.query.filter_by(vendor_id=vendor_id), CafeLedger.query.filter_by(vendor_id=vendor_id)]
+    # A corrected payment shows as one "Payment edited" line, not as its ledger rows.
+    queries = [CafeAudit.query.filter_by(vendor_id=vendor_id),
+               CafeLedger.query.filter_by(vendor_id=vendor_id).filter(~CafeLedger.idempotency_key.startswith(CORRECTION_PREFIX))]
     models = [CafeAudit, CafeLedger]
     if request.args.get('shift_id'):
         shift = CafeShift.query.filter_by(id=request.args['shift_id'], vendor_id=vendor_id).first()

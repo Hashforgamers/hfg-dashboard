@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, text
 
 from app.extension.extensions import db
-from app.models.cafe_wallet import CafeShift, CafeLedger, CafeAudit
+from app.models.cafe_wallet import CafeShift, CafeLedger, CafeAudit, replaced_entry
 from app.services.cafe_wallet_service import CafeError, audit, integer, drawer_shift
 
 CASH_MODES = {'cash', 'offline', 'cash_at_cafe', 'desk_cash', 'pay_at_cafe_cash'}
@@ -111,7 +111,7 @@ def _booking_payments(vendor_id, start, end):
 
 def _ledger_movements(shift_id):
     rows = (db.session.query(CafeLedger.method, CafeLedger.amount > 0, func.coalesce(func.sum(CafeLedger.amount), 0), func.count())
-            .filter(CafeLedger.shift_id == shift_id, CafeLedger.amount != 0)
+            .filter(CafeLedger.shift_id == shift_id, CafeLedger.amount != 0, ~replaced_entry())
             .group_by(CafeLedger.method, CafeLedger.amount > 0).all())
     out = {'wallet_cash_in': 0, 'wallet_digital_in': 0, 'cash_returned': 0, 'digital_returned': 0, 'count': 0}
     for method, positive, total, n in rows:
