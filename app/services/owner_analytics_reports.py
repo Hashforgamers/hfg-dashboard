@@ -279,7 +279,7 @@ def windows(heatmap, money_map, length=3, count=3):
                 chosen.append((wd, h, occupancy, earned))
         return chosen
 
-    busiest = pick(sorted((b for b in blocks if b[0] >= 5), key=lambda b: (-b[0], -b[3], b[1], b[2])))
+    busiest = pick(sorted((b for b in blocks if b[0] >= 1), key=lambda b: (-b[0], -b[3], b[1], b[2])))
     # One quiet block per day: three empty mornings on the same Tuesday are one idea, not three.
     quiet, days = [], set()
     for wd, h, occupancy, earned in ((b[1], b[2], b[0], b[3]) for b in sorted(blocks)):
