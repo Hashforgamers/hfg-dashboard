@@ -75,7 +75,7 @@ def load(vendor_id, start, end, now):
             """, f=first, t=end, gone=_discarded_bookings(vendor_id))
     if _exists('kiosk_runtime_sessions'):
         runs = _rows("""
-            SELECT r.console_id, r.user_id, u.name AS gamer, r.source_kind, r.source_id, r.booking_ids,
+            SELECT r.id, r.console_id, r.user_id, u.name AS gamer, r.source_kind, r.source_id, r.booking_ids,
                    r.started_at, r.reserved_until, r.last_seen_at, r.ended_at,
                    (SELECT MAX(s.ends_at) FROM kiosk_extension_segments s WHERE s.runtime_id = r.id AND s.is_overrun) AS metered_until
             FROM kiosk_runtime_sessions r LEFT JOIN users u ON u.id = r.user_id
@@ -89,7 +89,33 @@ def load(vendor_id, start, end, now):
               AND p.started_at >= :f AND p.started_at < :t
             """, v=vendor_id, **utc)
     consoles = _rows('SELECT id, console_number, console_type, model_number FROM consoles WHERE vendor_id = :v', v=vendor_id)
-    return {'start': start, 'end': end, 'now': now, 'consoles': consoles, 'bookings': bookings, 'runs': runs, 'qr': qr}
+    return {'start': start, 'end': end, 'now': now, 'consoles': consoles, 'bookings': bookings, 'runs': runs, 'qr': qr,
+            'bills': _bills(vendor_id, bookings, runs)}
+
+
+def _bills(vendor_id, bookings, runs):
+    """{booking_id: {gaming, food, unpaid}} in rupees. Unpaid is what the desk still has to collect, as on the Money tab."""
+    bills = defaultdict(lambda: {'gaming': 0.0, 'food': 0.0, 'unpaid': 0.0})
+    ids = [b['book_id'] for b in bookings if b['book_id']]
+    if ids:
+        for r in _rows("""
+                SELECT booking_id, SUM(amount - COALESCE(meals_amount, 0)) AS gaming, SUM(COALESCE(meals_amount, 0)) AS food,
+                       SUM(amount) FILTER (WHERE amount > 0 AND lower(COALESCE(settlement_status, '')) IN ('pending', 'unpaid', 'due')
+                         AND lower(COALESCE(payment_use_case, '')) NOT IN ('monthly_credit', 'payment_gateway', 'hash_wallet', 'hash_global_pass')
+                         AND lower(COALESCE(mode_of_payment, '')) NOT IN ('payment_gateway', 'gateway', 'online', 'hash_wallet')) AS unpaid
+                FROM transactions WHERE vendor_id = :v AND booking_id = ANY(:ids) GROUP BY booking_id
+                """, v=vendor_id, ids=ids):
+            bills[r['booking_id']] = {k: float(r[k] or 0) for k in ('gaming', 'food', 'unpaid')}
+    # PC extra time paid at the desk is not a booking transaction; time moved to the booking's bill already is.
+    first = {r['id']: next(iter(_run_bookings(r)), None) for r in runs}
+    if runs and _exists('kiosk_session_receipts'):
+        for r in _rows("""
+                SELECT runtime_id, SUM(amount) AS paise FROM kiosk_session_receipts
+                WHERE runtime_id = ANY(:ids) AND method NOT IN ('waiver', 'booking_bill') GROUP BY runtime_id
+                """, ids=list(first)):
+            if first[r['runtime_id']]:
+                bills[first[r['runtime_id']]]['gaming'] += float(r['paise'] or 0) / 100
+    return dict(bills)
 
 
 # --------------------------------------------------------------------------- compute
@@ -130,8 +156,15 @@ def _by_station(console_id, start, end, moves):
     return pieces + [(console_id, start, end)]
 
 
+def _run_bookings(run):
+    if run['source_kind'] != 'booking':
+        return []
+    own = [int(run['source_id'])] if str(run['source_id']).isdigit() else []
+    return list(dict.fromkeys(own + _ids(_json(run.get('booking_ids'), list))))
+
+
 def _played(raw):
-    """Every stretch of play as (console_id or None, start, end, user_id, gamer)."""
+    """Every stretch of play as (console_id or None, start, end, user_id, gamer, booking ids)."""
     now, out = raw['now'], []
     details = {b['book_id']: _json(b.get('squad_details'), dict) for b in raw['bookings']}
     known = {b['book_id']: b for b in raw['bookings']}
@@ -139,17 +172,15 @@ def _played(raw):
                    for m in d.get('station_moves') or [] if isinstance(m, dict) and m.get('while_playing')]
              for bid, d in details.items()}
 
-    def add(console_id, start, end, row, path=()):
+    def add(console_id, start, end, row, path=(), bids=()):
         end = min(end, now)
         if end > start:
             for cid, a, b in _by_station(console_id, start, end, path):
-                out.append((cid, a, b, row.get('user_id'), row.get('gamer')))
+                out.append((cid, a, b, row.get('user_id'), row.get('gamer'), list(bids)))
 
     timed, timed_qr = set(), set()   # what a PC run already covers
     for run in raw['runs']:
-        bids = _ids(_json(run.get('booking_ids'), list)) if run['source_kind'] == 'booking' else []
-        if run['source_kind'] == 'booking' and str(run['source_id']).isdigit():
-            bids.append(int(run['source_id']))
+        bids = _run_bookings(run)
         timed.update((bid, run['console_id']) for bid in bids)
         if run['source_kind'] != 'booking':
             timed_qr.add(str(run['source_id']))
@@ -160,7 +191,7 @@ def _played(raw):
         seen = run.get('last_seen_at')
         latest = max(filter(None, (run['reserved_until'], seen and seen + OFFLINE_GRACE, run.get('metered_until'))))
         end = min(run['ended_at'] or latest, latest)
-        add(run['console_id'], _local(run['started_at']), _local(end), run, next((moves[b] for b in bids if moves.get(b)), ()))
+        add(run['console_id'], _local(run['started_at']), _local(end), run, next((moves[b] for b in bids if moves.get(b)), ()), bids)
 
     for p in raw['qr']:
         if str(p['id']) in timed_qr or not p['ends_at']:
@@ -185,14 +216,15 @@ def _played(raw):
             chain = sittings.setdefault((cid, b['user_id'], b['gamer']), [])
             last = chain[-1] if chain else None
             if last and timedelta(0) <= start - last['end'] <= SAME_SITTING:
+                last['bids'].append(b['book_id'])
                 last.update(end=end, ended=ended or last['ended'], live=b['book_status'] == 'current', moves=last['moves'] + moves[b['book_id']])
             else:
                 chain.append({'start': start, 'end': end, 'ended': ended, 'live': b['book_status'] == 'current',
-                              'moves': list(moves[b['book_id']]), 'row': b})
+                              'moves': list(moves[b['book_id']]), 'row': b, 'bids': [b['book_id']]})
     for (cid, _user, _gamer), chain in sittings.items():
         for s in chain:
             end = s['ended'] or (now if s['live'] else s['end'])
-            add(cid, s['start'], s['end'] if end > s['end'] + FORGOTTEN_AFTER else end, s['row'], s['moves'])
+            add(cid, s['start'], s['end'] if end > s['end'] + FORGOTTEN_AFTER else end, s['row'], s['moves'], s['bids'])
     return out
 
 
@@ -219,13 +251,13 @@ def compute(raw):
     labels = station_names(raw['consoles'])
 
     spans, log = defaultdict(list), []
-    for cid, a, b, user, gamer in _played(raw):
+    for cid, a, b, user, gamer, bids in _played(raw):
         # Play that began the night before counts from midnight.
         a, b = max(a, opens), min(b, closes)
         if b > a:
             cid = None if cid is None else cid if cid in names else 0
             spans[cid].append((a, b))
-            log.append({'console_id': cid, 'start': a, 'end': b, 'user_id': user, 'gamer': gamer})
+            log.append({'console_id': cid, 'start': a, 'end': b, 'user_id': user, 'gamer': gamer, 'bookings': bids})
 
     # Chained bookings and PC runs of one gamer that follow on are one session.
     sessions, latest = [], {}
@@ -234,9 +266,26 @@ def compute(raw):
         last = latest.get(key)
         if last and item['start'] - last['end'] <= SAME_SITTING:
             last['end'] = max(last['end'], item['end'])
+            last['bookings'] = list(dict.fromkeys(last['bookings'] + item['bookings']))
         else:
             latest[key] = dict(item)
             sessions.append(latest[key])
+
+    # A group's bill is shared over its stations by time played, so any set of sessions adds up.
+    parts = defaultdict(list)
+    for s in sessions:
+        s['seconds'], s['bill'], s['group'] = (s['end'] - s['start']).total_seconds(), None, False
+        for bid in s['bookings']:
+            parts[bid].append(s)
+    for bid, bill in (raw.get('bills') or {}).items():
+        whole = sum(s['seconds'] for s in parts[bid])
+        for s in parts[bid]:
+            s['bill'] = s['bill'] or {'gaming': 0.0, 'food': 0.0, 'unpaid': 0.0}
+            for key, amount in bill.items():
+                s['bill'][key] += amount * s['seconds'] / whole
+    for on in parts.values():
+        for s in on:
+            s['group'] = s['group'] or len({x['console_id'] for x in on}) > 1
 
     def label(cid):
         if cid in labels:
@@ -262,10 +311,12 @@ def compute(raw):
         'days': [{'date': d.isoformat(), 'minutes': sum(c['days'][i] for c in consoles),
                   'sessions': sum(1 for s in sessions if s['start'].date() == d)} for i, d in enumerate(days)],
         'consoles': consoles,
-        # Who played, for a single day: enough to check the totals against the floor.
-        'sessions': [{'console': label(s['console_id']), 'gamer': s['gamer'] or 'Gamer', 'start': s['start'].isoformat(timespec='minutes'),
-                      'end': s['end'].isoformat(timespec='minutes'), 'minutes': round((s['end'] - s['start']).total_seconds() / 60)}
-                     for s in sessions] if start == end else [],
+        # Who played, so every total above can be opened. `bill` is null when no booking bill exists (scan and play).
+        'sessions': [{'console_id': s['console_id'], 'user_id': s['user_id'], 'bookings': s['bookings'], 'group': s['group'],
+                      'bill': s['bill'] and {k: round(v, 2) for k, v in s['bill'].items()},
+                      'console': label(s['console_id']), 'gamer': s['gamer'] or 'Gamer', 'start': s['start'].isoformat(timespec='minutes'),
+                      'end': s['end'].isoformat(timespec='minutes'), 'minutes': round(s['seconds'] / 60)}
+                     for s in sessions],
     }
 
 

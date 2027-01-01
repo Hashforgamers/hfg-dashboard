@@ -61,8 +61,8 @@ def run(start, until, ended, bookings, console=1, seen=None, user=5, metered=Non
                 last_seen_at=(seen or ended) - IST, metered_until=metered and metered - IST)
 
 
-def report(bookings=(), runs=(), qr=(), first=D, last=D, now=NOW):
-    return pr.compute(dict(start=first, end=last, now=now, bookings=list(bookings), runs=list(runs), qr=list(qr), consoles=[
+def report(bookings=(), runs=(), qr=(), first=D, last=D, now=NOW, bills=None):
+    return pr.compute(dict(start=first, end=last, now=now, bookings=list(bookings), runs=list(runs), qr=list(qr), bills=bills, consoles=[
         dict(id=1, console_number=1, console_type='pc'), dict(id=2, console_number=2, console_type='pc'),
         dict(id=3, console_number=1, console_type='ps5')]))
 
@@ -115,7 +115,7 @@ def test_play_past_midnight_is_split_between_the_days():
     rows, nxt = [booking(1, time(23), time(1))], D + timedelta(days=1)
     r = report(rows, last=nxt)
     assert [(d['minutes'], d['sessions']) for d in r['days']] == [(60, 1), (60, 0)]
-    assert r['consoles'][0]['days'] == [60, 60] and r['sessions'] == []
+    assert r['consoles'][0]['days'] == [60, 60] and [s['minutes'] for s in r['sessions']] == [120]
     assert report(rows, first=nxt, last=nxt)['total_minutes'] == 60
 
 
@@ -139,6 +139,17 @@ def test_scan_and_play_sessions_and_unknown_stations():
     assert minutes(r) == {'PC 1': 80, 'PC 2': 30, 'PS5 1': 0, 'Removed stations': 60, 'Station not recorded': 60}
     assert r['total_minutes'] == sum(d['minutes'] for d in r['days']) == 230
     json.dumps(r)
+
+
+def test_sessions_carry_the_player_and_their_share_of_the_bill():
+    bill = lambda g, f=0.0, u=0.0: {'gaming': g, 'food': f, 'unpaid': u}
+    r = report([booking(1, time(10), time(11)), booking(2, time(11), time(12)),
+                booking(3, time(14), time(15), user=6, assigned_console_ids=[1, 2])],
+               qr=[dict(id='a', console_id=3, user_id=7, gamer='Q', started_at=at(10) - IST, ends_at=at(11) - IST, ended_at=at(11) - IST)],
+               bills={1: bill(100.0, 40.0), 2: bill(100.0, u=100.0), 3: bill(300.0)})
+    got = [(s['console_id'], s['user_id'], s['bookings'], s['group'], s['bill']) for s in r['sessions']]
+    assert sorted(got, key=str) == sorted([(3, 7, [], False, None), (1, 5, [1, 2], False, bill(200.0, 40.0, 100.0)),
+                                           (1, 6, [3], True, bill(150.0)), (2, 6, [3], True, bill(150.0))], key=str)
 
 
 def test_stations_use_the_name_the_cafe_gave_them():
@@ -183,6 +194,11 @@ def test_reads_the_database(monkeypatch):
                         'CREATE TABLE cafe_activity_audit(vendor_id int, action text, details json, id serial)',
                         '''CREATE TABLE kiosk_runtime_sessions(id text, vendor_id int, console_id int, user_id int, source_kind text, source_id text,
                              booking_ids json, started_at timestamp, reserved_until timestamp, last_seen_at timestamp, ended_at timestamp)''',
+                        '''CREATE TABLE transactions(vendor_id int, booking_id int, amount float, meals_amount float, settlement_status text,
+                             payment_use_case text, mode_of_payment text)''',
+                        "INSERT INTO transactions VALUES(1,1,150,50,'completed','cash','cash'),(1,2,80,0,'pending','pay_at_cafe','pay_at_cafe'),(2,1,999,0,'completed','cash','cash')",
+                        'CREATE TABLE kiosk_session_receipts(runtime_id text, amount bigint, method text)',
+                        "INSERT INTO kiosk_session_receipts VALUES('r',3000,'cash'),('r',500,'waiver')",
                         'CREATE TABLE kiosk_extension_segments(runtime_id text, ends_at timestamp, is_overrun bool)',
                         '''CREATE TABLE cafe_play_sessions(id text, vendor_id int, console_id int, user_id int, kind text, state text,
                              started_at timestamp, ends_at timestamp, ended_at timestamp)''',
@@ -200,6 +216,8 @@ def test_reads_the_database(monkeypatch):
             r = pr.compute(pr.load(1, D, D, NOW))
             assert [(x['console'], x['gamer'], x['minutes']) for x in r['sessions']] == [
                 ('Alpha', 'Asha', 90), ('PC 2', 'Dev', 30), ('Alpha', 'Asha', 30)]
+            assert [x['bill'] for x in r['sessions']] == [{'gaming': 130.0, 'food': 50.0, 'unpaid': 0.0},
+                                                          {'gaming': 80.0, 'food': 0.0, 'unpaid': 80.0}, None]
         finally:
             s.rollback()
     engine.dispose()

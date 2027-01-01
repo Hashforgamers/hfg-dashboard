@@ -180,14 +180,15 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
         SELECT t.id, t.user_id, t.booking_id, t.booking_date, t.booking_time, t.amount,
                COALESCE(t.meals_amount, 0) AS meals_amount, t.source_channel, t.mode_of_payment,
                t.booking_type, t.booked_date, t.original_amount, t.discounted_amount, t.user_name,
-               t.initiated_by_staff_name AS staff_name, b.game_id, b.status AS booking_status
+               t.initiated_by_staff_name AS staff_name, t.settlement_status, t.payment_use_case, b.game_id, b.status AS booking_status
         FROM transactions t
         LEFT JOIN bookings b ON b.id = t.booking_id
         WHERE t.vendor_id = :v AND t.booking_date BETWEEN :f AND :t
     """), {"v": vendor_id, "f": txn_from, "t": txn_to})]
 
-    history = [dict(r._mapping) for r in db.session.execute(text("""
-        SELECT t.user_id, MIN(t.booking_date) AS first_date, MAX(t.booking_date) AS last_date,
+    # First and last visits on the cafe's own calendar: after midnight in India is still yesterday in UTC.
+    history = [dict(r._mapping) for r in db.session.execute(text(f"""
+        SELECT t.user_id, MIN(CAST({_LOCAL_STAMP} AS date)) AS first_date, MAX(CAST({_LOCAL_STAMP} AS date)) AS last_date,
                COUNT(DISTINCT t.booking_date) AS visit_days, COALESCE(SUM(t.amount), 0) AS lifetime
         FROM transactions t
         LEFT JOIN bookings b ON b.id = t.booking_id
@@ -210,7 +211,7 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
         utc_from = datetime.combine(prev_start, time.min) - IST_OFFSET
         utc_to = datetime.combine(end + timedelta(days=1), time.min) - IST_OFFSET
         ledger = [dict(r._mapping) for r in db.session.execute(text("""
-            SELECT kind, amount, created_at, user_id, actor_id, actor_name FROM cafe_wallet_ledger
+            SELECT kind, amount, created_at, user_id, actor_id, actor_name, method FROM cafe_wallet_ledger
             WHERE vendor_id = :v AND kind IN ('session_collection', 'food_collection')
               AND created_at >= :f AND created_at < :t AND amount <> 0
         """), {"v": vendor_id, "f": utc_from, "t": utc_to})]
@@ -227,7 +228,7 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
         if r.single_slot_price:
             game_prices.append({"id": r.id, "name": r.game_name, "price": float(r.single_slot_price)})
 
-    sessions, food = [], []
+    sessions = []
     dash = f"VENDOR_{vendor_id}_DASHBOARD"
     if _exists(dash.lower()) or _exists(dash):
         # The owner discarded these bills: their play time and food must not count either.
@@ -238,14 +239,8 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
             FROM {dash} d LEFT JOIN bookings b ON b.id = d.book_id
             WHERE d.date BETWEEN :f AND :t AND NOT (COALESCE(d.book_id, 0) = ANY(CAST(:gone AS int[])))
         """), {"f": prev_start, "t": end, "gone": discarded})]
-        food = [dict(r._mapping) for r in db.session.execute(text(f"""
-            SELECT m.name, d.date, SUM(e.quantity) AS qty, SUM(e.total_price) AS revenue
-            FROM booking_extra_services e
-            JOIN extra_service_menus m ON m.id = e.menu_item_id
-            JOIN {dash} d ON d.book_id = e.booking_id
-            WHERE d.date BETWEEN :f AND :t AND NOT (d.book_id = ANY(CAST(:gone AS int[])))
-            GROUP BY m.name, d.date
-        """), {"f": prev_start, "t": end, "gone": discarded})]
+    from app.services.sales_report import item_lines   # it reads this module's rules
+    food = item_lines(vendor_id, prev_start, end)
 
     timing = db.session.execute(text("""
         SELECT tm.opening_time, tm.closing_time FROM vendors v JOIN timing tm ON tm.id = v.timing_id WHERE v.id = :v
@@ -348,17 +343,6 @@ def _load_reports(vendor_id, today):
             SELECT user_id, customer_name AS name, COALESCE(NULLIF(whatsapp_number, ''), phone_number) AS phone, outstanding_amount AS amount
             FROM monthly_credit_accounts WHERE vendor_id = :v AND is_active AND outstanding_amount > 0
             """, {"v": vendor_id}, "monthly_credit_accounts"),
-        "desk_food": _optional("""
-            SELECT i->>'name' AS name, CAST(s.created_at AT TIME ZONE 'Asia/Kolkata' AS date) AS date,
-                   SUM(CAST(i->>'quantity' AS numeric)) AS qty, SUM(CAST(i->>'total_price' AS numeric)) AS revenue
-            FROM desk_meal_sales s CROSS JOIN LATERAL jsonb_array_elements(s.items) i
-            WHERE s.vendor_id = :v AND s.created_at >= :f GROUP BY 1, 2
-            """, {"v": vendor_id, "f": today - timedelta(days=2 * max(ALLOWED_DAYS))}, "desk_meal_sales"),
-        "food_returns": _optional("""
-            SELECT item_name AS name, CAST(created_at AT TIME ZONE 'Asia/Kolkata' AS date) AS date,
-                   -SUM(quantity) AS qty, -SUM(bill_reduced + refunded) AS revenue
-            FROM meal_returns WHERE vendor_id = :v AND created_at >= :f GROUP BY 1, 2
-            """, {"v": vendor_id, "f": today - timedelta(days=2 * max(ALLOWED_DAYS))}, "meal_returns"),
         "passes_ending": _optional("""
             SELECT up.user_id, cp.name AS pass_name, up.valid_to
             FROM user_passes up JOIN cafe_passes cp ON cp.id = up.cafe_pass_id
@@ -454,7 +438,7 @@ def compute(raw: dict) -> dict:
                     food_visits.add((uid, stamp.date()))
             if uid is not None:
                 gamer_spend[uid] += amount
-            payment_mix[str(txn.get("mode_of_payment") or "other").lower()] += amount
+            payment_mix[reports.payment_key(txn)] += amount
 
     for entry in raw.get("ledger") or []:
         local = entry["created_at"] + IST_OFFSET
@@ -465,7 +449,10 @@ def compute(raw: dict) -> dict:
         part = "fnb" if entry["kind"] == "food_collection" else "gaming"
         periods[key]["revenue"] += amount
         periods[key][part] += amount
+        if part == "gaming":
+            type_revenue[key][reports.SCAN_AND_PLAY] += amount
         if key == "cur":
+            payment_mix[reports.ledger_method(entry)] += amount
             daily[local.date()]["revenue"] += amount
             daily[local.date()][part] += amount
             period_ledger.append(dict(entry, day=local.date(), rupees=amount))
@@ -615,7 +602,7 @@ def compute(raw: dict) -> dict:
     # ---- food & drinks
     food_items = Counter()
     food_qty, food_before = Counter(), Counter()
-    for f in (raw.get("food") or []) + (raw.get("desk_food") or []) + (raw.get("food_returns") or []):
+    for f in raw.get("food") or []:
         if start <= f["date"] <= end:
             food_items[f["name"]] += float(f.get("revenue") or 0)
             food_qty[f["name"]] += int(f.get("qty") or 0)

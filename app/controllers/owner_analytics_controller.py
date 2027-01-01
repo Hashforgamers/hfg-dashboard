@@ -3,6 +3,8 @@
 GET /api/cafe/<vendor_id>/analytics?days=30         owner only: full analytics + growth plays
 GET /api/cafe/<vendor_id>/analytics/playtime?from=2027-01-01&to=2027-01-07
                                                     owner only: time played per station and day
+GET /api/cafe/<vendor_id>/analytics/sales?from=2027-01-01&to=2027-01-07
+                                                    owner only: every sale and every food or extra item sold
 GET /api/cafe/<vendor_id>/insights?page=gaming      any staff with dashboard.view: up to 3 hints
                                                     (money figures only for the owner)
 """
@@ -10,7 +12,7 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt, jwt_required
 
 from app.controllers.cafe_wallet_controller import staff_actor
-from app.services import owner_analytics as service, playtime_report
+from app.services import owner_analytics as service, playtime_report, sales_report
 from app.services.cafe_wallet_service import CafeError
 
 bp_owner_analytics = Blueprint('owner_analytics', __name__)
@@ -47,11 +49,21 @@ def owner_analytics(vendor_id):
 @bp_owner_analytics.get('/api/cafe/<int:vendor_id>/analytics/playtime')
 @jwt_required()
 def playtime(vendor_id):
+    return _dated(playtime_report, vendor_id)
+
+
+@bp_owner_analytics.get('/api/cafe/<int:vendor_id>/analytics/sales')
+@jwt_required()
+def sales(vendor_id):
+    return _dated(sales_report, vendor_id)
+
+
+def _dated(service_module, vendor_id):
     staff_actor(vendor_id, 'dashboard.view')
     if _role() != 'owner':
         raise CafeError('Analytics is only available to the cafe owner', 403)
     try:
-        return jsonify(playtime_report.report(vendor_id, request.args.get('from'), request.args.get('to')))
+        return jsonify(service_module.report(vendor_id, request.args.get('from'), request.args.get('to')))
     except ValueError as error:
         raise CafeError(str(error), 400)
 

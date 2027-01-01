@@ -75,6 +75,40 @@ def is_dead(status):
     return str(status or "").strip().lower() in DEAD_BOOKING_STATES
 
 
+# --------------------------------------------------------------------------- how a sale was paid
+
+SCAN_AND_PLAY = "Scan & play"
+NOT_FOR_THE_DESK = {"monthly_credit", "payment_gateway", "hash_wallet", "hash_global_pass"}
+
+
+def payment_key(txn):
+    """How a bill was paid, or 'unpaid' while the desk still has to collect it (the rule behind "Who owes you")."""
+    mode = str(txn.get("mode_of_payment") or "other").strip().lower()
+    if (float(txn.get("amount") or 0) > 0 and str(txn.get("settlement_status") or "").lower() in ("pending", "unpaid", "due")
+            and str(txn.get("payment_use_case") or "").lower() not in NOT_FOR_THE_DESK
+            and mode not in ("payment_gateway", "gateway", "online", "hash_wallet")):
+        return "unpaid"
+    return mode
+
+
+def ledger_method(entry):
+    return str(entry.get("method") or "other").strip().lower()
+
+
+def ledger_staff(entry):
+    """The staff member who took this money, or None when a gamer or Hash itself did."""
+    name, actor = str(entry.get("actor_name") or "").strip(), str(entry.get("actor_id") or "")
+    return name if name and not actor.startswith("gamer-") and actor != "runtime" else None
+
+
+def lost_bucket(status, kind):
+    """'no_show' or 'cancelled' when this bill was lost to one, else None."""
+    status = str(status or "").strip().lower()
+    if str(kind or "").strip().lower() in REFUND_TYPES:
+        return None
+    return "no_show" if status == "no_show" else "cancelled" if status in ("cancelled", "canceled", "rejected") else None
+
+
 # --------------------------------------------------------------------------- sessions
 
 def _span(row):
@@ -221,11 +255,10 @@ def money(txns, ledger, dues, credit, users, today):
         amount = float(t.get("amount") or 0)
         off = max(0.0, float(t.get("discounted_amount") or 0))
         status = str(t.get("booking_status") or "").strip().lower()
-        kind = str(t.get("booking_type") or "").strip().lower()
         who = (t.get("user_id") or t.get("user_name"), t.get("booked_date") or t["day"])
         if is_dead(status):
-            bucket = "no_show" if status == "no_show" else "cancelled" if status in ("cancelled", "canceled", "rejected") else None
-            if bucket and kind not in REFUND_TYPES:
+            bucket = lost_bucket(status, t.get("booking_type"))
+            if bucket:
                 worth = max(amount, float(t.get("original_amount") or 0) - off, 0.0)
                 lost[bucket][who] = lost[bucket].get(who, 0.0) + worth
             off = 0.0
@@ -245,8 +278,8 @@ def money(txns, ledger, dues, credit, users, today):
             if amount > 0:
                 row["bills"].add(who)
     for entry in ledger:
-        name = str(entry.get("actor_name") or "").strip()
-        if name and not str(entry.get("actor_id") or "").startswith("gamer-") and entry.get("actor_id") != "runtime":
+        name = ledger_staff(entry)
+        if name:
             row = staff[name]
             row["sales"] += entry["rupees"]
             row["food"] += entry["rupees"] if entry["kind"] == "food_collection" else 0.0
