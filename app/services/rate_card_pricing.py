@@ -156,6 +156,23 @@ def best_extra_price(cards, booked_minutes, extra_minutes, players, paid_base=No
     return best
 
 
+def group_price_at_booked_rate(cards, booked_minutes, extra_minutes, players, paid_base=None):
+    """Extra minutes at the per-minute price a group sharing one console pays for its
+    booked time, or None (one player, or no card prices the booked time).
+
+    The slot price is for one player, so it must not cap what a group pays."""
+    if int(players or 1) < 2 or not booked_minutes or booked_minutes <= 0 or extra_minutes <= 0:
+        return None
+    prices = []
+    for card in cards:
+        base = card_quote(card["definition"], booked_minutes, players)
+        if base is None and paid_base is not None:
+            base = Decimal(str(paid_base))
+        if base is not None and base > 0:
+            prices.append(base * Decimal(str(extra_minutes)) / Decimal(str(booked_minutes)))
+    return min(prices) if prices else None
+
+
 # ---- kiosk runtime ---------------------------------------------------------------
 
 def _tables_ready(db):
@@ -231,3 +248,23 @@ def extra_play_paise(row, start, end):
     if price is None:
         return None
     return int(math.ceil(price * 100))
+
+
+def group_play_paise(row, start, end):
+    """The same stretch at the rate a group sharing one console pays for its booked
+    time, or None. PCs are left out: each PC of a squad is billed on its own, and a
+    squad's PCs are released one by one, so its player count is not this PC's."""
+    if end <= start or not getattr(row, 'started_at', None) or row.source_kind != 'booking' or not row.booking_ids:
+        return None
+    from app.extension.extensions import db
+    if str(_details(db, int(row.booking_ids[0])).get('console_group') or 'pc').lower() == 'pc':
+        return None
+    context = session_context(row)
+    if not context:
+        return None
+    _game, mode, cards, players, profile, title = context
+    candidates = candidate_cards(cards, pricing_mode=mode, stored_profile=profile,
+                                 game_title=title, console_id=row.console_id)
+    price = group_price_at_booked_rate(candidates, (start - row.started_at).total_seconds() / 60.0,
+                                       (end - start).total_seconds() / 60.0, players)
+    return None if price is None else int(math.ceil(price * 100))
