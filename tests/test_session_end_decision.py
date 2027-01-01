@@ -615,3 +615,75 @@ def test_free_hold_becomes_charged_time_only_when_staff_extend(env, monkeypatch)
         assert due(e, rid) == 0
         ed().staff_extend(locked(e, rid), {'minutes': 30, 'idempotency_key': 'extend-free-hold'}, ACTOR); e.db.session.commit()
         assert [p.amount for p in se().segments(get(e, rid)) if not p.is_overrun][0] > 0
+
+
+# ---- cafe setting "Round off extra time" -------------------------------------------
+
+def allow_round_off(e, minutes):
+    charge_extra(e, True)
+    e.db.session.execute(text('ALTER TABLE vendor_extra_time_settings ADD COLUMN IF NOT EXISTS round_off_minutes smallint NOT NULL DEFAULT 0'))
+    e.db.session.execute(text('UPDATE vendor_extra_time_settings SET round_off_minutes=:m'), {'m': minutes}); e.db.session.commit()
+
+
+def end_at(e, monkeypatch, rid, when):
+    tick(e, monkeypatch, rid, when)
+    se().finish(locked(e, rid), when); e.db.session.commit()
+
+
+def round_off(e, rid, role='staff', **body):
+    row = get(e, rid)
+    return e.app.test_client().post(f'/api/cafe/1/extensions/{rid}/round-off', headers=auth(staff_token(e, role)),
+                                    json={'revision': row.revision, 'idempotency_key': 'checkout-round-off', **body})
+
+
+def test_round_off_waives_a_few_extra_minutes_only_after_the_end(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch, hold=False)
+        assert se().round_off_state(get(e, rid)) is None  # not migrated: nothing is offered
+        allow_round_off(e, 5)
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=5))
+        assert round_off(e, rid, 'owner').status_code == 409  # still playing
+        end_at(e, monkeypatch, rid, boundary + timedelta(minutes=5))
+        owed = due(e, rid)
+        state = se().round_off_state(get(e, rid))
+        assert owed > 0 and state == {'limit_minutes': 5, 'extra_seconds': 300, 'amount_paise': owed}
+        done = round_off(e, rid, 'owner')
+        assert done.status_code == 200 and done.json['billing']['amount_due_paise'] == 0
+        assert done.json['billing']['waived_paise'] == owed and done.json['round_off']['amount_paise'] == 0
+        assert get(e, rid).status == 'settled'
+        assert round_off(e, rid, 'owner').status_code == 200  # a retry waives nothing more
+        assert [r.amount for r in models().SessionReceipt.query.filter_by(runtime_id=rid)] == [owed]
+
+
+def test_round_off_is_refused_over_the_limit_or_when_off(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch, hold=False)
+        allow_round_off(e, 5)
+        end_at(e, monkeypatch, rid, boundary + timedelta(minutes=6))
+        owed = due(e, rid)
+        refused = round_off(e, rid, 'owner')
+        assert refused.status_code == 409 and '6 min' in refused.json['error'] and due(e, rid) == owed
+        allow_round_off(e, 0)
+        assert round_off(e, rid, 'owner').status_code == 409 and due(e, rid) == owed
+
+
+def test_round_off_covers_an_undecided_hold_but_never_time_added_on_purpose(env, monkeypatch):
+    e = env
+    with e.app.app_context():
+        rid, boundary, _ = booking_runtime(e, monkeypatch)
+        allow_round_off(e, 10)
+        tick(e, monkeypatch, rid, boundary - timedelta(minutes=4))
+        assert tick(e, monkeypatch, rid, boundary - timedelta(seconds=80)).status == 'staff_hold'
+        tick(e, monkeypatch, rid, boundary + timedelta(minutes=3))
+        held = se().round_off_state(get(e, rid))
+        assert held['extra_seconds'] == 180 and held['amount_paise'] == due(e, rid) > 0
+        # Staff add 15 minutes on purpose: that is sold time. Only the 4 minutes after it can go.
+        ed().staff_extend(locked(e, rid), {'minutes': 15, 'idempotency_key': 'extend-then-round'}, ACTOR); e.db.session.commit()
+        assert se().round_off_state(get(e, rid))['amount_paise'] == 0
+        models().SessionExtensionPolicy.query.update({'end_hold_enabled': False}); e.db.session.commit()
+        end_at(e, monkeypatch, rid, boundary + timedelta(minutes=19))
+        total = due(e, rid); over = se().round_off_state(get(e, rid))
+        assert over['extra_seconds'] == 240 and 0 < over['amount_paise'] < total
+        assert round_off(e, rid, 'owner').json['billing']['amount_due_paise'] == total - over['amount_paise']
