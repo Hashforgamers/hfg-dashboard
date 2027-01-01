@@ -400,6 +400,54 @@ def extra_time_is_free(row):
     return db.session.execute(text('SELECT charge_extra_time FROM vendor_extra_time_settings WHERE vendor_id=:v'),
         {'v':row.vendor_id}).scalar() is False
 
+def round_off_limit(vendor_id):
+    """The most extra minutes staff may round off (not charge) when ending a session; 0 = off
+    (hfg-booking services/extra_time_setting.py, sql/20270101_extra_time_round_off.sql)."""
+    if db.engine.dialect.name=='postgresql':
+        ready=db.session.execute(text("""SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+            AND table_name='vendor_extra_time_settings' AND column_name='round_off_minutes'""")).scalar()
+    else:
+        seen_by=inspect(db.engine)
+        ready=seen_by.has_table('vendor_extra_time_settings') and any(
+            c['name']=='round_off_minutes' for c in seen_by.get_columns('vendor_extra_time_settings'))
+    if not ready:return 0
+    return int(db.session.execute(text('SELECT round_off_minutes FROM vendor_extra_time_settings WHERE vendor_id=:v'),
+        {'v':vendor_id}).scalar() or 0)
+
+def unasked_parts(row):
+    """Play past the paid end that nobody bought: metered overtime, and the hold that keeps
+    the PC open while staff decide. Time the gamer or staff added on purpose is not in it."""
+    data=getattr(row,'end_decision',None) or {}
+    hold=data.get('boundary') if not data.get('extended_minutes') else None
+    return [p for p in segments(row) if p.is_overrun or (hold and p.credit_basis==PAY_AT_DESK
+        and stamp(p.starts_at)==hold and p.ends_at==row.reserved_until)]
+
+def round_off_state(row):
+    """What the End session bill needs to offer "Round off", or None when it does not apply."""
+    if row.source_kind!='booking' or extra_time_is_free(row):return None
+    limit=round_off_limit(row.vendor_id)
+    if not limit:return None
+    until=row.ended_at or datetime.utcnow();parts=unasked_parts(row)
+    seconds=int(sum(max(0,(min(p.ends_at,until)-p.starts_at).total_seconds()) for p in parts))
+    return {'limit_minutes':limit,'extra_seconds':seconds,'amount_paise':sum(p.credit_due-p.credit_paid for p in parts)}
+
+def round_off(row,body,actor):
+    """Staff chose not to charge a few extra minutes, within the cafe's own limit."""
+    idem=key(body.get('idempotency_key'))
+    if SessionReceipt.query.filter_by(vendor_id=row.vendor_id,runtime_id=row.id,idempotency_key=idem,method='waiver').first():return row
+    if not row.ended_at:raise CafeError('End the session before rounding off its extra time',409)
+    if row.reason=='billing_unavailable':raise CafeError('Reconcile overtime pricing before collecting final settlement',409)
+    state=round_off_state(row)
+    if not state:raise CafeError('Round off is switched off at your cafe',409)
+    if state['amount_paise']<=0:return row
+    minutes=(state['extra_seconds']+30)//60  # whole minutes, as the bill shows them
+    if minutes>state['limit_minutes']:
+        raise CafeError(f"Extra time is now {minutes} min, over your {state['limit_minutes']} min round off limit. Check the new total and confirm again.",409)
+    receipt(row,{'amount_paise':state['amount_paise'],'revision':body.get('revision'),'method':'waiver',
+        'reason':f'Round off: {minutes} min extra time','idempotency_key':idem},actor,parts=unasked_parts(row))
+    audit(row.vendor_id,actor,'booking.time_rounded_off',{'booking_id':row.source_id,'minutes':minutes,'amount':state['amount_paise']})
+    return row
+
 def overrun_amount(row,start,end):
     """Price of play past the paid end: nothing when the cafe does not charge extra time."""
     return 0 if extra_time_is_free(row) else overtime_amount(row,start,end)
@@ -646,7 +694,8 @@ def unpaid_ended_bookings(vendor_id,since,awaiting=()):
         if ids:result.setdefault(next((b for b in ids if b in awaiting),ids[-1]),[]).append(row)
     return result
 
-def receipt(row,body,actor):
+def receipt(row,body,actor,parts=None):
+    """parts: the segments this pays for; every open one, oldest first, when left out."""
     if row.reason=='billing_unavailable':raise CafeError('Reconcile overtime pricing before collecting final settlement',409)
     idem=key(body.get('idempotency_key'));amount=integer(body.get('amount_paise'))
     method=body.get('method');reason=str(body.get('reason') or '').strip();fp=fingerprint([row.id,amount,method,reason])
@@ -667,7 +716,7 @@ def receipt(row,body,actor):
     if amount>due: raise CafeError('Collection exceeds remaining due',409)
     if transfer and amount!=due: raise CafeError('Move the full PC extra time to the booking bill',409)
     remaining=amount
-    for part in segments(row):
+    for part in segments(row) if parts is None else parts:
         allocated=min(remaining,part.credit_due-part.credit_paid);part.credit_paid+=allocated;remaining-=allocated
         if allocated: db.session.add(SessionCreditEntry(id=uid(),runtime_id=row.id,segment_id=part.id,amount=-allocated,kind='waiver' if method=='waiver' else 'transfer' if transfer else 'payment',
             idempotency_key='payment:'+fingerprint([idem,part.id])[:64]))

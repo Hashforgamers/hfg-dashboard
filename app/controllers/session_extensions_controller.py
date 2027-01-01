@@ -51,8 +51,12 @@ def device_row(data):
     service.seen(row)
     return row
 
-def answer(row,status=200):
-    result=service.snapshot(row);db.session.commit();service.dispatch()
+def desk_snapshot(row):
+    """snapshot() plus what the End session bill needs to offer "Round off" (not sent to kiosks)."""
+    return dict(service.snapshot(row),round_off=service.round_off_state(row))
+
+def answer(row,status=200,desk=False):
+    result=desk_snapshot(row) if desk else service.snapshot(row);db.session.commit();service.dispatch()
     return jsonify(result),status
 
 def kiosk_capabilities(vendor_id):
@@ -209,7 +213,7 @@ def decision(vendor_id,runtime_id):
 @jwt_required()
 def staff_end(vendor_id,runtime_id):
     check_ready();staff_actor(vendor_id,'booking.manage');row=service.lock_row(runtime_id,vendor_id=vendor_id)
-    service.stop(row,body());return answer(row)
+    service.stop(row,body());return answer(row,desk=True)
 
 @bp_extensions.post('/api/cafe/<int:vendor_id>/extensions/<runtime_id>/settle')
 @jwt_required()
@@ -217,7 +221,14 @@ def settlement(vendor_id,runtime_id):
     check_ready();actor=staff_actor(vendor_id,'wallet.topup');row=service.lock_row(runtime_id,vendor_id=vendor_id)
     data=body()
     if data.get('method')=='waiver': staff_actor(vendor_id,'wallet.adjust')
-    service.receipt(row,data,actor);return answer(row)
+    service.receipt(row,data,actor);return answer(row,desk=True)
+
+@bp_extensions.post('/api/cafe/<int:vendor_id>/extensions/<runtime_id>/round-off')
+@jwt_required()
+def round_off(vendor_id,runtime_id):
+    # The owner allows this in Settings > Session Timing, so it needs no waiver permission.
+    check_ready();actor=staff_actor(vendor_id,'booking.manage');row=service.lock_row(runtime_id,vendor_id=vendor_id)
+    service.round_off(row,body(),actor);return answer(row,desk=True)
 
 @bp_extensions.post('/api/cafe/<int:vendor_id>/extensions/<runtime_id>/reconcile')
 @jwt_required()
@@ -311,9 +322,9 @@ def staff_snapshot(vendor_id,runtime_id):
         try:offline=service.offline_overtime(row)
         except CafeError:offline=None
         if offline:
-            result=service.snapshot(row);result['offline_overtime']=offline;db.session.commit();service.dispatch()
+            result=desk_snapshot(row);result['offline_overtime']=offline;db.session.commit();service.dispatch()
             return jsonify(result)
-    return answer(row)
+    return answer(row,desk=True)
 
 
 # ---- Staff decide when a PC booking session ends (app/services/session_end_decision.py)
