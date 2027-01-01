@@ -966,6 +966,29 @@ def _apply_kiosk_session_projection(payload, booking_dues):
                 item["currentEndTime"] = end.astimezone(IST).strftime('%I:%M %p')
 
 
+def _apply_booking_extra_time(vendor_id, payload):
+    """Add PC time a booking still owes at the desk (time added from the PC or the
+    session-ending card, and overtime). It is billed on the PC run, not as a booking
+    transaction, so the SQL above misses it while End session does charge it."""
+    # A QR session's due already comes from its PC run (_apply_kiosk_session_projection).
+    items = {item["id"]: item for item in payload if item.get("currentBookingId") and not item.get("currentQrSessionId")}
+    if not items:
+        return
+    try:
+        from app.services.session_extensions import booking_extra_dues
+        dues = booking_extra_dues(vendor_id, {cid: item["currentBookingId"] for cid, item in items.items()})
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Booking extra time dues failed vendor=%s", vendor_id)
+        return
+    for cid, paise in dues.items():
+        if paise > 0:
+            item = items[cid]
+            item["extraTimeDue"] = round(paise / 100, 2)
+            item["collectibleAmount"] = round(float(item["collectibleAmount"] or 0) + paise / 100, 2)
+            item["hasPendingCollection"] = True
+
+
 @dashboard_service.route('/getConsoles/vendor/<int:vendor_id>', methods=['GET'])
 def get_consoles(vendor_id):
     started_at = time.perf_counter()
@@ -1208,6 +1231,7 @@ def get_consoles(vendor_id):
             booking_dues[row.id] = booking_due
 
         _apply_kiosk_session_projection(payload, booking_dues)
+        _apply_booking_extra_time(vendor_id, payload)
 
         with _vendor_consoles_cache_lock:
             _vendor_consoles_cache[cache_key] = {
