@@ -57,6 +57,22 @@ def _exists(table):
     return bool(db.session.execute(text('SELECT to_regclass(:t)'), {'t': table}).scalar())
 
 
+_BOOKINGS = """
+    SELECT d.book_id, d.console_id, d.user_id, d.date, d.start_time, d.end_time, d.book_status,
+           COALESCE(NULLIF(d.username, ''), u.name) AS gamer, b.status AS booking_status, b.squad_details
+    FROM {} d LEFT JOIN bookings b ON b.id = d.book_id LEFT JOIN users u ON u.id = d.user_id"""
+_RUNS = """
+    SELECT r.id, r.console_id, r.user_id, u.name AS gamer, r.source_kind, r.source_id, r.booking_ids,
+           r.started_at, r.reserved_until, r.last_seen_at, r.ended_at,
+           (SELECT MAX(s.ends_at) FROM kiosk_extension_segments s WHERE s.runtime_id = r.id AND s.is_overrun) AS metered_until
+    FROM kiosk_runtime_sessions r LEFT JOIN users u ON u.id = r.user_id
+    WHERE r.vendor_id = :v"""
+_QR = """
+    SELECT p.id, p.console_id, p.user_id, u.name AS gamer, p.started_at, p.ends_at, p.ended_at
+    FROM cafe_play_sessions p LEFT JOIN users u ON u.id = p.user_id
+    WHERE p.vendor_id = :v AND p.kind <> 'existing_booking' AND p.state NOT IN ('reserved', 'failed')"""
+
+
 def load(vendor_id, start, end, now):
     from app.services.owner_analytics import _discarded_bookings
     vendor_id = int(vendor_id)
@@ -67,27 +83,13 @@ def load(vendor_id, start, end, now):
     bookings, runs, qr = [], [], []
     dash = f'vendor_{vendor_id}_dashboard'
     if _exists(dash):
-        bookings = _rows(f"""
-            SELECT d.book_id, d.console_id, d.user_id, d.date, d.start_time, d.end_time, d.book_status,
-                   COALESCE(NULLIF(d.username, ''), u.name) AS gamer, b.status AS booking_status, b.squad_details
-            FROM {dash} d LEFT JOIN bookings b ON b.id = d.book_id LEFT JOIN users u ON u.id = d.user_id
+        bookings = _rows(_BOOKINGS.format(dash) + """
             WHERE d.date BETWEEN :f AND :t AND NOT (COALESCE(d.book_id, 0) = ANY(CAST(:gone AS int[])))
             """, f=first, t=end, gone=_discarded_bookings(vendor_id))
     if _exists('kiosk_runtime_sessions'):
-        runs = _rows("""
-            SELECT r.id, r.console_id, r.user_id, u.name AS gamer, r.source_kind, r.source_id, r.booking_ids,
-                   r.started_at, r.reserved_until, r.last_seen_at, r.ended_at,
-                   (SELECT MAX(s.ends_at) FROM kiosk_extension_segments s WHERE s.runtime_id = r.id AND s.is_overrun) AS metered_until
-            FROM kiosk_runtime_sessions r LEFT JOIN users u ON u.id = r.user_id
-            WHERE r.vendor_id = :v AND r.started_at >= :f AND r.started_at < :t
-            """, v=vendor_id, **utc)
+        runs = _rows(_RUNS + ' AND r.started_at >= :f AND r.started_at < :t', v=vendor_id, **utc)
     if _exists('cafe_play_sessions'):
-        qr = _rows("""
-            SELECT p.id, p.console_id, p.user_id, u.name AS gamer, p.started_at, p.ends_at, p.ended_at
-            FROM cafe_play_sessions p LEFT JOIN users u ON u.id = p.user_id
-            WHERE p.vendor_id = :v AND p.kind <> 'existing_booking' AND p.state NOT IN ('reserved', 'failed')
-              AND p.started_at >= :f AND p.started_at < :t
-            """, v=vendor_id, **utc)
+        qr = _rows(_QR + ' AND p.started_at >= :f AND p.started_at < :t', v=vendor_id, **utc)
     consoles = _rows('SELECT id, console_number, console_type, model_number FROM consoles WHERE vendor_id = :v', v=vendor_id)
     return {'start': start, 'end': end, 'now': now, 'consoles': consoles, 'bookings': bookings, 'runs': runs, 'qr': qr,
             'bills': _bills(vendor_id, bookings, runs)}
@@ -324,3 +326,46 @@ def report(vendor_id, first, last):
     now = (datetime.utcnow() + IST_OFFSET).replace(microsecond=0)
     start, end = parse_range(first, last, now.date())
     return {**compute(load(vendor_id, start, end, now)), 'generated_at': now.isoformat()}
+
+
+# --------------------------------------------------------------------------- time in and time out of a bill
+
+def load_times(vendor_id, booking_ids, session_ids, now):
+    """Only the rows behind these bookings and scan-and-play sessions, for `times`."""
+    vendor_id = int(vendor_id)
+    bookings, runs, qr = [], [], []
+    dash = f'vendor_{vendor_id}_dashboard'
+    if booking_ids and _exists(dash):
+        bookings = _rows(_BOOKINGS.format(dash) + ' WHERE d.book_id = ANY(:ids)', ids=list(booking_ids))
+    has_runs = _exists('kiosk_runtime_sessions')
+    days = [b['date'] for b in bookings if b['date']]
+    if days and has_runs:
+        runs = _rows(_RUNS + " AND r.source_kind = 'booking' AND r.started_at >= :f AND r.started_at < :t", v=vendor_id,
+                     f=datetime.combine(min(days) - timedelta(days=1), time.min), t=datetime.combine(max(days) + timedelta(days=2), time.min))
+    if session_ids:
+        ids = list(session_ids)
+        if has_runs:
+            runs += _rows(_RUNS + " AND r.source_kind <> 'booking' AND r.source_id = ANY(:ids)", v=vendor_id, ids=ids)
+        if _exists('cafe_play_sessions'):
+            qr = _rows(_QR + ' AND p.id = ANY(:ids)', v=vendor_id, ids=ids)
+    return {'now': now, 'bookings': bookings, 'runs': runs, 'qr': qr}
+
+
+def times(raw):
+    """{booking id or scan-and-play session id: (time in, time out)}; time out is None while still playing."""
+    spans = defaultdict(list)
+    booked = [r for r in raw['runs'] if r['source_kind'] == 'booking']
+    for _cid, start, end, _user, _gamer, bids in _played({**raw, 'runs': booked, 'qr': []}):
+        for bid in bids:
+            spans[bid].append((start, end))
+    for key in {str(r['source_id']) for r in raw['runs'] if r['source_kind'] != 'booking'} | {str(p['id']) for p in raw['qr']}:
+        own = {'now': raw['now'], 'bookings': [], 'runs': [r for r in raw['runs'] if r['source_kind'] != 'booking' and str(r['source_id']) == key],
+               'qr': [p for p in raw['qr'] if str(p['id']) == key]}
+        spans[key] = [(start, end) for _cid, start, end, *_ in _played(own)]
+    out = {}
+    for key, played in spans.items():
+        if played:
+            # A group is in from its first player to its last one out.
+            end = max(b for _, b in played)
+            out[key] = (min(a for a, _ in played), None if end >= raw['now'] else end)
+    return out

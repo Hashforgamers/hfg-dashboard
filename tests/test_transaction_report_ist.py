@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS', '_settlement_fields', '_group_checkout_transactions', '_split_of'}
+NAMES = {'_transaction_local_stamp', '_cafe_wallet_report_rows', 'CAFE_LEDGER_REPORT_KINDS', '_settlement_fields', '_group_checkout_transactions', '_split_of', '_attach_play_times'}
 _spec = importlib.util.spec_from_file_location('settlement_math', ROOT / 'app/services/settlement_math.py')
 settlement_math = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(settlement_math)
@@ -52,6 +52,25 @@ def test_grouped_charge_lists_every_payment_behind_it():
     grouped, upi = h['_group_checkout_transactions']([charge(1, 10), charge(2, 11), charge(3, 11, 'upi')])
     assert grouped['transactionIds'] == [1, 2] and grouped['amount'] == 100 and grouped['bookingId'] == 10
     assert upi['transactionIds'] == [3]
+
+
+def test_rows_say_when_the_gamer_came_and_left(monkeypatch):
+    import sys
+    from types import ModuleType
+    asked = []
+    service = ModuleType('app.services.playtime_report')
+    service.IST_OFFSET = timedelta(hours=5, minutes=30)
+    service.load_times = lambda vendor, bookings, sessions, now: asked.append((vendor, sorted(bookings), sessions))
+    service.times = lambda raw: {10: (datetime(2027, 1, 1, 23), datetime(2027, 1, 2, 0, 45)), 'qr-1': (datetime(2027, 1, 2, 1), None)}
+    services = ModuleType('app.services'); services.playtime_report = service
+    for name, module in (('app', ModuleType('app')), ('app.services', services), ('app.services.playtime_report', service)):
+        monkeypatch.setitem(sys.modules, name, module)
+    rows = [{'id': 1, 'bookingId': 10}, {'id': 2, 'bookingId': None}, {'id': 'wallet-3', 'bookingId': None, '_sessionId': '10'},
+            {'id': 'wallet-4', 'bookingId': None, '_sessionId': 'qr-1'}]
+    helpers()['_attach_play_times'](7, rows)
+    assert asked == [(7, [10], ['qr-1'])]
+    assert [(r.get('playStart'), r.get('playEnd')) for r in rows] == [
+        ('2027-01-01T23:00', '2027-01-02T00:45'), (None, None), ('2027-01-01T23:00', '2027-01-02T00:45'), ('2027-01-02T01:00', None)]
 
 
 def test_split_copy_names_the_payment_it_came_from():
