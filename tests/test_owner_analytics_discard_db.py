@@ -35,7 +35,7 @@ def session(monkeypatch):
                     'CREATE TABLE cafe_passes(id int, vendor_id int, name text, is_active bool)',
                     'CREATE TABLE user_passes(user_id int, cafe_pass_id int, valid_to date, is_active bool)',
                     '''CREATE TABLE cafe_wallet_ledger(vendor_id int, user_id int, kind text, amount bigint, created_at timestamp,
-                       actor_id text, actor_name text, method text, idempotency_key text, id serial)''',
+                       actor_id text, actor_name text, method text, idempotency_key text, id serial, reversal_of int)''',
                     'CREATE TABLE bookings(id int, game_id int, status text)',
                     'CREATE TABLE consoles(id int, vendor_id int, console_number int, console_type text, model_number text)',
                     'CREATE TABLE available_games(id int, vendor_id int, game_name text, single_slot_price float)',
@@ -192,3 +192,16 @@ def test_first_visit_uses_the_cafe_calendar(session):
     _txn(session, 1, day=TODAY - timedelta(days=30), at=time(20))   # 1:30 AM on the first day of the period in India
     page = oa.compute(oa.load(1, 30, TODAY))
     assert (page['kpis']['new_gamers'], page['kpis']['returning_gamers']) == (1, 0)
+
+
+def test_corrected_extra_time_counts_once_under_the_new_method(session):
+    add = lambda id, paise, method, undo=None: session.execute(text("""INSERT INTO cafe_wallet_ledger(id, vendor_id, user_id, kind, amount, created_at,
+        actor_id, actor_name, method, idempotency_key, reversal_of) VALUES(:id, 1, 5, 'session_collection', :p, :t, 's1', 'Meera', :m, :k, :u)"""),
+        {'id': id, 'p': paise, 't': datetime(2026, 12, 11, 12), 'm': method, 'k': f'k{id}', 'u': undo})
+    add(1, 12500, 'cash'); add(2, -12500, 'cash', 1); add(3, 12500, 'cafe_upi')
+    add(4, 3000, 'cash')
+    raw = oa.load(1, 30, TODAY)
+    assert sorted((r['amount'], r['method']) for r in raw['ledger']) == [(3000, 'cash'), (12500, 'cafe_upi')]
+    assert sum(raw['trend'].values()) == 155
+    sales = sr.load(1, TODAY - timedelta(days=29), TODAY)['ledger']
+    assert sorted((r['amount'], r['method']) for r in sales) == [(3000, 'cash'), (12500, 'cafe_upi')]

@@ -497,7 +497,7 @@ CAFE_LEDGER_REPORT_KINDS = {
 
 def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
     try:
-        from app.models.cafe_wallet import CafeLedger
+        from app.models.cafe_wallet import CafeLedger, replaced_entry
     except ImportError:
         return []
     if not db.session.execute(text("SELECT to_regclass('cafe_wallet_ledger')")).scalar():
@@ -508,7 +508,7 @@ def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
         db.session.query(CafeLedger, User.name)
         .outerjoin(User, User.id == CafeLedger.user_id)
         .filter(CafeLedger.vendor_id == vendor_id, CafeLedger.kind.in_(list(CAFE_LEDGER_REPORT_KINDS)),
-                CafeLedger.amount != 0, CafeLedger.created_at >= start, CafeLedger.created_at < end)
+                CafeLedger.amount != 0, CafeLedger.created_at >= start, CafeLedger.created_at < end, ~replaced_entry())
         .order_by(CafeLedger.created_at.desc())
         .all()
     )
@@ -533,6 +533,8 @@ def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
             "reason": entry.reason, "_shiftId": getattr(entry, "shift_id", None),
             **_settlement_fields(amount, 0.0, entry.method or "cafe_wallet", entry.method, "completed", "cafe_wallet"),
             "walletKind": entry.kind,
+            # What Edit payment changes: extra time the desk took by cash, UPI or card.
+            "collectionId": entry.id if entry.kind == "session_collection" and entry.method in ("cash", "cafe_upi", "upi", "card") else None,
         })
     return rows
 

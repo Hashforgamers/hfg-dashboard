@@ -42,6 +42,18 @@ class CafeLedger(db.Model):
     __table_args__ = (db.UniqueConstraint('vendor_id', 'idempotency_key'),)
 
 
+# Rows added by app/services/collection_edit.py carry this in their idempotency key.
+CORRECTION_PREFIX = 'payedit:'
+
+
+def replaced_entry():
+    """True for a desk collection whose way of paying was corrected, and for its reversal.
+    Lists and counts leave both out; plain sums need not, the two add up to zero."""
+    undo = db.aliased(CafeLedger)
+    return db.and_(CafeLedger.kind == 'session_collection', db.or_(
+        CafeLedger.reversal_of.isnot(None), db.exists().where(undo.reversal_of == CafeLedger.id)))
+
+
 class CafeAudit(db.Model):
     __tablename__ = 'cafe_activity_audit'
     id = db.Column(db.Integer, primary_key=True)

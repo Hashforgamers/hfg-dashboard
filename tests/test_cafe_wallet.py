@@ -120,6 +120,7 @@ def env(monkeypatch):
     load('app.services.cafe_shift_service','app/services/cafe_shift_service.py')
     load('app.services.cafe_continuation_service','app/services/cafe_continuation_service.py')
     load('app.services.cafe_owner_email','app/services/cafe_owner_email.py')
+    load('app.services.collection_edit','app/services/collection_edit.py')
     booking_service=load('app.services.cafe_booking_service','app/services/cafe_booking_service.py')
     rbac=load('app.services.rbac_service','app/services/rbac_service.py')
     controller=load('app.controllers.cafe_wallet_controller','app/controllers/cafe_wallet_controller.py')
