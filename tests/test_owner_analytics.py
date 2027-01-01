@@ -357,3 +357,19 @@ def test_daily_sales_compare_with_the_same_weekday():
     raw = _raw(90)
     raw['trend'] = {(_day(1), 12): 70}
     assert oa.compute(raw)['series'][-1]['previous'] is None
+
+
+def test_a_cafe_that_just_started_is_not_averaged_over_weeks_it_was_not_open():
+    """7 days of play must read the same whether the owner looks at 7, 30 or 90 days."""
+    def result(days, earlier=()):
+        raw = _raw(days)
+        row = lambda day, i: dict(book_id=900 + i, console_id=100, game_id=10, user_id=1, date=day, start_time=time(18, 0),
+                                  end_time=time(21, 0), book_status='completed', booking_status='completed')
+        raw['sessions'] = [row(d, i) for i, d in enumerate([TODAY - timedelta(days=i) for i in range(7)] + list(earlier))]
+        return oa.compute(raw)
+    week, month, quarter = result(7), result(30), result(90)
+    assert week['kpis']['utilization'] == month['kpis']['utilization'] == quarter['kpis']['utilization'] > 0
+    assert week['heatmap'] and [r['hours'] for r in week['heatmap']] == [r['hours'] for r in month['heatmap']]
+    assert month['hours']['busiest']
+    # Older play means the quiet weeks in between are real.
+    assert result(30, [TODAY - timedelta(days=45)])['kpis']['utilization'] < month['kpis']['utilization']

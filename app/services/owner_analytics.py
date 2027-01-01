@@ -388,6 +388,12 @@ def _local_stamp(txn):
     return moment + IST_OFFSET
 
 
+def _was_played(session):
+    return (str(session.get("booking_status") or "").lower() not in DEAD_SESSION_STATES
+            and str(session.get("book_status") or "").lower() not in ("discarded", "upcoming")
+            and bool(session.get("start_time") and session.get("end_time") and session.get("date")))
+
+
 def compute(raw: dict) -> dict:
     start, end, prev_start, days = raw["start"], raw["end"], raw["prev_start"], raw["days"]
     today = raw["today"]
@@ -523,6 +529,12 @@ def compute(raw: dict) -> dict:
     hours_open, hours_per_day = open_hours(raw.get("opening"), raw.get("closing"))
     station_count = max(1, len(consoles))
     weekday_count = Counter((start + timedelta(days=i)).weekday() for i in range(days))
+    # A cafe that started a week ago has no empty stations to average for the weeks before that.
+    first_play = min((s["date"] for s in raw.get("sessions") or [] if _was_played(s)), default=start)
+    use_start = min(max(start, first_play), end)
+    use_days = (end - use_start).days + 1
+    use_weekdays = Counter((use_start + timedelta(days=i)).weekday() for i in range(use_days))
+    prev_days = min(days, max(1, (start - first_play).days))
     heat = defaultdict(float)          # (weekday, hour) -> station-hours
     hour_load = defaultdict(float)     # hour -> station-hours
     station_hours, station_money = defaultdict(float), defaultdict(float)
@@ -532,11 +544,7 @@ def compute(raw: dict) -> dict:
     prev_hours = 0.0
     played = []
     for s in raw.get("sessions") or []:
-        if str(s.get("booking_status") or "").lower() in DEAD_SESSION_STATES:
-            continue
-        if str(s.get("book_status") or "").lower() in ("discarded", "upcoming"):
-            continue
-        if not s.get("start_time") or not s.get("end_time") or not s.get("date"):
+        if not _was_played(s):
             continue
         key = bucket(s["date"])
         if key is None:
@@ -568,21 +576,21 @@ def compute(raw: dict) -> dict:
         type_sessions[games.get(s["game_id"]) or (console or {}).get("console_type") or "Other"] += 1
 
     cur_hours = sum(station_hours.values()) or sum(type_hours.values())
-    capacity = station_count * hours_per_day * days
+    capacity = station_count * hours_per_day * use_days
     utilization = _pct(cur_hours, capacity)
-    prev_utilization = _pct(prev_hours, station_count * hours_per_day * days)
+    prev_utilization = _pct(prev_hours, station_count * hours_per_day * prev_days)
 
     heatmap = []
     for wd in range(7):
         row = []
         for hour in range(24):
-            slots = station_count * weekday_count[wd]
+            slots = station_count * use_weekdays[wd]
             row.append(_pct(heat[(wd, hour)], slots, 0) if slots and hour in hours_open else None)
         heatmap.append({"day": WEEKDAYS[wd], "hours": row, "money": [
-            _round(heat_money[(wd, hour)] / weekday_count[wd]) if weekday_count[wd] and hour in hours_open else None for hour in range(24)]})
+            _round(heat_money[(wd, hour)] / use_weekdays[wd]) if use_weekdays[wd] and hour in hours_open else None for hour in range(24)]})
 
     by_hour = [{"hour": h, "label": _hour_label(h), "open": h in hours_open,
-                "occupancy": _pct(hour_load[h], station_count * days, 0)} for h in range(24)]
+                "occupancy": _pct(hour_load[h], station_count * use_days, 0)} for h in range(24)]
 
     stations = []
     for c in sorted(consoles, key=lambda c: (str(c.get("console_type") or ""), c.get("console_number") or 0)):
@@ -590,14 +598,14 @@ def compute(raw: dict) -> dict:
         stations.append({
             "id": c["id"], "name": f"{reports.nice_type(c.get('console_type')) or 'Station'} {c.get('console_number') or ''}".strip(),
             "type": c.get("console_type"), "model": c.get("model_number"), "hours": round(hours, 1),
-            "sessions": station_sessions[c["id"]], "utilization": _pct(hours, hours_per_day * days),
+            "sessions": station_sessions[c["id"]], "utilization": _pct(hours, hours_per_day * use_days),
             "revenue": _round(station_money[c["id"]]), "per_hour": _round(station_money[c["id"]] / hours) if hours >= 1 else None,
         })
 
     console_types = []
     for label in sorted(set(type_hours) | set(type_revenue["cur"]), key=lambda k: -type_revenue["cur"].get(k, 0)):
         type_stations = [c for c in consoles if (c.get("console_type") or "").lower() in label.lower()] or []
-        cap = max(1, len(type_stations)) * hours_per_day * days
+        cap = max(1, len(type_stations)) * hours_per_day * use_days
         earned = type_revenue["cur"].get(label, 0)
         console_types.append({"name": label, "label": reports.nice_type(label), "revenue": _round(earned), "hours": round(type_hours[label], 1),
                               "stations": len(type_stations), "per_hour": _round(earned / type_hours[label]) if type_hours[label] >= 1 else None,
@@ -656,7 +664,7 @@ def compute(raw: dict) -> dict:
              "phone": (users.get(p["user_id"]) or {}).get("phone"), "pass_name": p["pass_name"],
              "days_left": (p["valid_to"] - today).days} for p in raw.get("passes_ending") or []]
     once, once_total = reports.first_timers(list(history.values()), users, today)
-    busiest, quietest = reports.windows(heatmap, {k: v / weekday_count[k[0]] for k, v in heat_money.items() if weekday_count[k[0]]})
+    busiest, quietest = reports.windows(heatmap, {k: v / use_weekdays[k[0]] for k, v in heat_money.items() if use_weekdays[k[0]]})
     hour_value = cur["gaming"] / cur_hours if cur_hours >= 5 and cur["gaming"] > 0 else None
 
     result = {

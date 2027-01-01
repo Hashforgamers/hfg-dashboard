@@ -1,0 +1,197 @@
+"""Play time per station and day: the pure step on sample rows, then the real queries (CAFE_TEST_DATABASE_URL)."""
+import importlib.util
+import json
+import os
+import sys
+import types
+import uuid
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+
+from test_owner_analytics import oa
+
+ROOT = Path(__file__).resolve().parents[1]
+D = date(2026, 12, 12)
+NOW = datetime(2026, 12, 20, 12)
+IST = timedelta(hours=5, minutes=30)
+
+
+def _service():
+    """Load the module on its own, as test_owner_analytics does."""
+    names = ('app', 'app.extension', 'app.extension.extensions', 'app.services', 'app.services.owner_analytics_reports')
+    saved = {n: sys.modules.get(n) for n in names}
+    if saved['app.extension.extensions'] is None:
+        for n in names[:2]:
+            sys.modules.setdefault(n, types.ModuleType(n))
+        sys.modules[names[2]] = types.ModuleType(names[2])
+        sys.modules[names[2]].db = None
+        if not hasattr(sys.modules['app'], '__path__'):
+            sys.modules['app'].__path__ = [str(ROOT / 'app')]
+    try:
+        spec = importlib.util.spec_from_file_location('playtime_under_test', ROOT / 'app/services/playtime_report.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for n, mod in saved.items():
+            if mod is None:
+                sys.modules.pop(n, None)
+
+
+pr = _service()
+
+
+def at(hour, minute=0, day=D):
+    return datetime.combine(day, time(hour, minute))
+
+
+def booking(id, start, end, console=1, status='completed', user=5, day=D, **details):
+    return dict(book_id=id, console_id=console, user_id=user, gamer=f'G{user}', date=day, start_time=start, end_time=end,
+                book_status=status, booking_status='confirmed' if status == 'current' else status, squad_details=details)
+
+
+def run(start, until, ended, bookings, console=1, seen=None, user=5, metered=None, kind='booking', source=None):
+    """A PC run; times are given in IST and stored in UTC."""
+    return dict(console_id=console, user_id=user, gamer=f'G{user}', source_kind=kind, source_id=source or str(bookings[0]),
+                booking_ids=bookings, started_at=start - IST, reserved_until=until - IST, ended_at=ended and ended - IST,
+                last_seen_at=(seen or ended) - IST, metered_until=metered and metered - IST)
+
+
+def report(bookings=(), runs=(), qr=(), first=D, last=D, now=NOW):
+    return pr.compute(dict(start=first, end=last, now=now, bookings=list(bookings), runs=list(runs), qr=list(qr), consoles=[
+        dict(id=1, console_number=1, console_type='pc'), dict(id=2, console_number=2, console_type='pc'),
+        dict(id=3, console_number=1, console_type='ps5')]))
+
+
+def minutes(result):
+    return {c['name']: c['minutes'] for c in result['consoles']}
+
+
+def test_booked_time_counts_when_nothing_better_was_recorded():
+    r = report([booking(1, time(10), time(11)), booking(2, time(11), time(11, 30)), booking(3, time(15), time(16), console=3)])
+    assert minutes(r) == {'PC 1': 90, 'PC 2': 0, 'PS5 1': 60}
+    assert (r['total_minutes'], r['total_sessions']) == (150, 2)      # two slots in a row are one session
+    assert [(s['console'], s['minutes']) for s in r['sessions']] == [('PC 1', 90), ('PS5 1', 60)]
+
+
+def test_bookings_that_were_not_played_are_left_out():
+    rows = [booking(i, time(10), time(11), status=s) for i, s in enumerate(('upcoming', 'discarded', 'cancelled', 'no_show'))]
+    assert report(rows)['total_minutes'] == 0
+
+
+def test_desk_end_shortens_or_extends_the_booked_time():
+    one = lambda **d: report([booking(1, time(10), time(11), **d)])['total_minutes']
+    assert one(released_at='2026-12-12T10:20:00') == 20
+    assert one(released_at='2026-12-12T11:45:00') == 105
+    assert one(released_at='2026-12-12T19:00:00') == 60               # staff forgot to end it
+    assert one(early_release={'ended_at': '2026-12-12T10:30:00'}, released_at='2026-12-12T10:40:00') == 30
+    # Only the last slot of a sitting runs over, and slots after the end were not played.
+    slots = [booking(1, time(10), time(11), released_at='2026-12-12T11:15:00'), booking(2, time(11), time(12), released_at='2026-12-12T11:15:00')]
+    assert report(slots)['total_minutes'] == 75
+
+
+def test_pc_clock_wins_over_the_booking():
+    rows = [booking(1, time(10), time(11), released_at='2026-12-12T15:00:00')]
+    assert report(rows, [run(at(10), at(11), at(11, 40), [1])])['total_minutes'] == 100
+    assert report(rows, [run(at(10), at(11), at(10, 25), [1])])['total_minutes'] == 25
+    # The PC went offline at 11:10 and staff closed it at 2 PM; then the same, but staff charged until 2 PM.
+    assert report(rows, [run(at(10), at(11), at(14), [1], seen=at(11, 10))])['total_minutes'] == 75
+    assert report(rows, [run(at(10), at(11), at(14), [1], seen=at(11, 10), metered=at(14))])['total_minutes'] == 240
+    # A run whose booking the owner discarded is not in the list of bookings.
+    assert report([], [run(at(10), at(11), at(11), [1])])['total_minutes'] == 0
+
+
+def test_running_sessions_count_up_to_now():
+    assert report([booking(1, time(10), time(12), status='current')], now=at(10, 45))['total_minutes'] == 45
+    assert report([booking(1, time(10), time(12), status='current')], [run(at(10), at(12), None, [1], seen=at(10, 45))],
+                  now=at(10, 45))['total_minutes'] == 45
+
+
+def test_play_past_midnight_is_split_between_the_days():
+    rows, nxt = [booking(1, time(23), time(1))], D + timedelta(days=1)
+    r = report(rows, last=nxt)
+    assert [(d['minutes'], d['sessions']) for d in r['days']] == [(60, 1), (60, 0)]
+    assert r['consoles'][0]['days'] == [60, 60] and r['sessions'] == []
+    assert report(rows, first=nxt, last=nxt)['total_minutes'] == 60
+
+
+def test_sharing_squads_and_moves():
+    shared = report([booking(1, time(10), time(11), console=3), booking(2, time(10, 30), time(11, 30), console=3, user=6)])
+    assert minutes(shared)['PS5 1'] == 90 and shared['total_sessions'] == 2
+    squad = report([booking(1, time(10), time(11), assigned_console_ids=[1, 2])])
+    assert minutes(squad) == {'PC 1': 60, 'PC 2': 60, 'PS5 1': 0}
+    assert minutes(report([booking(1, time(10), time(11), assigned_console_ids=[], released_console_ids=[1, 2])]))['PC 2'] == 60
+    move = {'from': 1, 'to': 2, 'at': '2026-12-12T10:20:00', 'while_playing': True}
+    rows = [booking(1, time(10), time(11), console=2, station_moves=[move])]
+    for runs in ([], [run(at(10), at(11), at(11), [1], console=2)]):
+        assert minutes(report(rows, runs)) == {'PC 1': 20, 'PC 2': 40, 'PS5 1': 0}
+
+
+def test_scan_and_play_sessions_and_unknown_stations():
+    qr = [dict(id='a', console_id=1, user_id=5, gamer='A', started_at=at(10) - IST, ends_at=at(11) - IST, ended_at=at(11, 20) - IST),
+          dict(id='b', console_id=2, user_id=6, gamer='B', started_at=at(10) - IST, ends_at=at(11) - IST, ended_at=at(11) - IST)]
+    r = report([booking(1, time(12), time(13), console=99), booking(2, time(12), time(13), console=-1)],
+               [run(at(10), at(11), at(10, 30), [], console=2, kind='self_qr', source='b')], qr)
+    assert minutes(r) == {'PC 1': 80, 'PC 2': 30, 'PS5 1': 0, 'Removed stations': 60, 'Station not recorded': 60}
+    assert r['total_minutes'] == sum(d['minutes'] for d in r['days']) == 230
+    json.dumps(r)
+
+
+def test_date_range():
+    today = NOW.date()
+    assert pr.parse_range('2026-12-01', '2027-01-30', today) == (date(2026, 12, 1), today)
+    for first, last in ((None, None), ('x', '2026-12-01'), ('2026-12-02', '2026-12-01'), ('2026-12-21', '2026-12-22'), ('2026-01-01', '2026-12-01')):
+        with pytest.raises(ValueError):
+            pr.parse_range(first, last, today)
+
+
+def test_reads_the_database(monkeypatch):
+    uri = os.getenv('CAFE_TEST_DATABASE_URL')
+    if not uri:
+        pytest.skip('CAFE_TEST_DATABASE_URL is required')
+    schema = 'playtime_' + uuid.uuid4().hex
+    engine = create_engine(uri, connect_args={'options': f'-csearch_path={schema}'})
+    with Session(engine) as s:
+        for sql in (f'CREATE SCHEMA {schema}', 'CREATE TABLE users(id int, name text)', "INSERT INTO users VALUES(5,'Asha')",
+                    'CREATE TABLE consoles(id int, vendor_id int, console_number int, console_type text)',
+                    "INSERT INTO consoles VALUES(1,1,1,'pc'),(2,1,2,'pc'),(9,2,9,'pc')",
+                    'CREATE TABLE bookings(id int, status text, squad_details json)'):
+            s.execute(text(sql))
+        fake = type('Db', (), {'session': s})
+        monkeypatch.setattr(pr, 'db', fake)
+        monkeypatch.setattr(oa, 'db', fake)
+        monkeypatch.setitem(sys.modules, 'app.services.owner_analytics', oa)
+        if 'app' not in sys.modules:
+            for n in ('app', 'app.services'):
+                monkeypatch.setitem(sys.modules, n, types.ModuleType(n))
+        try:
+            assert pr.compute(pr.load(1, D, D, NOW))['total_minutes'] == 0   # a cafe with no play tables yet
+            for sql in ('''CREATE TABLE vendor_1_dashboard(book_id int, console_id int, user_id int, username text, date date,
+                             start_time time, end_time time, book_status text)''',
+                        'CREATE TABLE cafe_activity_audit(vendor_id int, action text, details json, id serial)',
+                        '''CREATE TABLE kiosk_runtime_sessions(id text, vendor_id int, console_id int, user_id int, source_kind text, source_id text,
+                             booking_ids json, started_at timestamp, reserved_until timestamp, last_seen_at timestamp, ended_at timestamp)''',
+                        'CREATE TABLE kiosk_extension_segments(runtime_id text, ends_at timestamp, is_overrun bool)',
+                        '''CREATE TABLE cafe_play_sessions(id text, vendor_id int, console_id int, user_id int, kind text, state text,
+                             started_at timestamp, ends_at timestamp, ended_at timestamp)''',
+                        "INSERT INTO bookings VALUES(1,'completed','{}'),(2,'completed','{\"released_at\":\"2026-12-12T14:30:00\"}'),(3,'completed',NULL)",
+                        """INSERT INTO vendor_1_dashboard VALUES(1,1,5,'','2026-12-12','10:00','11:00','completed'),
+                             (2,2,5,'Dev','2026-12-12','14:00','15:00','completed'),(3,2,5,'Dev','2026-12-12','18:00','19:00','completed')""",
+                        "INSERT INTO cafe_activity_audit VALUES(1,'payment.discarded','{\"booking_id\": 3}')",
+                        """INSERT INTO kiosk_runtime_sessions VALUES('r',1,1,5,'booking','1','[1]','2026-12-12 04:30','2026-12-12 05:30',
+                             '2026-12-12 05:30','2026-12-12 07:00')""",
+                        "INSERT INTO kiosk_extension_segments VALUES('r','2026-12-12 06:00',true)",
+                        """INSERT INTO cafe_play_sessions VALUES('q',1,1,5,'wallet','completed','2026-12-12 10:30','2026-12-12 11:00','2026-12-12 11:00'),
+                             ('x',1,1,5,'existing_booking','completed','2026-12-12 04:30','2026-12-12 05:30','2026-12-12 05:30'),
+                             ('y',2,9,5,'wallet','completed','2026-12-12 10:30','2026-12-12 11:00','2026-12-12 11:00')"""):
+                s.execute(text(sql))
+            r = pr.compute(pr.load(1, D, D, NOW))
+            assert [(x['console'], x['gamer'], x['minutes']) for x in r['sessions']] == [
+                ('PC 1', 'Asha', 90), ('PC 2', 'Dev', 30), ('PC 1', 'Asha', 30)]
+        finally:
+            s.rollback()
+    engine.dispose()
