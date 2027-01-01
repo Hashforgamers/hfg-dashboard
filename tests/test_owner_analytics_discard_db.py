@@ -169,6 +169,11 @@ def test_sales_report_adds_up_to_the_page(session):
         assert add([x for x in r['sales'] if x['staff'] == s['name']], 'amount') == s['sales']
     assert add([s for s in r['sales'] if s['lost'] == 'no_show'], 'lost_value') == page['money']['lost']['no_show']['value'] == 90
     assert (r['visits'], r['visits_with_food']) == (page['kpis']['visits'], page['fnb']['visits_with_food'])
+    _txn(session, 5, day=TODAY - timedelta(days=60), user=8)                           # an old gamer who comes again
+    _txn(session, 6, user=8)
+    r2, page2 = sr.compute(sr.load(1, start, TODAY)), oa.compute(oa.load(1, 30, TODAY))
+    who = lambda new: {s['user_id'] for s in r2['sales'] if s['came'] and s['first_time'] is new}
+    assert (who(True), who(False)) == ({5}, {8}) and (page2['kpis']['new_gamers'], page2['kpis']['returning_gamers']) == (1, 1)
     for i in page['fnb']['top_items']:
         assert (add([x for x in r['items'] if x['name'] == i['name']], 'revenue'), sum(x['qty'] for x in r['items'] if x['name'] == i['name'])) == (i['revenue'], i['qty'])
     assert sum(i['qty'] for i in r['items'] if i['name'] == 'Coke') == 2 + 2 - 1     # booking 1 is on the board twice

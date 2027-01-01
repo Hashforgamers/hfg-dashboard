@@ -112,8 +112,15 @@ def load(vendor_id, start, end):
           AND l.created_at >= :f AND l.created_at < :t
         """, {'v': vendor_id, 'f': datetime.combine(start, time.min) - IST_OFFSET,
               't': datetime.combine(end + timedelta(days=1), time.min) - IST_OFFSET}, 'cafe_wallet_ledger')
+    gamers = sorted({s['user_id'] for s in sales if s['user_id']})
+    first_visits = {r['user_id']: r['day'] for r in _rows(f"""
+        SELECT t.user_id, MIN(CAST({oa._LOCAL_STAMP} AS date)) AS day
+        FROM transactions t LEFT JOIN bookings b ON b.id = t.booking_id
+        WHERE t.vendor_id = :v AND t.user_id = ANY(:ids) AND NOT (lower(COALESCE(b.status, '')) = ANY(CAST(:dead AS text[])))
+        GROUP BY t.user_id
+        """, v=vendor_id, ids=gamers, dead=sorted(reports.DEAD_BOOKING_STATES))} if gamers else {}
     return {
-        'start': start, 'end': end, 'sales': sales, 'ledger': ledger, 'items': item_lines(vendor_id, before, end),
+        'start': start, 'end': end, 'first_visits': first_visits, 'sales': sales, 'ledger': ledger, 'items': item_lines(vendor_id, before, end),
         'games': {r['id']: r['game_name'] for r in _rows('SELECT id, game_name FROM available_games WHERE vendor_id = :v', v=vendor_id)},
         'consoles': _rows('SELECT id, console_number, console_type, model_number FROM consoles WHERE vendor_id = :v', v=vendor_id),
         'menu': oa._optional("""
@@ -156,6 +163,10 @@ def compute(raw):
     start, end = raw['start'], raw['end']
     sales = [_sale(t, raw['games']) for t in raw['sales'] if t['booking_date']] + [_collection(e) for e in raw['ledger']]
     sales = sorted((s for s in sales if start <= s['date'] <= end), key=lambda s: (s['date'], s['time'], s['id']), reverse=True)
+
+    for s in sales:
+        # Their first ever visit to this cafe falls in these dates.
+        s['first_time'] = s['came'] and raw['first_visits'].get(s['user_id'], start) >= start
 
     categories = {str(m['name']).strip().lower(): m['category'] for m in raw['menu']}
     stations, items, before = reports.station_names(raw['consoles']), [], defaultdict(lambda: {'qty': 0, 'revenue': 0.0})
