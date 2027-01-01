@@ -194,6 +194,18 @@ def _details(db, booking_id):
     return value if isinstance(value, dict) else {}
 
 
+def playing_now(details):
+    """Players sharing the console now: not those the desk checked out early
+    (hfg-booking services/player_checkout.py keeps them in player_leaves)."""
+    try:
+        players = int(details.get('player_count') or details.get('playerCount') or 1)
+    except (TypeError, ValueError):
+        return 1
+    leaves = details.get('player_leaves')
+    last = {e.get('position'): e for e in leaves if isinstance(e, dict)} if isinstance(leaves, list) else {}
+    return max(1, players - sum(1 for e in last.values() if not e.get('returned_at')))
+
+
 def session_context(row):
     """(game_id, pricing_mode, cards, players, stored_profile, game_title) for a runtime row, or None."""
     from app.extension.extensions import db
@@ -220,10 +232,7 @@ def session_context(row):
         # A squad spread over several PCs has one runtime per PC: each PC's
         # extra time is one player's. A squad sharing one console plays as a group.
         if not isinstance(consoles, list) or len(consoles) <= 1:
-            try:
-                players = max(1, int(details.get('player_count') or details.get('playerCount') or 1))
-            except (TypeError, ValueError):
-                players = 1
+            players = playing_now(details)
     return game.id, mode, cards, players, profile, title
 
 
@@ -273,7 +282,4 @@ def booked_rate_paise(row, start, end, slot_paise):
             return max(slot_paise, int(math.ceil(price * 100)))
     if one_player:
         return slot_paise
-    try:
-        return slot_paise * max(1, int(details.get('player_count') or details.get('playerCount') or 1))
-    except (TypeError, ValueError):
-        return slot_paise
+    return slot_paise * playing_now(details)

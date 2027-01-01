@@ -764,6 +764,18 @@ def test_every_player_pays_extra_time_at_the_rate_they_booked(env, monkeypatch, 
         assert c.rate_card_capped(desk, row.reserved_until, row.reserved_until + timedelta(minutes=1), slot) == expected
 
 
+def test_a_player_who_checked_out_early_no_longer_counts():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location('cards_alone', Path(__file__).resolve().parents[1] / 'app/services/rate_card_pricing.py')
+    cards = importlib.util.module_from_spec(spec); spec.loader.exec_module(cards)
+    left, back = {'position': 2}, {'position': 2, 'returned_at': '2027-01-02T05:00:00'}
+    assert cards.playing_now({'player_count': 3}) == 3 and cards.playing_now({}) == 1
+    assert cards.playing_now({'player_count': 3, 'player_leaves': [left]}) == 2
+    assert cards.playing_now({'player_count': 3, 'player_leaves': [back]}) == 3
+    assert cards.playing_now({'player_count': 3, 'player_leaves': [back, left, {'position': 3}]}) == 1
+
+
 def test_kiosk_card_mapped_to_another_console_is_ignored(env):
     e = env
     with e.app.app_context():
