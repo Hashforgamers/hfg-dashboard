@@ -40,6 +40,7 @@ from app.models.bookingExtraService import BookingExtraService
 from app.models.bookingSquadMember import BookingSquadMember
 from app.services.saved_gamers import saved_gamers
 from app.services.squad_gamers import friend_visits, players_by_booking
+from app.services.gamer_visits import bill, check_times, group_charges, visit_day
 from app.models.vendorTaxProfile import VendorTaxProfile
 
 from .models.hardwareSpecification import HardwareSpecification
@@ -4272,6 +4273,7 @@ def get_your_gamers(vendor_id):
                 "notes": "N/A"
             })
 
+        counted = set()
         for trans in transactions:
             user_id = trans.user_id
             booking_id = trans.booking_id
@@ -4286,8 +4288,12 @@ def get_your_gamers(vendor_id):
                 continue
 
             summary = _summary_for(user_obj, booked_date)
-            summary["paidSlots"] += 1
-            summary["totalSlots"] += 1
+            # Food, extra time and discounts are charges on the same booking, not more sessions.
+            visit = (user_id, booking_id or f"sale-{trans.id}")
+            if visit not in counted:
+                counted.add(visit)
+                summary["paidSlots"] += 1
+                summary["totalSlots"] += 1
             summary["totalAmount"] += amount
             summary["lastVisit"] = max(summary["lastVisit"], booked_date)
 
@@ -4322,6 +4328,7 @@ def get_your_gamers(vendor_id):
             paid_slots = user.pop("paidSlots")
             user["averagePerSlot"] = round(total_amount / paid_slots) if paid_slots else 0
             user["netRevenue"] = round(net)
+            user["totalAmount"] = round(total_amount, 2)
 
             if total_slots > 10:
                 user["membershipTier"] = "Platinum"
@@ -4389,77 +4396,90 @@ def get_gamer_profile(vendor_id, user_id):
                 end_dt += timedelta(days=1)
             return round((end_dt - start_dt).total_seconds() / 60)
 
-        history = []
-        total_amount = 0.0
-        total_discount = 0.0
-        total_minutes = 0.0
-        visit_days = set()
-        game_counts = {}
-        for t in transactions:
-            booking = bookings.get(t.booking_id) if t.booking_id else None
+        groups = group_charges(transactions)
+        days = {c[0].id: visit_day(bookings.get(c[0].booking_id), c) for c in groups}
+        friend_days = {f["booking_id"]: visit_day(bookings.get(f["booking_id"]), [], f["visited_on"]) for f in friend_rows}
+
+        def _visit(booking, day):
+            slot = slots.get(booking.slot_id)
+            return booking, day, slot.start_time if slot else None, slot.end_time if slot else None
+
+        times = check_times(db.session, vendor_id, user_id, [
+            *(_visit(bookings[c[0].booking_id], days[c[0].id]) for c in groups if c[0].booking_id in bookings),
+            *(_visit(bookings[bid], day) for bid, day in friend_days.items() if bid in bookings),
+        ])
+
+        def _played(booking, day):
+            """What a history line says about the booking itself."""
             slot = slots.get(booking.slot_id) if booking else None
             game = games.get(booking.game_id) if booking else None
-            minutes = _slot_minutes(slot)
-            total_minutes += minutes or 0
-            amount = float(t.amount or 0)
-            discount = promo_dict.get(t.id, 0.0)
-            total_amount += amount
-            total_discount += discount
-            if t.booked_date:
-                visit_days.add(t.booked_date)
-            game_name = game.game_name if game else None
-            if game_name:
-                game_counts[game_name] = game_counts.get(game_name, 0) + 1
-            history.append({
-                "transaction_id": t.id,
-                "booking_id": t.booking_id,
-                "date": t.booked_date.isoformat() if t.booked_date else None,
+            check_in, check_out = times.get(booking.id, (None, None)) if booking else (None, None)
+            return {
+                "booking_id": booking.id if booking else None,
+                "date": day.isoformat() if day else None,
                 "start_time": _fmt_time(slot.start_time) if slot else None,
                 "end_time": _fmt_time(slot.end_time) if slot else None,
-                "duration_minutes": minutes,
-                "console_type": game_name,
-                "status": booking.status if booking else ("imported" if t.source_channel == "excel_import" else None),
-                "amount": round(amount, 2),
-                "meals_amount": round(float(t.meals_amount or 0), 2),
-                "discount": round(discount, 2),
-                "payment_mode": t.mode_of_payment,
-                "booking_type": t.booking_type,
-                "source": t.source_channel,
-                "settlement_status": t.settlement_status,
-                "staff_name": t.initiated_by_staff_name,
-                "played_with": _played_with(t.booking_id),
-                "joined_as_friend": False,
-            })
+                "duration_minutes": _slot_minutes(slot),
+                "check_in": _fmt_time(check_in),
+                "check_out": _fmt_time(check_out),
+                "console_type": game.game_name if game else None,
+                "status": booking.status if booking else None,
+                "played_with": _played_with(booking.id) if booking else [],
+            }
 
-        paid_sessions = len(history)
+        # One line per booking: its food, extra time and discounts are charges on it, not more sessions.
+        history = []
+        total_amount = total_discount = total_minutes = 0.0
+        sessions = paid_sessions = 0
+        visit_days = set()
+        game_counts = {}
+
+        def _count(entry):
+            nonlocal sessions, total_minutes
+            sessions += 1
+            total_minutes += entry["duration_minutes"] or 0
+            if entry["console_type"]:
+                game_counts[entry["console_type"]] = game_counts.get(entry["console_type"], 0) + 1
+
+        for charges in groups:
+            main = min(charges, key=lambda t: t.id)
+            booking = bookings.get(main.booking_id)
+            imported = main.source_channel == "excel_import"
+            day = days[charges[0].id]
+            discount = sum(promo_dict.get(t.id, 0.0) for t in charges)
+            entry = {
+                "transaction_id": main.id, **_played(booking, day), "booking_id": main.booking_id, **bill(charges),
+                "discount": round(discount, 2), "booking_type": main.booking_type, "source": main.source_channel,
+                "joined_as_friend": False,
+            }
+            if not booking and imported:
+                entry["status"] = "imported"
+            total_amount += entry["amount"]
+            total_discount += discount
+            if day:
+                visit_days.add(day)
+            # A sale without a booking (food, a pass, credit paid back) is money, not play.
+            if main.booking_id or imported:
+                paid_sessions += 1
+                _count(entry)
+            history.append(entry)
+
         for friend in friend_rows:
             booking = bookings.get(friend["booking_id"])
             if not booking:
                 continue
-            slot = slots.get(booking.slot_id)
-            game = games.get(booking.game_id)
-            minutes = _slot_minutes(slot)
-            total_minutes += minutes or 0
-            visited_on = friend["visited_on"]
-            visit_days.add(visited_on)
-            if game:
-                game_counts[game.game_name] = game_counts.get(game.game_name, 0) + 1
-            history.append({
-                "transaction_id": None, "booking_id": booking.id,
-                "date": visited_on.isoformat(),
-                "start_time": _fmt_time(slot.start_time) if slot else None,
-                "end_time": _fmt_time(slot.end_time) if slot else None,
-                "duration_minutes": minutes, "console_type": game.game_name if game else None,
-                "status": booking.status, "amount": 0, "meals_amount": 0, "discount": 0,
-                "payment_mode": None, "booking_type": None, "source": None,
-                "settlement_status": None, "staff_name": None,
-                "played_with": _played_with(booking.id), "joined_as_friend": True,
-            })
-        if friend_rows:
-            # Stable: the gamer's own bookings keep their order within a day.
-            history.sort(key=lambda h: h["date"] or "", reverse=True)
+            day = friend_days[booking.id]
+            entry = {
+                "transaction_id": None, **_played(booking, day), "amount": 0, "meals_amount": 0, "extra_time_amount": 0,
+                "discount": 0, "payment_mode": None, "booking_type": None, "source": None, "settlement_status": None,
+                "staff_name": None, "joined_as_friend": True,
+            }
+            visit_days.add(day)
+            _count(entry)
+            history.append(entry)
+        # Newest play first; the same slot keeps the newest payment first.
+        history.sort(key=lambda h: (h["date"] or "", h["start_time"] or ""), reverse=True)
 
-        sessions = len(history)
         if sessions > 10:
             tier = "Platinum"
         elif sessions > 5:

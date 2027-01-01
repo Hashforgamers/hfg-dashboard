@@ -19,7 +19,10 @@ def friend_visits(session, vendor_id, user_id=None):
     only = "AND m.member_user_id = :user_id" if user_id is not None else ""
     rows = session.execute(text(f"""
         SELECT m.member_user_id AS user_id, m.booking_id AS booking_id,
-               MIN(t.booked_date) AS visited_on, MIN(t.booking_date) AS booked_on
+               -- Food and discounts added after midnight may carry the day before; the play charge has the day played.
+               COALESCE(MIN(CASE WHEN lower(COALESCE(t.booking_type, '')) NOT IN
+                            ('additional_meals', 'meal_return', 'settlement_waive_off') THEN t.booked_date END),
+                        MIN(t.booked_date)) AS visited_on, MIN(t.booking_date) AS booked_on
         FROM booking_squad_members m
         JOIN transactions t ON t.booking_id = m.booking_id AND t.vendor_id = :vendor_id
         WHERE m.member_user_id IS NOT NULL AND NOT m.is_captain {only}
