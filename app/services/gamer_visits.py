@@ -1,19 +1,14 @@
-"""One line per booking for a gamer's history, with when they really played.
+"""One line per visit for a gamer's history.
 
-A booking is charged in several transactions (play time, food, extra time, discounts),
-so the history groups them. Check-in and check-out come from the PC or TV clock when
-Hash kept one (``kiosk_runtime_sessions``), else from the desk: ``assigned_at`` is saved
-when staff start the session and ``released_at`` when they end it. Times returned are
-cafe-local (IST). None means nobody recorded it.
+A booking is charged in several transactions (play time, food, extra time, discounts), and extending a
+session makes another booking, so the history groups them. Who played when comes from ``playtime_report``.
 """
 from __future__ import annotations
 
-import json
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from sqlalchemy import DateTime, bindparam, inspect, text
+from flask import current_app
 
-IST_OFFSET = timedelta(hours=5, minutes=30)
 FOOD = 'additional_meals'
 EXTRA_TIME = ('extra', 'kiosk_extension')
 UNPAID = ('pending', 'due', 'unpaid')
@@ -28,22 +23,12 @@ def _details(booking):
     return found if isinstance(found, dict) else {}
 
 
-def _stamp(value, utc=False):
-    """An ISO stamp as naive IST, or None. ``utc`` says what a stamp without an offset is in."""
-    try:
-        moment = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
-    except ValueError:
-        return None
-    if moment.tzinfo is not None:
-        return (moment - moment.utcoffset()).replace(tzinfo=None) + IST_OFFSET
-    return moment + IST_OFFSET if utc else moment
-
-
-def group_charges(transactions):
-    """Transactions of one booking together, in the order given; a sale without a booking stands alone."""
+def group_charges(transactions, same_visit):
+    """Transactions of one visit together, in the order given; a sale without a booking stands alone."""
     groups = {}
     for t in transactions:
-        groups.setdefault(('booking', t.booking_id) if t.booking_id else ('sale', t.id), []).append(t)
+        key = ('booking', same_visit.get(t.booking_id, t.booking_id)) if t.booking_id else ('sale', t.id)
+        groups.setdefault(key, []).append(t)
     return list(groups.values())
 
 
@@ -61,7 +46,7 @@ def visit_day(booking, charges, fallback=None):
 
 
 def bill(charges):
-    """The charges of one booking added up: amounts, how it was paid and by whom it was recorded."""
+    """The charges of one visit added up: amounts, how it was paid and by whom it was recorded."""
     paying = [t for t in charges if float(t.amount or 0) > 0] or charges
     joined = lambda values: ', '.join(dict.fromkeys(v for v in values if v)) or None
     # Food added later is one charge; food sold with the slot is part of the play charge.
@@ -77,58 +62,18 @@ def bill(charges):
     }
 
 
-def _clock_runs(session, vendor_id, user_id, booking_ids):
-    """{booking_id: (started, ended)} in IST from the PC/TV clock. ended is None while it runs."""
-    if not booking_ids or not inspect(session.connection()).has_table('kiosk_runtime_sessions'):
-        return {}
-    wanted, runs = set(booking_ids), {}
-    rows = session.execute(text("""
-        SELECT source_id, booking_ids, started_at, ended_at FROM kiosk_runtime_sessions
-        WHERE vendor_id = :v AND source_kind = 'booking' AND (user_id = :u OR source_id IN :ids)
-    """).bindparams(bindparam('ids', expanding=True)).columns(started_at=DateTime, ended_at=DateTime),
-        {'v': vendor_id, 'u': user_id, 'ids': [str(b) for b in wanted]}).mappings()
-    for row in rows:
-        others = row['booking_ids']
-        if isinstance(others, str):
-            others = json.loads(others or '[]')
-        bids = {int(b) for b in [row['source_id'], *(others or [])] if str(b).isdigit()}
-        start = row['started_at'] + IST_OFFSET
-        end = row['ended_at'] + IST_OFFSET if row['ended_at'] else None
-        for bid in bids & wanted:
-            first, last = runs.get(bid, (start, end))
-            runs[bid] = (min(first, start), max(last, end) if last and end else None)
-    return runs
-
-
-def check_times(session, vendor_id, user_id, visits):
-    """{booking_id: (check_in, check_out)} as naive IST datetimes.
-
-    ``visits``: [(booking, day, slot_start, slot_end)]. Back-to-back bookings run as one sitting
-    with one check-in, so each gets its own part of it: 1-2 and 2-3 meet at 2.
-    """
-    runs = _clock_runs(session, vendor_id, user_id, [b.id for b, *_ in visits])
-    times, spans = {}, []
-    for booking, day, start, end in visits:
-        details = _details(booking)
-        early = details.get('early_release') if isinstance(details.get('early_release'), dict) else {}
-        run = runs.get(booking.id)
-        began = run[0] if run else _stamp(details.get('assigned_at'), utc=True)
-        ended = run[1] if run else _stamp(early.get('ended_at')) or _stamp(details.get('released_at'))
-        times[booking.id] = [began, ended]
-        if day and start and end:
-            opens, closes = datetime.combine(day, start), datetime.combine(day, end)
-            spans.append((opens, closes + timedelta(days=1) if closes <= opens else closes, booking))
-    spans.sort(key=lambda s: (s[0], s[2].id))
-    original = {bid: tuple(pair) for bid, pair in times.items()}
-    for _, closes, one in spans:
-        for opens, _, two in spans:
-            if opens != closes or one.game_id != two.game_id or one.id == two.id:
-                continue
-            (in_one, out_one), (in_two, _) = original[one.id], original[two.id]
-            # Checked in before its own slot began: it ran on from the booking before it.
-            if in_one and in_two and in_two < opens:
-                times[two.id][0] = opens
-                if out_one and out_one > closes:
-                    times[one.id][1] = closes
-    # Left before this part of the sitting began, so it was not played.
-    return {bid: (None, None) if a and b and b <= a else (a, b) for bid, (a, b) in times.items()}
+def play_visits(vendor_id, booking_ids):
+    """({booking id: (time in, time out)}, {booking id: first booking of the same visit}), cafe-local (IST),
+    the same as on Transactions. Both are empty when they can't be read: the history must still open."""
+    ids = [int(b) for b in booking_ids if b]
+    if not ids:
+        return {}, {}
+    from app.extension.extensions import db
+    from app.services import playtime_report
+    try:
+        raw = playtime_report.load_times(vendor_id, ids, [], datetime.utcnow() + playtime_report.IST_OFFSET)
+        return playtime_report.times(raw), playtime_report.visits(raw)
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.warning('Gamer visits skipped vendor=%s error=%s', vendor_id, exc)
+        return {}, {}
