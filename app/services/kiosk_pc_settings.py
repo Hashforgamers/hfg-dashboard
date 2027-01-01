@@ -15,6 +15,8 @@ socket. Nothing here changes how a session is started, timed, billed or ended:
 * ``troubleshoot``  whether the kiosk's troubleshoot panel is available.
 * ``power``         whether an idle PC (no session, no input) may go to sleep, and
                     after how long. Off by default: PCs stay awake.
+* ``staff_test``    how many minutes the kiosk's "Test the game screen" (gear > owner PIN)
+                    runs before the PC locks again. Nothing is billed during it.
 * ``session_end``   "auto end" or "ask staff". This is *not* stored here: it is the
                     existing ``session_extension_policies.end_hold_enabled`` /
                     ``end_hold_minutes`` (app/services/session_end_decision.py), read
@@ -133,6 +135,10 @@ DEFAULTS = {
     'power': {
         'sleep_when_idle': False,
         'idle_sleep_minutes': 30,
+    },
+    # 15 is what the kiosk used before this setting existed.
+    'staff_test': {
+        'minutes': 15,
     },
 }
 
@@ -316,6 +322,8 @@ def _check(section, name, value):
         if name == 'idle_sleep_minutes':
             return _int(value, label, 5, 240)
         return _bool(value, label)
+    if section == 'staff_test':
+        return _int(value, label, 5, 120)
     if section == 'switching':
         if name == 'launch_timeout_seconds':
             return _int(value, label, 15, 300)

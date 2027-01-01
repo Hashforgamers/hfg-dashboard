@@ -141,6 +141,19 @@ def test_power_idle_sleep_is_off_by_default_and_can_be_set(env):
             assert client.put('/api/cafe/1/kiosk-settings', headers=owner, json={'settings': {'power': bad}}).status_code == 400
 
 
+def test_staff_test_minutes_default_to_15_and_reach_the_pc(env):
+    e = env
+    with e.app.app_context():
+        client = e.app.test_client(); owner = auth(staff_token(e, 'owner'))
+        migrate(e, '20261207_session_end_staff_decision.sql', '20261210_kiosk_pc_settings.sql')
+        assert client.get('/api/kiosk/settings', headers=PC).json['settings']['staff_test'] == {'minutes': 15}
+        put = client.put('/api/cafe/1/kiosk-settings', headers=owner, json={'settings': {'staff_test': {'minutes': 30}}})
+        assert put.status_code == 200 and put.json['version'] == 1
+        assert client.get('/api/kiosk/settings', headers=PC).json['settings']['staff_test'] == {'minutes': 30}
+        for bad in ({'minutes': 4}, {'minutes': 121}, {'minutes': '30'}, {'minutes': True}, {'hours': 1}):
+            assert client.put('/api/cafe/1/kiosk-settings', headers=owner, json={'settings': {'staff_test': bad}}).status_code == 400
+
+
 EPIC = '%LOCALAPPDATA%\\Epic Games\\Launcher\\EpicGamesLauncher.exe'
 
 
