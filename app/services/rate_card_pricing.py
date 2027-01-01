@@ -156,16 +156,17 @@ def best_extra_price(cards, booked_minutes, extra_minutes, players, paid_base=No
     return best
 
 
-def group_price_at_booked_rate(cards, booked_minutes, extra_minutes, players, paid_base=None):
-    """Extra minutes at the per-minute price a group sharing one console pays for its
-    booked time, or None (one player, or no card prices the booked time).
+def price_at_booked_rate(cards, booked_minutes, extra_minutes, players, paid_base=None):
+    """Extra minutes at the per-minute price everyone together pays for the booked time,
+    or None when no card prices the booked time.
 
-    The slot price is for one player, so it must not cap what a group pays."""
-    if int(players or 1) < 2 or not booked_minutes or booked_minutes <= 0 or extra_minutes <= 0:
+    `cards` must be the card the booking was made with. The slot price is one player's
+    on the plain station, so it must not cap what this booking pays."""
+    if not booked_minutes or booked_minutes <= 0 or extra_minutes <= 0:
         return None
     prices = []
     for card in cards:
-        base = card_quote(card["definition"], booked_minutes, players)
+        base = card_quote(card["definition"], booked_minutes, max(1, int(players or 1)))
         if base is None and paid_base is not None:
             base = Decimal(str(paid_base))
         if base is not None and base > 0:
@@ -250,21 +251,29 @@ def extra_play_paise(row, start, end):
     return int(math.ceil(price * 100))
 
 
-def group_play_paise(row, start, end):
-    """The same stretch at the rate a group sharing one console pays for its booked
-    time, or None. PCs are left out: each PC of a squad is billed on its own, and a
-    squad's PCs are released one by one, so its player count is not this PC's."""
+def booked_rate_paise(row, start, end, slot_paise):
+    """What the slot-rate price of this stretch may rise to so that every player pays:
+    the rate the booking was made at, or the slot price for each player sharing a
+    console. A PC is always one player: each PC of a squad is billed on its own."""
     if end <= start or not getattr(row, 'started_at', None) or row.source_kind != 'booking' or not row.booking_ids:
-        return None
+        return slot_paise
     from app.extension.extensions import db
-    if str(_details(db, int(row.booking_ids[0])).get('console_group') or 'pc').lower() == 'pc':
-        return None
+    details = _details(db, int(row.booking_ids[0]))
+    one_player = str(details.get('console_group') or 'pc').lower() == 'pc'
     context = session_context(row)
-    if not context:
-        return None
-    _game, mode, cards, players, profile, title = context
-    candidates = candidate_cards(cards, pricing_mode=mode, stored_profile=profile,
-                                 game_title=title, console_id=row.console_id)
-    price = group_price_at_booked_rate(candidates, (start - row.started_at).total_seconds() / 60.0,
-                                       (end - start).total_seconds() / 60.0, players)
-    return None if price is None else int(math.ceil(price * 100))
+    if context:
+        _game, mode, cards, players, profile, title = context
+        players = 1 if one_player else players
+        booked_with = [c for c in candidate_cards(cards, pricing_mode=mode, stored_profile=profile,
+                                                  game_title=title, console_id=row.console_id)
+                       if profile and c.get('profile') == profile]
+        price = price_at_booked_rate(booked_with, (start - row.started_at).total_seconds() / 60.0,
+                                     (end - start).total_seconds() / 60.0, players)
+        if price is not None:
+            return max(slot_paise, int(math.ceil(price * 100)))
+    if one_player:
+        return slot_paise
+    try:
+        return slot_paise * max(1, int(details.get('player_count') or details.get('playerCount') or 1))
+    except (TypeError, ValueError):
+        return slot_paise

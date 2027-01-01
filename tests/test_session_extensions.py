@@ -746,16 +746,18 @@ def test_kiosk_rate_card_never_makes_extra_time_free(env, rules):
         assert overrun_total(e, row, minutes=1) == 167
 
 
-@pytest.mark.parametrize('group,players,expected', [('ps', 2, 400), ('ps', 1, 167), ('pc', 2, 167)],
-    ids=['two players on one console', 'one player', 'one PC of a squad'])
-def test_group_sharing_a_console_pays_for_every_player(env, monkeypatch, group, players, expected):
+@pytest.mark.parametrize('group,players,profile,expected', [
+    ('ps', 2, 'pc', 400), ('ps', 1, 'pc', 200), ('pc', 1, 'pc', 200), ('pc', 3, 'pc', 200), ('ps', 2, None, 334), ('pc', 2, None, 167)],
+    ids=['two players on one console', 'one player', 'one PC', 'one PC of a squad', 'two players, no card', 'PC, no card'])
+def test_every_player_pays_extra_time_at_the_rate_they_booked(env, monkeypatch, group, players, profile, expected):
     """Rs 120/h each against a Rs 100/h slot price, one extra minute."""
     e = env
     with e.app.app_context():
         from app.services import rate_card_pricing as cards, session_extensions as c
         row, qr = drained(e); booked_hour(e, row)
         rate_card(e, [dict(r, per_player=True) for r in tiered((120, 1, None))])
-        monkeypatch.setattr(cards, '_details', lambda db, bid: dict(console_group=group, player_count=players))
+        monkeypatch.setattr(cards, '_details', lambda db, bid: dict(console_group=group, player_count=players,
+            desk_pricing={'profile': profile} if profile else None))
         desk = SimpleNamespace(vendor_id=row.vendor_id, console_id=row.console_id, source_kind='booking',
             booking_ids=[7], started_at=row.started_at)
         slot = c.slot_overtime_amount(row, row.reserved_until, row.reserved_until + timedelta(minutes=1))
@@ -821,7 +823,7 @@ def test_rate_card_copy_matches_hfg_booking():
         for booked, extra, players in ((60, 60, 1), (60, 1, 1), (0, 30, 2), (119.5, 3, 3), (200, 600, 4)):
             assert copy.marginal_extra(d, booked, extra, players) == booking.marginal_extra(d, booked, extra, players)
             group = ([dict(definition=d)], booked, extra, players)
-            assert copy.group_price_at_booked_rate(*group) == booking.group_price_at_booked_rate(*group)
+            assert copy.price_at_booked_rate(*group) == booking.price_at_booked_rate(*group)
     for profile, rates in (('pc', [60, 50, 40]), ('ps55', [100, 150]), ('racing', [200, 300])):
         legacy = booking.legacy_definition(profile, rates)
         assert copy.legacy_definition(profile, rates)['rules'] == legacy['rules']
