@@ -10,7 +10,8 @@ from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import func, text
 
 from app.services import saved_gamers as saved_gamers_module
-from app.services.gamer_visits import bill, check_times, group_charges, visit_day
+from app.services.gamer_visits import bill, group_charges, visit_day
+from app.services import playtime_report
 from app.services.saved_gamers import saved_gamers
 from app.services.squad_gamers import friend_visits, players_by_booking
 
@@ -70,7 +71,8 @@ def api():
     scope = dict(db=db, User=User, Slot=Slot, AvailableGame=AvailableGame, Booking=Booking, Transaction=Transaction,
                  jsonify=jsonify, text=text, current_app=app, datetime=datetime, date=date, timedelta=timedelta,
                  func=func, saved_gamers=saved_gamers, friend_visits=friend_visits, players_by_booking=players_by_booking,
-                 bill=bill, check_times=check_times, group_charges=group_charges, visit_day=visit_day)
+                 bill=bill, group_charges=group_charges, visit_day=visit_day,
+                 play_visits=lambda vendor_id, booking_ids: ({}, {}))
     exec(compile(ast.Module(body=routes, type_ignores=[]), 'routes.py', 'exec'), scope)
     app.add_url_rule('/vendor/<int:vendor_id>/knowYourGamer/<int:user_id>', view_func=scope['get_gamer_profile'])
     app.add_url_rule('/vendor/<int:vendor_id>/knowYourGamer/stats', view_func=scope['get_your_gamers_stats'])
@@ -219,70 +221,59 @@ def test_new_cafe_with_only_saved_gamers_has_a_list(saved):
 
 @pytest.fixture
 def night(squad):
-    """Riya plays 1-2 and 2-3 AM on 1 Jan in one sitting with Vihan, and gets water on the first booking.
+    """Rudra plays 1:50 to 3:19 AM on 1 Jan with Vihan: booking 91, water on it, and booking 93 that extended it.
     The water was dated 31 Dec, the UTC day."""
-    add, T, new_year = squad.db.session.add_all, squad.Transaction, date(2027, 1, 1)
-    sitting = {'assigned_at': '2026-12-31T19:35:00', 'released_at': '2027-01-01T03:12:00'}  # 1:05 AM and 3:12 AM here
-    add([
+    T, new_year = squad.Transaction, date(2027, 1, 1)
+    squad.db.session.add_all([
         squad.User(id=2004, name='Rudra'),
         squad.Slot(id=11, start_time=time(1), end_time=time(2)), squad.Slot(id=12, start_time=time(2), end_time=time(3)),
-        squad.Booking(id=91, slot_id=11, game_id=1, status='completed', squad_details=sitting),
-        squad.Booking(id=92, slot_id=12, game_id=1, status='completed', squad_details=sitting),
-        squad.Member(booking_id=91, member_position=1, is_captain=True, member_user_id=2004, name_snapshot='Rudra'),
-        squad.Member(booking_id=91, member_position=2, member_user_id=2002, name_snapshot='Vihan'),
+        squad.Booking(id=91, slot_id=11, game_id=1, status='completed'), squad.Booking(id=93, slot_id=12, game_id=1, status='completed'),
+        *(squad.Member(booking_id=b, member_position=i, is_captain=i == 1, member_user_id=u, name_snapshot=n)
+          for b in (91, 93) for i, u, n in ((1, 2004, 'Rudra'), (2, 2002, 'Vihan'))),
         T(id=91, vendor_id=1, user_id=2004, booking_id=91, booked_date=new_year, booking_time=time(21, 49), amount=300, mode_of_payment='cash', booking_type='direct'),
-        T(id=92, vendor_id=1, user_id=2004, booking_id=92, booked_date=new_year, booking_time=time(21, 50), amount=284.67, mode_of_payment='upi', booking_type='direct'),
+        T(id=92, vendor_id=1, user_id=2004, booking_id=93, booked_date=new_year, booking_time=time(22, 9), amount=284.67, mode_of_payment='upi', booking_type='direct'),
         T(id=93, vendor_id=1, user_id=2004, booking_id=91, booked_date=date(2026, 12, 31), booking_time=time(21, 49), amount=20, meals_amount=20,
           mode_of_payment='cash', booking_type='additional_meals', settlement_status='completed'),
     ])
     squad.db.session.commit()
+
+    def slot(bid, start, end):
+        return dict(book_id=bid, console_id=1, user_id=2004, date=new_year, start_time=start, end_time=end, book_status='completed',
+                    gamer='Rudra', booking_status='completed', squad_details={'released_at': '2027-01-01T03:19:00'})
+
+    def play_visits(vendor_id, booking_ids):
+        rows = [b for b in (slot(91, time(1, 50), time(2, 50)), slot(93, time(2, 50), time(3, 50))) if b['book_id'] in booking_ids]
+        raw = dict(now=datetime(2027, 1, 2), bookings=rows, runs=[], qr=[])
+        return playtime_report.times(raw), playtime_report.visits(raw)
+    squad.scope['play_visits'] = play_visits
     return squad
 
 
-def test_food_added_later_is_part_of_its_booking_not_another_session(night):
+def test_one_visit_is_one_line_with_its_food_and_its_extension(night):
     body = night.client.get('/vendor/1/knowYourGamer/2004').json
-    assert [(h['booking_id'], h['date'], h['amount'], h['meals_amount'], h['payment_mode']) for h in body['history']] == [
-        (92, '2027-01-01', 284.67, 0, 'upi'), (91, '2027-01-01', 320, 20, 'cash')]
+    entry, = body['history']
+    assert (entry['booking_id'], entry['booking_ids'], entry['date']) == (91, [91, 93], '2027-01-01')
+    assert (entry['amount'], entry['meals_amount'], entry['payment_mode']) == (604.67, 20, 'upi, cash')
+    assert (entry['check_in'], entry['check_out'], entry['start_time'], entry['end_time']) == ('01:50', '03:19', '01:00', '03:00')
+    assert entry['played_with'] == ['Vihan']
     s = body['summary']
-    assert (s['sessions'], s['visits'], s['hours_played'], s['total_amount'], s['average_per_session']) == (2, 1, 2.0, 604.67, 302.34)
+    assert (s['sessions'], s['visits'], s['hours_played'], s['total_amount'], s['average_per_session']) == (1, 1, 2.0, 604.67, 604.67)
     assert s['first_visit'] == '2027-01-01'
 
 
-def test_back_to_back_bookings_share_one_check_in_and_check_out(night):
+def test_friend_sees_the_visit_once_too(night):
+    body = night.client.get('/vendor/1/knowYourGamer/2002').json
+    entry = body['history'][0]
+    assert (entry['booking_ids'], entry['date'], entry['amount'], entry['joined_as_friend']) == ([91, 93], '2027-01-01', 0, True)
+    assert entry['check_in'] == '01:50' and body['summary']['sessions'] == 2  # and booking 2 with Riya
+
+
+def test_history_opens_without_play_times(night):
+    """When the play times can't be read, each booking is still one line."""
+    night.scope['play_visits'] = lambda vendor_id, booking_ids: ({}, {})
     body = night.client.get('/vendor/1/knowYourGamer/2004').json
-    assert [(h['check_in'], h['check_out']) for h in body['history']] == [('02:00', '03:12'), ('01:05', '02:00')]
-
-
-def test_leaving_before_the_second_hour_leaves_it_without_times(night):
-    for bid in (91, 92):
-        night.db.session.get(night.Booking, bid).squad_details = {'assigned_at': '2026-12-31T19:35:00', 'released_at': '2027-01-01T01:50:00'}
-    night.db.session.commit()
-    body = night.client.get('/vendor/1/knowYourGamer/2004').json
-    assert [(h['check_in'], h['check_out']) for h in body['history']] == [(None, None), ('01:05', '01:50')]
-
-
-def test_pc_clock_wins_over_the_desk(night):
-    session = night.db.session
-    session.execute(text("""CREATE TABLE kiosk_runtime_sessions (vendor_id int, user_id int, source_kind varchar(16), source_id varchar(36),
-        booking_ids json, started_at timestamp, ended_at timestamp)"""))
-    session.execute(text("""INSERT INTO kiosk_runtime_sessions VALUES
-        (1, 2004, 'booking', '91', '[91, 92]', '2026-12-31 19:40:00', '2026-12-31 21:25:00')"""))
-    session.commit()
-    try:
-        body = night.client.get('/vendor/1/knowYourGamer/2004').json
-        assert [(h['check_in'], h['check_out']) for h in body['history']] == [('02:00', '02:55'), ('01:10', '02:00')]
-    finally:
-        session.execute(text('DROP TABLE kiosk_runtime_sessions')); session.commit()
-
-
-def test_friend_sees_the_day_played_and_the_same_times(night):
-    entry = night.client.get('/vendor/1/knowYourGamer/2002').json['history'][0]
-    assert (entry['booking_id'], entry['date'], entry['amount'], entry['joined_as_friend']) == (91, '2027-01-01', 0, True)
-    assert entry['check_in'] == '01:05'
-
-
-def test_bookings_without_recorded_times_say_so(api):
-    assert {(h['check_in'], h['check_out']) for h in api.client.get('/vendor/1/knowYourGamer/2001').json['history']} == {(None, None)}
+    assert [(h['booking_id'], h['date'], h['amount'], h['check_in']) for h in body['history']] == [
+        (93, '2027-01-01', 284.67, None), (91, '2027-01-01', 320, None)]
 
 
 def test_a_sale_without_a_booking_is_money_not_a_session(api):
@@ -293,6 +284,6 @@ def test_a_sale_without_a_booking_is_money_not_a_session(api):
 
 
 @pytest.mark.skipif(not os.getenv('GAMERS_TEST_URI'), reason='the promo lookup needs Postgres')
-def test_gamers_list_counts_bookings_not_charges(night):
+def test_gamers_list_counts_visits_not_charges(night):
     rudra = next(r for r in night.client.get('/vendor/1/knowYourGamer').json if r['name'] == 'Rudra')
-    assert (rudra['totalSlots'], rudra['totalAmount'], rudra['averagePerSlot']) == (2, 604.67, 302)
+    assert (rudra['totalSlots'], rudra['totalAmount'], rudra['averagePerSlot']) == (1, 604.67, 605)

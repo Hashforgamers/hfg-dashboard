@@ -40,7 +40,7 @@ from app.models.bookingExtraService import BookingExtraService
 from app.models.bookingSquadMember import BookingSquadMember
 from app.services.saved_gamers import saved_gamers
 from app.services.squad_gamers import friend_visits, players_by_booking
-from app.services.gamer_visits import bill, check_times, group_charges, visit_day
+from app.services.gamer_visits import bill, group_charges, play_visits, visit_day
 from app.models.vendorTaxProfile import VendorTaxProfile
 
 from .models.hardwareSpecification import HardwareSpecification
@@ -547,7 +547,8 @@ def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
 
 
 def _attach_play_times(vendor_id, rows):
-    """When the gamer of each row started and stopped playing ("playStart", "playEnd"; cafe-local time).
+    """When the gamer of each row started and stopped playing ("playStart", "playEnd"; cafe-local time),
+    and "visitId": the first booking of the visit, shared by a session and the bookings that extended it.
 
     "playEnd" is None while they still play; rows without play (food, top-ups) get neither."""
     keys = {}
@@ -561,8 +562,9 @@ def _attach_play_times(vendor_id, rows):
     try:
         from app.services import playtime_report
         now = datetime.utcnow() + playtime_report.IST_OFFSET
-        found = playtime_report.times(playtime_report.load_times(
-            vendor_id, [k for k in wanted if isinstance(k, int)], [k for k in wanted if isinstance(k, str)], now))
+        raw = playtime_report.load_times(
+            vendor_id, [k for k in wanted if isinstance(k, int)], [k for k in wanted if isinstance(k, str)], now)
+        found, visits = playtime_report.times(raw), playtime_report.visits(raw)
     except Exception as exc:
         # The money report must still open without them.
         db.session.rollback()
@@ -573,6 +575,8 @@ def _attach_play_times(vendor_id, rows):
             start, end = found[keys[row["id"]]]
             row["playStart"] = start.isoformat(timespec="minutes")
             row["playEnd"] = end.isoformat(timespec="minutes") if end else None
+        if keys[row["id"]] in visits:
+            row["visitId"] = visits[keys[row["id"]]]
 
 
 def _attach_shift_names(vendor_id, from_date, to_date, report):
@@ -4311,6 +4315,8 @@ def get_your_gamers(vendor_id):
                 "notes": "N/A"
             })
 
+        # A session and the bookings that extended it are one visit.
+        _, same_visit = play_visits(vendor_id, bookings)
         counted = set()
         for trans in transactions:
             user_id = trans.user_id
@@ -4327,7 +4333,7 @@ def get_your_gamers(vendor_id):
 
             summary = _summary_for(user_obj, booked_date)
             # Food, extra time and discounts are charges on the same booking, not more sessions.
-            visit = (user_id, booking_id or f"sale-{trans.id}")
+            visit = (user_id, same_visit.get(booking_id, booking_id) or f"sale-{trans.id}")
             if visit not in counted:
                 counted.add(visit)
                 summary["paidSlots"] += 1
@@ -4345,7 +4351,10 @@ def get_your_gamers(vendor_id):
             user_obj = users.get(friend["user_id"])
             if user_obj and friend["booking_id"] in bookings:
                 summary = _summary_for(user_obj, friend["visited_on"])
-                summary["totalSlots"] += 1
+                visit = (friend["user_id"], same_visit.get(friend["booking_id"], friend["booking_id"]))
+                if visit not in counted:
+                    counted.add(visit)
+                    summary["totalSlots"] += 1
                 summary["lastVisit"] = max(summary["lastVisit"], friend["visited_on"])
 
         # Saved at the Front Desk and not played yet: no visits, no money.
@@ -4434,86 +4443,87 @@ def get_gamer_profile(vendor_id, user_id):
                 end_dt += timedelta(days=1)
             return round((end_dt - start_dt).total_seconds() / 60)
 
-        groups = group_charges(transactions)
-        days = {c[0].id: visit_day(bookings.get(c[0].booking_id), c) for c in groups}
-        friend_days = {f["booking_id"]: visit_day(bookings.get(f["booking_id"]), [], f["visited_on"]) for f in friend_rows}
-
-        def _visit(booking, day):
-            slot = slots.get(booking.slot_id)
-            return booking, day, slot.start_time if slot else None, slot.end_time if slot else None
-
-        times = check_times(db.session, vendor_id, user_id, [
-            *(_visit(bookings[c[0].booking_id], days[c[0].id]) for c in groups if c[0].booking_id in bookings),
-            *(_visit(bookings[bid], day) for bid, day in friend_days.items() if bid in bookings),
-        ])
-
-        def _played(booking, day):
-            """What a history line says about the booking itself."""
-            slot = slots.get(booking.slot_id) if booking else None
-            game = games.get(booking.game_id) if booking else None
-            check_in, check_out = times.get(booking.id, (None, None)) if booking else (None, None)
-            return {
-                "booking_id": booking.id if booking else None,
-                "date": day.isoformat() if day else None,
-                "start_time": _fmt_time(slot.start_time) if slot else None,
-                "end_time": _fmt_time(slot.end_time) if slot else None,
-                "duration_minutes": _slot_minutes(slot),
-                "check_in": _fmt_time(check_in),
-                "check_out": _fmt_time(check_out),
-                "console_type": game.game_name if game else None,
-                "status": booking.status if booking else None,
-                "played_with": _played_with(booking.id) if booking else [],
-            }
-
-        # One line per booking: its food, extra time and discounts are charges on it, not more sessions.
+        # One line per visit: food, extra time and discounts are charges on it, and so is a booking
+        # that extended it. They are not more sessions.
+        times, same_visit = play_visits(vendor_id, bookings)
         history = []
         total_amount = total_discount = total_minutes = 0.0
         sessions = paid_sessions = 0
         visit_days = set()
         game_counts = {}
 
-        def _count(entry):
+        def _played(booking_ids, day):
+            """What a history line says about the play itself, from its bookings in the order played."""
+            own = [bookings[b] for b in booking_ids if b in bookings]
+            own_slots = [slots[b.slot_id] for b in own if b.slot_id in slots]
+            game = next((games[b.game_id] for b in own if b.game_id in games), None)
+            spans = [times[b.id] for b in own if b.id in times]
+            check_in = min(start for start, _ in spans) if spans else None
+            check_out = max(end for _, end in spans) if spans and all(end for _, end in spans) else None
+            statuses = [b.status for b in own]
+            return {
+                "booking_id": booking_ids[0] if booking_ids else None,
+                "booking_ids": booking_ids,
+                "date": day.isoformat() if day else None,
+                "start_time": _fmt_time(own_slots[0].start_time) if own_slots else None,
+                "end_time": _fmt_time(own_slots[-1].end_time) if own_slots else None,
+                "duration_minutes": sum(_slot_minutes(s) or 0 for s in own_slots) or None,
+                "check_in": _fmt_time(check_in),
+                "check_out": _fmt_time(check_out),
+                "console_type": game.game_name if game else None,
+                "status": "checked_in" if "checked_in" in statuses else statuses[0] if statuses else None,
+                "played_with": list(dict.fromkeys(name for b in own for name in _played_with(b.id))),
+            }
+
+        def _count(entry, day):
             nonlocal sessions, total_minutes
             sessions += 1
             total_minutes += entry["duration_minutes"] or 0
             if entry["console_type"]:
                 game_counts[entry["console_type"]] = game_counts.get(entry["console_type"], 0) + 1
+            if day:
+                visit_days.add(day)
 
-        for charges in groups:
+        for charges in group_charges(transactions, same_visit):
             main = min(charges, key=lambda t: t.id)
-            booking = bookings.get(main.booking_id)
             imported = main.source_channel == "excel_import"
-            day = days[charges[0].id]
+            day = visit_day(bookings.get(main.booking_id), [t for t in charges if t.booking_id == main.booking_id])
             discount = sum(promo_dict.get(t.id, 0.0) for t in charges)
             entry = {
-                "transaction_id": main.id, **_played(booking, day), "booking_id": main.booking_id, **bill(charges),
-                "discount": round(discount, 2), "booking_type": main.booking_type, "source": main.source_channel,
-                "joined_as_friend": False,
+                "transaction_id": main.id, **_played(sorted({t.booking_id for t in charges if t.booking_id}), day),
+                **bill(charges), "discount": round(discount, 2), "booking_type": main.booking_type,
+                "source": main.source_channel, "joined_as_friend": False,
             }
-            if not booking and imported:
+            if main.booking_id not in bookings and imported:
                 entry["status"] = "imported"
             total_amount += entry["amount"]
             total_discount += discount
-            if day:
-                visit_days.add(day)
             # A sale without a booking (food, a pass, credit paid back) is money, not play.
             if main.booking_id or imported:
                 paid_sessions += 1
-                _count(entry)
+                _count(entry, day)
+            elif day:
+                visit_days.add(day)
             history.append(entry)
 
+        own_visits = {same_visit.get(b, b) for h in history for b in h["booking_ids"]}
+        friend_visits_by_first = {}
         for friend in friend_rows:
-            booking = bookings.get(friend["booking_id"])
-            if not booking:
-                continue
-            day = friend_days[booking.id]
+            if friend["booking_id"] in bookings:
+                first = same_visit.get(friend["booking_id"], friend["booking_id"])
+                friend_visits_by_first.setdefault(first, []).append(friend)
+        for first, joined in friend_visits_by_first.items():
+            if first in own_visits:
+                continue  # They paid for part of this visit, so it is already listed as theirs.
+            main = min(joined, key=lambda f: f["booking_id"])
+            day = visit_day(bookings[main["booking_id"]], [], main["visited_on"])
             entry = {
-                "transaction_id": None, **_played(booking, day), "amount": 0, "meals_amount": 0, "extra_time_amount": 0,
-                "discount": 0, "payment_mode": None, "booking_type": None, "source": None, "settlement_status": None,
-                "staff_name": None, "joined_as_friend": True,
+                "transaction_id": None, **_played(sorted(f["booking_id"] for f in joined), day),
+                "amount": 0, "meals_amount": 0, "extra_time_amount": 0, "discount": 0, "payment_mode": None,
+                "booking_type": None, "source": None, "settlement_status": None, "staff_name": None,
+                "joined_as_friend": True,
             }
-            visit_days.add(day)
-            _count(entry)
+            _count(entry, day)
             history.append(entry)
         # Newest play first; the same slot keeps the newest payment first.
         history.sort(key=lambda h: (h["date"] or "", h["start_time"] or ""), reverse=True)

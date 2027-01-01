@@ -252,3 +252,22 @@ def test_slots_of_one_sitting_share_the_last_time_out():
 def test_scan_and_play_times_are_found_by_session():
     qr = dict(id='abc', console_id=1, user_id=5, gamer='G5', started_at=at(17) - IST, ends_at=at(18) - IST, ended_at=at(17, 50) - IST)
     assert in_out(qr=[qr]) == {'abc': (at(17), at(17, 50))}
+
+
+# --- bookings of one visit
+
+def visits(bookings=(), runs=()):
+    return pr.visits(dict(now=NOW, bookings=list(bookings), runs=list(runs), qr=[]))
+
+
+def test_an_extended_session_is_one_visit():
+    assert visits([booking(7, time(17), time(18)), booking(9, time(18), time(19))]) == {7: 7, 9: 7}
+    # The PC clock names both bookings.
+    assert visits([booking(7, time(17), time(18)), booking(9, time(18), time(19))], [run(at(17), at(19), at(19), [7, 9])]) == {7: 7, 9: 7}
+    # Staff extended it, so it is the same visit even on another station.
+    assert visits([booking(7, time(17), time(18)), booking(9, time(18, 30), time(19), extends_booking_id=7)]) == {7: 7, 9: 7}
+
+
+def test_other_gamers_and_later_visits_stay_apart():
+    assert visits([booking(1, time(17), time(18)), booking(2, time(18), time(19), user=6), booking(3, time(20), time(21))]) == {1: 1, 2: 2, 3: 3}
+    assert visits([booking(1, time(17), time(18), user=None), booking(2, time(18), time(19), user=None)]) == {1: 1, 2: 2}

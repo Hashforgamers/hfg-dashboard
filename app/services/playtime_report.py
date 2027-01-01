@@ -369,3 +369,34 @@ def times(raw):
             end = max(b for _, b in played)
             out[key] = (min(a for a, _ in played), None if end >= raw['now'] else end)
     return out
+
+
+def visits(raw):
+    """{booking id: first booking id of the same visit} for every booking that was played.
+
+    Extending a session, or buying the next slot while playing, makes a second booking; the gamer still
+    came once. Bookings of one gamer's sitting belong together, and so does one that says it extends another."""
+    first = {}
+
+    def root(bid):
+        while first[bid] != bid:
+            bid = first[bid]
+        return bid
+
+    def join(bids):
+        for bid in bids:
+            first.setdefault(bid, bid)
+        roots = sorted({root(bid) for bid in bids})
+        for other in roots[1:]:
+            first[other] = roots[0]
+
+    for _cid, _start, _end, user, _gamer, bids in _played(raw):
+        # Without an account two customers in a row on one station look the same, so they stay apart.
+        for group in ([bids] if user else [[b] for b in bids]):
+            join(group)
+    for b in raw['bookings']:
+        details = _json(b.get('squad_details'), dict)
+        for link in _ids([details.get('extends_booking_id'), details.get('joined_session_of')]):
+            if link in first and b['book_id'] in first:
+                join([link, b['book_id']])
+    return {bid: root(bid) for bid in first}

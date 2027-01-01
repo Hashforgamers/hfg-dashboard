@@ -62,6 +62,7 @@ def test_rows_say_when_the_gamer_came_and_left(monkeypatch):
     service.IST_OFFSET = timedelta(hours=5, minutes=30)
     service.load_times = lambda vendor, bookings, sessions, now: asked.append((vendor, sorted(bookings), sessions))
     service.times = lambda raw: {10: (datetime(2027, 1, 1, 23), datetime(2027, 1, 2, 0, 45)), 'qr-1': (datetime(2027, 1, 2, 1), None)}
+    service.visits = lambda raw: {10: 9}
     services = ModuleType('app.services'); services.playtime_report = service
     for name, module in (('app', ModuleType('app')), ('app.services', services), ('app.services.playtime_report', service)):
         monkeypatch.setitem(sys.modules, name, module)
@@ -71,6 +72,7 @@ def test_rows_say_when_the_gamer_came_and_left(monkeypatch):
     assert asked == [(7, [10], ['qr-1'])]
     assert [(r.get('playStart'), r.get('playEnd')) for r in rows] == [
         ('2027-01-01T23:00', '2027-01-02T00:45'), (None, None), ('2027-01-01T23:00', '2027-01-02T00:45'), ('2027-01-02T01:00', None)]
+    assert [r.get('visitId') for r in rows] == [9, None, 9, None]
 
 
 def test_split_copy_names_the_payment_it_came_from():
