@@ -109,6 +109,8 @@ def load(vendor_id, start, end):
         SELECT l.id, l.kind, l.amount, l.created_at, l.user_id, u.name AS gamer, l.actor_id, l.actor_name, l.method
         FROM cafe_wallet_ledger l LEFT JOIN users u ON u.id = l.user_id
         WHERE l.vendor_id = :v AND l.kind IN ('session_collection', 'food_collection') AND l.amount <> 0
+          AND NOT (l.kind = 'session_collection' AND (l.reversal_of IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM cafe_wallet_ledger undo WHERE undo.reversal_of = l.id)))
           AND l.created_at >= :f AND l.created_at < :t
         """, {'v': vendor_id, 'f': datetime.combine(start, time.min) - IST_OFFSET,
               't': datetime.combine(end + timedelta(days=1), time.min) - IST_OFFSET}, 'cafe_wallet_ledger')

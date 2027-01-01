@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 """Real PostgreSQL transactions: no money or slot updates are mocked."""
 import sys
 from datetime import datetime, timedelta, timezone
@@ -745,6 +746,22 @@ def test_kiosk_rate_card_never_makes_extra_time_free(env, rules):
         assert overrun_total(e, row, minutes=1) == 167
 
 
+@pytest.mark.parametrize('group,players,expected', [('ps', 2, 400), ('ps', 1, 167), ('pc', 2, 167)],
+    ids=['two players on one console', 'one player', 'one PC of a squad'])
+def test_group_sharing_a_console_pays_for_every_player(env, monkeypatch, group, players, expected):
+    """Rs 120/h each against a Rs 100/h slot price, one extra minute."""
+    e = env
+    with e.app.app_context():
+        from app.services import rate_card_pricing as cards, session_extensions as c
+        row, qr = drained(e); booked_hour(e, row)
+        rate_card(e, [dict(r, per_player=True) for r in tiered((120, 1, None))])
+        monkeypatch.setattr(cards, '_details', lambda db, bid: dict(console_group=group, player_count=players))
+        desk = SimpleNamespace(vendor_id=row.vendor_id, console_id=row.console_id, source_kind='booking',
+            booking_ids=[7], started_at=row.started_at)
+        slot = c.slot_overtime_amount(row, row.reserved_until, row.reserved_until + timedelta(minutes=1))
+        assert c.rate_card_capped(desk, row.reserved_until, row.reserved_until + timedelta(minutes=1), slot) == expected
+
+
 def test_kiosk_card_mapped_to_another_console_is_ignored(env):
     e = env
     with e.app.app_context():
@@ -803,6 +820,8 @@ def test_rate_card_copy_matches_hfg_booking():
     for d in (definition, each):
         for booked, extra, players in ((60, 60, 1), (60, 1, 1), (0, 30, 2), (119.5, 3, 3), (200, 600, 4)):
             assert copy.marginal_extra(d, booked, extra, players) == booking.marginal_extra(d, booked, extra, players)
+            group = ([dict(definition=d)], booked, extra, players)
+            assert copy.group_price_at_booked_rate(*group) == booking.group_price_at_booked_rate(*group)
     for profile, rates in (('pc', [60, 50, 40]), ('ps55', [100, 150]), ('racing', [200, 300])):
         legacy = booking.legacy_definition(profile, rates)
         assert copy.legacy_definition(profile, rates)['rules'] == legacy['rules']

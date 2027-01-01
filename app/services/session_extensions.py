@@ -378,11 +378,13 @@ def desk_amount(row,paise):
 def rate_card_capped(row,start,end,amount):
     """The cafe's rate-card price for this stretch when it is lower than the
     slot-rate amount (None when slot pricing failed). It is never used to
-    raise a price, so this can only lower what a gamer pays for extra time.
+    raise a price above the slot rate, or above the booked rate of a group sharing
+    one console (the slot rate is one player's price).
     A card that makes the stretch free (a flat "whole session" price) is ignored,
     so extra time is never free while the console has a slot rate."""
-    from app.services.rate_card_pricing import extra_play_paise
+    from app.services.rate_card_pricing import extra_play_paise,group_play_paise
     card=extra_play_paise(row,start,end)
+    if amount is not None:amount=max(amount,group_play_paise(row,start,end) or 0)
     if card is None:return amount
     if amount is None:return card
     return amount if card<=0 else min(amount,card)

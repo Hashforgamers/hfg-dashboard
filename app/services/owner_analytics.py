@@ -214,6 +214,9 @@ def load(vendor_id: int, days: int, today: date | None = None) -> dict:
             SELECT kind, amount, created_at, user_id, actor_id, actor_name, method FROM cafe_wallet_ledger
             WHERE vendor_id = :v AND kind IN ('session_collection', 'food_collection')
               AND created_at >= :f AND created_at < :t AND amount <> 0
+              -- a corrected extra-time payment: skip the replaced row and its reversal
+              AND NOT (kind = 'session_collection' AND (reversal_of IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM cafe_wallet_ledger undo WHERE undo.reversal_of = cafe_wallet_ledger.id)))
         """), {"v": vendor_id, "f": utc_from, "t": utc_to})]
 
     consoles = [dict(r._mapping) for r in db.session.execute(text("""
