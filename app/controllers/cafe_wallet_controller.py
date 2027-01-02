@@ -496,6 +496,21 @@ def close_shift(vendor_id, shift_id):
     return jsonify(shifts_service.present(row))
 
 
+@bp_cafe.get('/<int:vendor_id>/shifts/<shift_id>/cash-entries')
+@jwt_required()
+def shift_cash_entries(vendor_id, shift_id):
+    """Every cash payment, refund and hand-over behind "Should be in drawer"."""
+    from app.services import cafe_shift_service as shifts_service
+    actor = _shift_actor(vendor_id)
+    row = CafeShift.query.filter_by(id=shift_id, vendor_id=vendor_id).first()
+    if not row:
+        raise CafeError('Shift not found', 404)
+    # An open drawer is shown to whoever may count it; past shifts follow the shift history rule.
+    if row.closed_at and row.actor_id != actor['id'] and not _can_view_all_shifts(vendor_id):
+        raise CafeError('You can only see your own past shifts', 403)
+    return jsonify(shifts_service.cash_entries(row))
+
+
 @bp_cafe.post('/<int:vendor_id>/shifts/<shift_id>/cash-drops')
 @jwt_required()
 def shift_cash_drop(vendor_id, shift_id):

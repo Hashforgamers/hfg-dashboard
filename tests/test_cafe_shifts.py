@@ -188,3 +188,61 @@ def test_activity_of_one_shift_lists_only_that_shift(env):
         second = [r['action'] for r in listed('second').json['items']]
         assert 'menu.added' in second and 'shift.closed' not in second
         assert listed('missing').status_code == 404
+
+
+def test_cash_entries_list_adds_up_to_expected_cash(env):
+    e = env; setup(e); client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam')); riya = auth(token(e, '2', 'Riya'))
+    with e.app.app_context():
+        e.db.session.execute(text("UPDATE users SET name='Arjun' WHERE id=1"))
+        e.db.session.commit()
+    shift = client.post('/api/cafe/1/shifts/open', headers=sam, json={'opening_cash': 100000}).json
+    topup = client.post('/api/cafe/1/wallets/1/topups', headers=sam, json={'amount': 20000, 'method': 'cash', 'idempotency_key': 'entries-1'})
+    assert topup.status_code == 200
+    client.post('/api/cafe/1/wallets/1/topups', headers=sam, json={'amount': 5000, 'method': 'cafe_upi', 'idempotency_key': 'entries-2'})
+    booking_payment(e, 1, 300.5, 'Cash')
+    booking_payment(e, 2, -50, 'cash', status='pending')     # cash refund waiting to be processed
+    booking_payment(e, 3, 150, 'upi')
+    booking_payment(e, 4, 250, 'cash', status='pending')     # not paid yet
+    booking_payment(e, 5, 90, 'cash', status='refunded')
+    booking_payment(e, 6, 400, 'cash', datetime.utcnow() - timedelta(days=2))
+    url = f"/api/cafe/1/shifts/{shift['id']}"
+    assert client.post(f'{url}/cash-drops', headers=sam, json={'amount': 10000, 'note': 'Bank run'}).status_code == 200
+
+    listed = client.get(f'{url}/cash-entries', headers=sam).json
+    totals = client.get('/api/cafe/1/shifts/current', headers=sam).json['shift']['totals']
+    assert listed['opening_cash'] == 100000
+    assert listed['expected_cash'] == totals['expected_cash'] == 100000 + 20000 + 30050 - 5000 - 10000
+    by_id = {x['id']: x for x in listed['entries']}
+    assert sorted(x['amount'] for x in listed['entries']) == [-10000, -5000, 20000, 30050]
+    assert (by_id['booking-1']['label'], by_id['booking-1']['gamer']) == ('Session', 'Arjun')
+    assert by_id['booking-2']['label'] == 'Refund'
+    for group, key in [('booking', 'booking_cash'), ('wallet', 'wallet_cash')]:
+        assert sum(x['amount'] for x in listed['entries'] if x['group'] == group) == totals[key]
+    assert [x['at'] for x in listed['entries']] == sorted((x['at'] for x in listed['entries']), reverse=True)
+
+    # Whoever is about to take over can check the open drawer; a past shift is for its owner and report viewers.
+    assert client.get(f'{url}/cash-entries', headers=riya).status_code == 200
+    assert client.post(f'{url}/close', headers=sam, json={'counted_cash': listed['expected_cash']}).status_code == 200
+    assert client.get(f'{url}/cash-entries', headers=sam).json['expected_cash'] == listed['expected_cash']
+    assert client.get(f'{url}/cash-entries', headers=riya).status_code == 403
+    assert client.get('/api/cafe/1/shifts/missing/cash-entries', headers=sam).status_code == 404
+
+
+def test_changing_a_booking_or_food_payment_from_cash_moves_it_out_of_the_open_drawer(env):
+    """hfg-booking's Edit payment rewrites mode_of_payment on the same row and keeps created_at."""
+    e = env; setup(e); client = e.app.test_client()
+    sam = auth(token(e, '1', 'Sam'))
+    shift = client.post('/api/cafe/1/shifts/open', headers=sam, json={'opening_cash': 0}).json
+    booking_payment(e, 1, 220, 'cash')
+    booking_payment(e, 2, 40, 'cash')
+    with e.app.app_context():
+        e.db.session.execute(text("UPDATE transactions SET booking_type='meals_only' WHERE id=2")); e.db.session.commit()
+    url = f"/api/cafe/1/shifts/{shift['id']}/cash-entries"
+    assert client.get(url, headers=sam).json['expected_cash'] == 26000
+    for tid, left in [(2, 22000), (1, 0)]:
+        with e.app.app_context():
+            e.db.session.execute(text("UPDATE transactions SET mode_of_payment='upi' WHERE id=:i"), {'i': tid}); e.db.session.commit()
+        listed = client.get(url, headers=sam).json
+        assert listed['expected_cash'] == left and f'booking-{tid}' not in [x['id'] for x in listed['entries']]
+        assert client.get('/api/cafe/1/shifts/current', headers=sam).json['shift']['totals']['expected_cash'] == left
