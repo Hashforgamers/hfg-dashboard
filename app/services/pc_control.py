@@ -260,6 +260,7 @@ def save_activity(link, data):
          'g': json.dumps(game) if game else None, 'f': json.dumps(foreground) if foreground else None,
          'gs': started or (now if game else None), 'now': now})
     db.session.commit()
+    _log_game(link, game if state == 'playing' else None, now)
     try:
         from app.services import pc_remote
         pc_remote.touch(link)
@@ -269,6 +270,34 @@ def save_activity(link, data):
                                      'now_playing': now_playing(link.vendor_id).get(link.console_id),
                                      'server_time': stamp(now)}, f'vendor_{link.vendor_id}')
     return {'ok': True, 'stored': True}
+
+
+def _log_game(link, game, now):
+    """Remember which games this PC played and when, so a bill can name them (playtime_report.stations).
+
+    One row per stretch of a game, kept up to date by the 60 s reports. Needs 20270102_kiosk_game_plays.sql."""
+    try:
+        if not db.session.execute(text("SELECT to_regclass('kiosk_game_plays')")).scalar():
+            return
+        # The report that follows a game also closes it: it was open until now.
+        open_game = db.session.execute(text("""
+            UPDATE kiosk_game_plays SET last_seen_at=:now WHERE id = (
+                SELECT id FROM kiosk_game_plays WHERE link_id=:l AND ended_at IS NULL AND last_seen_at >= :fresh
+                ORDER BY id DESC LIMIT 1)
+            RETURNING id, game_name, console_id"""),
+            {'l': link.id, 'now': now, 'fresh': now - timedelta(seconds=ACTIVITY_FRESH_SECONDS)}).mappings().first()
+        same = bool(open_game and game and open_game['game_name'] == game['name'] and open_game['console_id'] == link.console_id)
+        if open_game and not same:
+            db.session.execute(text('UPDATE kiosk_game_plays SET ended_at=:now WHERE id=:i'), {'now': now, 'i': open_game['id']})
+        if game and not same:
+            db.session.execute(text("""
+                INSERT INTO kiosk_game_plays (vendor_id, console_id, link_id, game_name, started_at, last_seen_at)
+                VALUES (:v, :c, :l, :g, :now, :now)"""),
+                {'v': link.vendor_id, 'c': link.console_id, 'l': link.id, 'g': game['name'], 'now': now})
+        db.session.commit()
+    except Exception:
+        # The PC's live status matters more than its history.
+        db.session.rollback()
 
 
 def _guess(inventory):

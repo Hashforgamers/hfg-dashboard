@@ -47,7 +47,7 @@ def api(env, monkeypatch):
         raw = env.db.engine.raw_connection()
         try:
             for name in ('20261210_kiosk_pc_settings.sql', '20261212_pc_remote_management.sql',
-                         '20261214_pc_remote_control.sql'):
+                         '20261214_pc_remote_control.sql', '20270102_kiosk_game_plays.sql'):
                 raw.cursor().execute((ROOT / 'sql' / name).read_text()); raw.commit()
         finally:
             raw.close()
@@ -90,6 +90,31 @@ def test_now_playing_from_kiosk_reports_and_inventory_guess(api):
         assert client.get('/api/cafe/1/pc-fleet', headers=owner).json['items'][0]['now_playing'] is None
         assert client.post('/api/kiosk/activity', headers=PC1, json={'state': 'hacking'}).status_code == 400
         assert client.post('/api/kiosk/activity', json={'state': 'idle'}).status_code == 401
+
+
+def test_games_played_are_remembered_after_they_close(api):
+    e = api
+    with e.app.app_context():
+        client = e.app.test_client()
+
+        def say(state, game=None):
+            body = {'state': state, **({'game': {'name': game}} if game else {})}
+            assert client.post('/api/kiosk/activity', headers=PC1, json=body).json['stored']
+
+        def plays():
+            return [(r.game_name, r.ended_at is None) for r in e.db.session.execute(text(
+                'SELECT game_name, ended_at FROM kiosk_game_plays ORDER BY id'))]
+        say('launching', 'GTA V'); assert plays() == []
+        say('playing', 'GTA V'); say('playing', 'GTA V'); assert plays() == [('GTA V', True)]
+        say('playing', 'Valorant'); assert plays() == [('GTA V', False), ('Valorant', True)]
+        say('idle'); assert plays() == [('GTA V', False), ('Valorant', False)]
+        # A PC that went silent did not keep playing: its next report is a new stretch.
+        say('playing', 'Valorant')
+        e.db.session.execute(text("UPDATE kiosk_game_plays SET last_seen_at = last_seen_at - interval '10 minutes'")); e.db.session.commit()
+        say('playing', 'Valorant'); assert len(plays()) == 4
+        # Without the table the live status still works.
+        e.db.session.execute(text('DROP TABLE kiosk_game_plays')); e.db.session.commit()
+        say('playing', 'Valorant')
 
 
 def test_heartbeat_advertises_control_and_pending_requests(api):

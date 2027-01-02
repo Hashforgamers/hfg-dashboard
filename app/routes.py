@@ -458,6 +458,14 @@ def _group_checkout_transactions(rows):
             ends = [charge["playEnd"] for charge in played]
             summary["playStart"] = min(charge["playStart"] for charge in played)
             summary["playEnd"] = max(ends) if all(ends) else None
+        # Each slot of the checkout may have been played on its own station.
+        stations = {}
+        for station in (station for charge in charges for station in charge.get("stations") or []):
+            known = stations.setdefault(station["id"], dict(station))
+            known["games"] = list(dict.fromkeys(known["games"] + station["games"]))
+            known["picked_game"] = known["picked_game"] or station["picked_game"]
+        if stations:
+            summary["stations"] = list(stations.values())
         result.append(summary)
     return result
 
@@ -548,7 +556,8 @@ def _cafe_wallet_report_rows(vendor_id, from_date, to_date):
 
 def _attach_play_times(vendor_id, rows):
     """When the gamer of each row started and stopped playing ("playStart", "playEnd"; cafe-local time),
-    and "visitId": the first booking of the visit, shared by a session and the bookings that extended it.
+    and "visitId": the first booking of the visit, shared by a session and the bookings that extended it,
+    and "stations": where they played and which games.
 
     "playEnd" is None while they still play; rows without play (food, top-ups) get neither."""
     keys = {}
@@ -570,6 +579,12 @@ def _attach_play_times(vendor_id, rows):
         db.session.rollback()
         current_app.logger.warning("Play times skipped vendor=%s error=%s", vendor_id, exc)
         return
+    try:
+        stations = playtime_report.stations(raw, playtime_report.load_stations(vendor_id, raw))
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.warning("Stations skipped vendor=%s error=%s", vendor_id, exc)
+        stations = {}
     for row in rows:
         if keys[row["id"]] in found:
             start, end = found[keys[row["id"]]]
@@ -577,6 +592,8 @@ def _attach_play_times(vendor_id, rows):
             row["playEnd"] = end.isoformat(timespec="minutes") if end else None
         if keys[row["id"]] in visits:
             row["visitId"] = visits[keys[row["id"]]]
+        if keys[row["id"]] in stations:
+            row["stations"] = stations[keys[row["id"]]]
 
 
 def _attach_shift_names(vendor_id, from_date, to_date, report):
