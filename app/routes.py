@@ -1028,6 +1028,27 @@ def _apply_kiosk_session_projection(payload, booking_dues):
                 item["currentEndTime"] = end.astimezone(IST).strftime('%I:%M %p')
 
 
+def _apply_follow_on_dues(vendor_id, payload, booking_dues):
+    """Add what is unpaid on the bookings that extend a running session. A group's
+    extension stays 'upcoming', so the SQL above (current bookings only) misses it
+    while the bill and End session count it."""
+    items = {item["id"]: item for item in payload if item.get("currentBookingId")}
+    if not items:
+        return
+    try:
+        from app.services.follow_on_dues import follow_on_dues
+        dues = follow_on_dues(db.session, vendor_id, {cid: int(item["currentBookingId"]) for cid, item in items.items()})
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Extension dues failed vendor=%s", vendor_id)
+        return
+    for cid, due in dues.items():
+        item = items[cid]
+        item["collectibleAmount"] = round(float(item["collectibleAmount"] or 0) + due, 2)
+        item["hasPendingCollection"] = True
+        booking_dues[cid] = float(booking_dues.get(cid) or 0) + due
+
+
 def _apply_booking_extra_time(vendor_id, payload):
     """Add PC time a booking still owes at the desk (time added from the PC or the
     session-ending card, and overtime). It is billed on the PC run, not as a booking
@@ -1292,6 +1313,7 @@ def get_consoles(vendor_id):
             })
             booking_dues[row.id] = booking_due
 
+        _apply_follow_on_dues(vendor_id, payload, booking_dues)
         _apply_kiosk_session_projection(payload, booking_dues)
         _apply_booking_extra_time(vendor_id, payload)
 
