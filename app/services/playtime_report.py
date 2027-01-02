@@ -351,23 +351,72 @@ def load_times(vendor_id, booking_ids, session_ids, now):
     return {'now': now, 'bookings': bookings, 'runs': runs, 'qr': qr}
 
 
-def times(raw):
-    """{booking id or scan-and-play session id: (time in, time out)}; time out is None while still playing."""
+def _spans(raw):
+    """{booking id or scan-and-play session id: [(console_id or None, start, end)]}"""
     spans = defaultdict(list)
     booked = [r for r in raw['runs'] if r['source_kind'] == 'booking']
-    for _cid, start, end, _user, _gamer, bids in _played({**raw, 'runs': booked, 'qr': []}):
+    for cid, start, end, _user, _gamer, bids in _played({**raw, 'runs': booked, 'qr': []}):
         for bid in bids:
-            spans[bid].append((start, end))
+            spans[bid].append((cid, start, end))
     for key in {str(r['source_id']) for r in raw['runs'] if r['source_kind'] != 'booking'} | {str(p['id']) for p in raw['qr']}:
         own = {'now': raw['now'], 'bookings': [], 'runs': [r for r in raw['runs'] if r['source_kind'] != 'booking' and str(r['source_id']) == key],
                'qr': [p for p in raw['qr'] if str(p['id']) == key]}
-        spans[key] = [(start, end) for _cid, start, end, *_ in _played(own)]
+        spans[key] = [(cid, start, end) for cid, start, end, *_ in _played(own)]
+    return {key: played for key, played in spans.items() if played}
+
+
+def times(raw):
+    """{booking id or scan-and-play session id: (time in, time out)}; time out is None while still playing."""
     out = {}
-    for key, played in spans.items():
-        if played:
-            # A group is in from its first player to its last one out.
-            end = max(b for _, b in played)
-            out[key] = (min(a for a, _ in played), None if end >= raw['now'] else end)
+    for key, played in _spans(raw).items():
+        # A group is in from its first player to its last one out.
+        end = max(b for _, _, b in played)
+        out[key] = (min(a for _, a, _ in played), None if end >= raw['now'] else end)
+    return out
+
+
+# A game opened and closed again at once was not played.
+GAME_COUNTS_AFTER = timedelta(minutes=1)
+
+
+def load_stations(vendor_id, raw):
+    """The cafe's station names, and the games its PCs reported while these bookings played, for `stations`."""
+    consoles = _rows('SELECT id, console_number, console_type, model_number FROM consoles WHERE vendor_id = :v', v=int(vendor_id))
+    spans = [span for played in _spans(raw).values() for span in played if span[0]]
+    games = []
+    if spans and _exists('kiosk_game_plays'):
+        games = _rows("""
+            SELECT console_id, game_name, started_at, last_seen_at FROM kiosk_game_plays
+            WHERE vendor_id = :v AND console_id = ANY(:c) AND started_at < :t AND last_seen_at > :f ORDER BY started_at
+            """, v=int(vendor_id), c=sorted({cid for cid, _, _ in spans}),
+            f=min(a for _, a, _ in spans) - IST_OFFSET, t=max(b for _, _, b in spans) - IST_OFFSET)
+    return {'consoles': consoles, 'games': games}
+
+
+def stations(raw, extra):
+    """{booking id or scan-and-play session id: [{id, name, games, picked_game}]}: where they played, and what.
+
+    `games` is what the PC reported, longest first. Consoles and older kiosk apps report nothing; then
+    `picked_game` is the game staff chose for its price, if they chose one."""
+    names = station_names(extra['consoles'])
+    picked = {b['book_id']: str(_json(_json(b.get('squad_details'), dict).get('desk_pricing'), dict).get('selected_game') or '').strip()
+              for b in raw['bookings']}
+    reported = defaultdict(list)
+    for g in extra['games']:
+        reported[g['console_id']].append((g['game_name'], _local(g['started_at']), _local(g['last_seen_at'])))
+    out = {}
+    for key, played in _spans(raw).items():
+        found = {}
+        for cid, start, end in sorted(played, key=lambda span: span[1]):
+            if cid is None:
+                continue
+            games = found.setdefault(cid, defaultdict(timedelta))
+            for name, a, b in reported[cid]:
+                games[name] += max(min(b, end) - max(a, start), timedelta())
+        if found:
+            out[key] = [{'id': cid, 'name': names.get(cid, 'Removed station'),
+                         'games': [n for n, spent in sorted(games.items(), key=lambda g: -g[1]) if spent >= GAME_COUNTS_AFTER],
+                         'picked_game': picked.get(key) or None} for cid, games in found.items()]
     return out
 
 

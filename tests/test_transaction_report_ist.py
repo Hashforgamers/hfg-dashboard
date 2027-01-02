@@ -52,6 +52,11 @@ def test_grouped_charge_lists_every_payment_behind_it():
     grouped, upi = h['_group_checkout_transactions']([charge(1, 10), charge(2, 11), charge(3, 11, 'upi')])
     assert grouped['transactionIds'] == [1, 2] and grouped['amount'] == 100 and grouped['bookingId'] == 10
     assert upi['transactionIds'] == [3]
+    one, two = charge(1, 10), charge(2, 11)
+    one[0]['stations'] = [{'id': 4, 'name': 'PC 4', 'games': ['GTA V'], 'picked_game': None}]
+    two[0]['stations'] = [{'id': 4, 'name': 'PC 4', 'games': ['CS2', 'GTA V'], 'picked_game': None}, {'id': 5, 'name': 'PC 5', 'games': [], 'picked_game': None}]
+    both, = h['_group_checkout_transactions']([one, two])
+    assert [(s['name'], s['games']) for s in both['stations']] == [('PC 4', ['GTA V', 'CS2']), ('PC 5', [])]
 
 
 def test_rows_say_when_the_gamer_came_and_left(monkeypatch):
@@ -63,6 +68,8 @@ def test_rows_say_when_the_gamer_came_and_left(monkeypatch):
     service.load_times = lambda vendor, bookings, sessions, now: asked.append((vendor, sorted(bookings), sessions))
     service.times = lambda raw: {10: (datetime(2027, 1, 1, 23), datetime(2027, 1, 2, 0, 45)), 'qr-1': (datetime(2027, 1, 2, 1), None)}
     service.visits = lambda raw: {10: 9}
+    service.load_stations = lambda vendor, raw: vendor
+    service.stations = lambda raw, extra: {10: [{'id': 4, 'name': 'PC 4', 'games': ['GTA V'], 'picked_game': None}]}
     services = ModuleType('app.services'); services.playtime_report = service
     for name, module in (('app', ModuleType('app')), ('app.services', services), ('app.services.playtime_report', service)):
         monkeypatch.setitem(sys.modules, name, module)
@@ -73,6 +80,7 @@ def test_rows_say_when_the_gamer_came_and_left(monkeypatch):
     assert [(r.get('playStart'), r.get('playEnd')) for r in rows] == [
         ('2027-01-01T23:00', '2027-01-02T00:45'), (None, None), ('2027-01-01T23:00', '2027-01-02T00:45'), ('2027-01-02T01:00', None)]
     assert [r.get('visitId') for r in rows] == [9, None, 9, None]
+    assert [[x['name'] for x in r.get('stations', [])] for r in rows] == [['PC 4'], [], ['PC 4'], []]
 
 
 def test_split_copy_names_the_payment_it_came_from():

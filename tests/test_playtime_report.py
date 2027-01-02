@@ -221,6 +221,14 @@ def test_reads_the_database(monkeypatch):
             # The Transactions page asks for a few bookings and scan-and-play sessions; another cafe's ('y') is not read.
             assert pr.times(pr.load_times(1, [1, 2], ['q', 'y'], NOW)) == {1: (at(10), at(11, 30)), 2: (at(14), at(14, 30)), 'q': (at(16), at(16, 30))}
             assert pr.times(pr.load_times(1, [], ['q'], NOW)) == {'q': (at(16), at(16, 30))}
+            # Before the game table exists the station still shows; with it, the game does too.
+            raw = pr.load_times(1, [1], ['q'], NOW)
+            assert pr.stations(raw, pr.load_stations(1, raw))[1] == [{'id': 1, 'name': 'Alpha', 'games': [], 'picked_game': None}]
+            s.execute(text('CREATE TABLE kiosk_game_plays(vendor_id int, console_id int, game_name text, started_at timestamp, last_seen_at timestamp)'))
+            s.execute(text("""INSERT INTO kiosk_game_plays VALUES(1,1,'GTA V','2026-12-12 04:40','2026-12-12 05:40'),
+                (2,1,'Other cafe','2026-12-12 04:40','2026-12-12 05:40'),(1,1,'Next gamer','2026-12-12 08:00','2026-12-12 09:00')"""))
+            got = pr.stations(raw, pr.load_stations(1, raw))
+            assert got[1][0]['games'] == ['GTA V'] and got['q'][0]['games'] == []
         finally:
             s.rollback()
     engine.dispose()
@@ -271,3 +279,40 @@ def test_an_extended_session_is_one_visit():
 def test_other_gamers_and_later_visits_stay_apart():
     assert visits([booking(1, time(17), time(18)), booking(2, time(18), time(19), user=6), booking(3, time(20), time(21))]) == {1: 1, 2: 2, 3: 3}
     assert visits([booking(1, time(17), time(18), user=None), booking(2, time(18), time(19), user=None)]) == {1: 1, 2: 2}
+
+
+# --- the station and game on a bill
+
+CONSOLES = [dict(id=1, console_number=1, console_type='pc', model_number='Alpha'), dict(id=2, console_number=2, console_type='pc'),
+            dict(id=3, console_number=1, console_type='ps5', model_number='PS5 Lounge')]
+
+
+def game(name, start, end, console=1):
+    return dict(console_id=console, game_name=name, started_at=start - IST, last_seen_at=end - IST)
+
+
+def where(bookings=(), runs=(), qr=(), games=()):
+    return pr.stations(dict(now=NOW, bookings=list(bookings), runs=list(runs), qr=list(qr)), dict(consoles=CONSOLES, games=list(games)))
+
+
+def test_bill_names_the_station_and_only_the_games_of_that_visit():
+    r = where([booking(1, time(17), time(18)), booking(2, time(18), time(19), user=6)], games=[
+        game('GTA V', at(17), at(17, 10)), game('Valorant', at(17, 10), at(18, 30)),
+        game('Dota 2', at(17, 20), at(17, 20)), game('CS2', at(17), at(18), console=2)])
+    assert r == {1: [dict(id=1, name='Alpha', games=['Valorant', 'GTA V'], picked_game=None)],
+                 2: [dict(id=1, name='Alpha', games=['Valorant'], picked_game=None)]}
+
+
+def test_consoles_fall_back_to_the_game_staff_chose():
+    r = where([booking(1, time(17), time(18), console=3, desk_pricing={'selected_game': 'FC 26'}), booking(2, time(19), time(20), console=3)])
+    assert r == {1: [dict(id=3, name='PS5 Lounge', games=[], picked_game='FC 26')], 2: [dict(id=3, name='PS5 Lounge', games=[], picked_game=None)]}
+
+
+def test_moved_gamer_and_group_list_every_station():
+    move = [{'from': 1, 'to': 2, 'at': '2026-12-12T17:30:00', 'while_playing': True}]
+    assert [s['name'] for s in where([booking(1, time(17), time(18), console=2, station_moves=move)])[1]] == ['Alpha', 'PC 2']
+    assert {s['name'] for s in where([booking(1, time(17), time(18), assigned_console_ids=[1, 3])])[1]} == {'Alpha', 'PS5 Lounge'}
+
+
+def test_unplayed_or_unknown_station_is_left_out():
+    assert where([booking(1, time(17), time(18), status='upcoming'), booking(2, time(17), time(18), console=None)]) == {}
